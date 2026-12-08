@@ -41,6 +41,7 @@ var sendParams = []QQParam{
 	{"content", "string", false, "文本内容"},
 	{"msg_type", "integer", false, "0 文本(默认), 2 markdown, 7 富媒体"},
 	{"markdown", "object", false, "官方 markdown 对象, 与 content 互斥"},
+	{"keyboard", "object", false, "按钮键盘, 结构必须是 content.row_btns[].btns[]; 旧写法 content.rows[].buttons[] 会被平台拒绝(40011000)"},
 	{"media", "object", false, "官方富媒体对象, 含上传得到的 file_info"},
 }
 

@@ -125,6 +125,73 @@ func stringList(v interface{}) []string {
 	return nil
 }
 
+// normalizeKeyboard 统一按钮键盘结构。真机实测(2026-12-08)只有
+// keyboard.content.row_btns[].btns[] 被平台接受, 写成 content.rows[].buttons[]
+// 会返回 40011000「请求数据异常」。调用方(含 qq_call_api 的原始 JSON)仍可能传旧键名,
+// 这里统一改写, 避免把实测被拒的结构发给平台。
+func normalizeKeyboard(v interface{}) (map[string]interface{}, error) {
+	keyboard, ok := v.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("keyboard 必须是 JSON 对象")
+	}
+	out := make(map[string]interface{}, len(keyboard))
+	for key, value := range keyboard {
+		out[key] = value
+	}
+	content, ok := keyboard["content"].(map[string]interface{})
+	if !ok {
+		// 省略 content 时允许把行直接写在 keyboard 顶层。
+		content = map[string]interface{}{}
+		for _, key := range []string{"row_btns", "rows"} {
+			if value, exists := keyboard[key]; exists {
+				content[key] = value
+				delete(out, key)
+			}
+		}
+	}
+	rows, ok := content["row_btns"]
+	if !ok {
+		rows = content["rows"]
+	}
+	items, ok := rows.([]interface{})
+	if !ok || len(items) == 0 {
+		return nil, fmt.Errorf("keyboard.content.row_btns 必须是非空数组")
+	}
+	normalized := make([]interface{}, 0, len(items))
+	for _, item := range items {
+		row, ok := item.(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("keyboard 的每一行必须是 JSON 对象")
+		}
+		btns, ok := row["btns"]
+		if !ok {
+			btns = row["buttons"]
+		}
+		list, ok := btns.([]interface{})
+		if !ok || len(list) == 0 {
+			return nil, fmt.Errorf("keyboard 的每一行都需要非空的 btns 数组")
+		}
+		cleaned := make(map[string]interface{}, len(row))
+		for key, value := range row {
+			if key != "buttons" {
+				cleaned[key] = value
+			}
+		}
+		cleaned["btns"] = list
+		normalized = append(normalized, cleaned)
+	}
+	normalizedContent := make(map[string]interface{}, len(content))
+	for key, value := range content {
+		if key == "rows" || key == "row_btns" {
+			continue
+		}
+		normalizedContent[key] = value
+	}
+	normalizedContent["row_btns"] = normalized
+	out["content"] = normalizedContent
+	return out, nil
+}
+
 // sendPayload 取出发送消息类接口的请求体。msg_id 与 msg_seq 由适配层按被动回复
 // 规则维护, 不接受调用方直接指定。
 func sendPayload(params map[string]interface{}) (map[string]interface{}, error) {
@@ -133,6 +200,13 @@ func sendPayload(params map[string]interface{}) (map[string]interface{}, error) 
 		if value, ok := params[key]; ok && value != nil {
 			payload[key] = value
 		}
+	}
+	if value, ok := params["keyboard"]; ok && value != nil {
+		keyboard, err := normalizeKeyboard(value)
+		if err != nil {
+			return nil, err
+		}
+		payload["keyboard"] = keyboard
 	}
 	if raw, ok := params["msg_type"]; ok && raw != nil {
 		payload["msg_type"] = intValue(raw)
