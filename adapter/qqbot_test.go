@@ -441,7 +441,7 @@ func TestJoinRequestRoundTripAndRetract(t *testing.T) {
 	}
 }
 
-func TestBotMemberIdentityDrivesMentionDetection(t *testing.T) {
+func TestBotMemberIdentityIsCachedWithoutDecidingMentions(t *testing.T) {
 	bot, _ := newTestBot(t)
 	bot.dispatch(atMessage("MSG5", "你好", ""))
 	deadline := time.Now().Add(3 * time.Second)
@@ -453,13 +453,20 @@ func TestBotMemberIdentityDrivesMentionDetection(t *testing.T) {
 	}
 	var got []*core.Event
 	bot.SetEventHandler(func(ev *core.Event) { got = append(got, ev) })
+	// 正文里出现机器人的成员标识但没有 mentions[].is_you 时不算 @:
+	// 键缺失/空数组/@别人 都会走到同一条路径。
 	bot.dispatch(wsFrame{T: eventGroupMessage, D: json.RawMessage(`{"id":"MSG6","group_openid":"G10","author":{"id":"U2","member_openid":"M2"},"content":"<@BOT> 在吗"}`)})
 	bot.dispatch(wsFrame{T: eventGroupMessage, D: json.RawMessage(`{"id":"MSG7","group_openid":"G10","author":{"id":"U2","member_openid":"M2"},"content":"<@M3> 在吗"}`)})
-	if len(got) != 2 || !got[0].Mentioned || got[1].Mentioned {
-		t.Fatal("mention of the bot not detected from cached identity")
+	if len(got) != 2 || got[0].Mentioned || got[1].Mentioned {
+		t.Fatal("content markers alone must not be treated as a mention")
 	}
-	if ev := got[0]; !ev.IsMentioned("") {
-		t.Fatal("explicit mention flag should satisfy IsMentioned")
+	if ev := got[0]; ev.RawMessage != "在吗" {
+		t.Fatalf("unknown mention marker not dropped: %q", ev.RawMessage)
+	}
+	// 平台明确标了 is_you 才算 @。
+	bot.dispatch(wsFrame{T: eventGroupMessage, D: json.RawMessage(`{"id":"MSG8","group_openid":"G10","author":{"id":"U2","member_openid":"M2"},"content":"<@BOT> 在吗","mentions":[{"id":"U9","member_openid":"BOT","is_you":true}]}`)})
+	if len(got) != 3 || !got[2].Mentioned || !got[2].IsMentioned("") {
+		t.Fatal("is_you mention not detected", len(got))
 	}
 }
 
@@ -556,5 +563,107 @@ func TestNetworkFailureBecomesAnError(t *testing.T) {
 	}
 	if _, err := bot.SendMessageWithReceipt(context.Background(), "G10", "", []core.Segment{core.TextSegment("x")}); err == nil {
 		t.Fatal("send reported success without a response")
+	}
+}
+
+// groupMessage 构造 GROUP_MESSAGE_CREATE 帧。mentions 传空串表示整个键缺失。
+func groupMessage(id, content, mentions, extra string) wsFrame {
+	return wsFrame{T: eventGroupMessage, D: json.RawMessage(`{"id":"` + id +
+		`","group_openid":"G10","author":{"id":"U2","member_openid":"M2","username":"小红"},"content":"` + content + `"` +
+		mentions + extra + `}`)}
+}
+
+// TestMentionFlagCoversMissingEmptyAndForeignMentions 覆盖 mentions 的四种组合:
+// 整键缺失 / 空数组 / 有他人 is_you=false / 有人 is_you=true。
+func TestMentionFlagCoversMissingEmptyAndForeignMentions(t *testing.T) {
+	bot, _ := newTestBot(t)
+	var got []*core.Event
+	bot.SetEventHandler(func(ev *core.Event) { got = append(got, ev) })
+	bot.dispatch(groupMessage("M1", "闲聊一", "", ""))
+	bot.dispatch(groupMessage("M2", "闲聊二", `,"mentions":[]`, ""))
+	bot.dispatch(groupMessage("M3", "<@M3> 闲聊三", `,"mentions":[{"id":"U3","member_openid":"M3","is_you":false}]`, ""))
+	bot.dispatch(groupMessage("M4", "<@M9> 找我", `,"mentions":[{"id":"U9","member_openid":"M9","is_you":true}]`, ""))
+	if len(got) != 4 {
+		t.Fatalf("events=%d", len(got))
+	}
+	want := []bool{false, false, false, true}
+	for i, ev := range got {
+		if ev.Mentioned != want[i] {
+			t.Fatalf("event %d mentioned=%v, want %v", i, ev.Mentioned, want[i])
+		}
+	}
+	if got[2].RawMessage != "@成员 闲聊三" {
+		t.Fatalf("foreign mention not restored: %q", got[2].RawMessage)
+	}
+	if got[3].RawMessage != "找我" {
+		t.Fatalf("bot mention not dropped: %q", got[3].RawMessage)
+	}
+}
+
+// TestFullGroupMessageStripsMentionsFromContent 断言 GROUP_MESSAGE_CREATE 正文剥完的
+// 完整字符串相等(含空格), 而不是只做包含匹配。
+func TestFullGroupMessageStripsMentionsFromContent(t *testing.T) {
+	bot, _ := newTestBot(t)
+	var got []*core.Event
+	bot.SetEventHandler(func(ev *core.Event) { got = append(got, ev) })
+	cases := []struct {
+		id, content, mentions, want string
+	}{
+		{"M1", "<@M3> 看看这个", `,"mentions":[{"id":"U3","member_openid":"M3","username":"成员三"}]`, "@成员三 看看这个"},
+		{"M2", "<@BOT> 在吗", `,"mentions":[{"id":"U9","member_openid":"BOT","member_nickname":"小炎","is_you":true}]`, "在吗"},
+		{"M3", "<@ZZZ> 你好", `,"mentions":[]`, "你好"},
+		{"M4", "<@BOT>  <@M3> hi", `,"mentions":[{"id":"U9","member_openid":"BOT","is_you":true},{"id":"U3","member_openid":"M3","username":"成员三"}]`, "@成员三 hi"},
+		{"M5", "前 <@ZZZ> 后", "", "前 后"},
+	}
+	for _, tc := range cases {
+		bot.dispatch(groupMessage(tc.id, tc.content, tc.mentions, ""))
+	}
+	if len(got) != len(cases) {
+		t.Fatalf("events=%d", len(got))
+	}
+	for i, tc := range cases {
+		if ev := got[i]; ev.RawMessage != tc.want {
+			t.Fatalf("%s raw=%q, want %q", tc.id, ev.RawMessage, tc.want)
+		}
+	}
+	// 指向机器人自己的 @ 必须整块消失, 不能以 at 段形式留给模型。
+	for _, seg := range got[1].Message {
+		if seg.Type == "at" {
+			t.Fatalf("bot mention leaked as an at segment: %+v", got[1].Message)
+		}
+	}
+	if text := got[1].Text(); text != "在吗" {
+		t.Fatalf("text segments lost content: %q", text)
+	}
+	// 未知 openid 也不能以 at 段形式出现(裸 openid 不许交给模型)。
+	for _, seg := range got[2].Message {
+		if seg.Type == "at" {
+			t.Fatalf("unknown openid leaked as an at segment: %+v", got[2].Message)
+		}
+	}
+	// 他人 @ 还原成 at 段, 记录用户标识与昵称。
+	segs := got[0].Message
+	if len(segs) != 2 || segs[0].Type != "at" || segs[0].Data["qq"] != "U3" || segs[0].Data["name"] != "成员三" {
+		t.Fatalf("known mention not restored: %+v", segs)
+	}
+	if segs[1].Type != "text" || segs[1].Data["text"] != " 看看这个" {
+		t.Fatalf("text after mention changed: %+v", segs)
+	}
+}
+
+// TestFullGroupMessageWithoutContentIsIgnored: 剥完只剩空白且没有附件时不建 turn。
+func TestFullGroupMessageWithoutContentIsIgnored(t *testing.T) {
+	bot, _ := newTestBot(t)
+	var got []*core.Event
+	bot.SetEventHandler(func(ev *core.Event) { got = append(got, ev) })
+	bot.dispatch(groupMessage("M1", "<@BOT> ", `,"mentions":[{"id":"U9","member_openid":"BOT","is_you":true}]`, ""))
+	if len(got) != 0 {
+		t.Fatalf("empty mention-only message created a turn: %d", len(got))
+	}
+	// 有附件时正文为空也要保留这条消息。
+	bot.dispatch(groupMessage("M2", "<@BOT>", `,"mentions":[{"id":"U9","member_openid":"BOT","is_you":true}]`,
+		`,"attachments":[{"url":"https://example.com/a.png","content_type":"image/png","filename":"a.png"}]`))
+	if len(got) != 1 || got[0].RawMessage != "" || !got[0].HasImage() {
+		t.Fatalf("attachment-only message lost: %+v", got)
 	}
 }

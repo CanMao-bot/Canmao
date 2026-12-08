@@ -401,6 +401,7 @@ type inboundUser struct {
 	MemberNickname string `json:"member_nickname"`
 	UserOpenid     string `json:"user_openid"`
 	Avatar         string `json:"avatar"`
+	IsYou          bool   `json:"is_you"`
 }
 
 type inboundAttachment struct {
@@ -455,43 +456,90 @@ func parseEventTime(value string) int64 {
 	return time.Now().Unix()
 }
 
-// mentionInfo 是被 @ 成员的信息: user 是用户标识, name 是显示名。
-type mentionInfo struct{ user, name string }
+// mentionInfo 是被 @ 成员的信息: user 是用户标识, name 是显示名,
+// self 表示这条 @ 指向机器人自己。
+type mentionInfo struct {
+	user, name string
+	self       bool
+}
+
+// mentionPiece 是正文拆分后的片段: 要么是普通文本, 要么是一个 @ 成员。
+type mentionPiece struct {
+	text string
+	at   bool
+	qq   string
+	name string
+}
 
 // splitMentions 把消息正文中的 <@成员标识> 拆成文本段和 at 段, 同时生成可读的纯文本。
 // at 段记录用户标识; 没有成员信息时退化为成员标识本身。
-func splitMentions(content string, names map[string]mentionInfo) ([]core.Segment, string, []string) {
+// strip 用于 GROUP_MESSAGE_CREATE: 平台没有剥掉正文里的 <@openid>, 需要自己处理 ——
+// 已知成员还原成 @昵称, 指向机器人自己或未知成员的标记整块丢弃(连同其后的一个空格),
+// 最终把首尾空格收掉, 避免给模型留下裸 openid 或 @机器人自己的噪声。
+func splitMentions(content string, names map[string]mentionInfo, strip bool) ([]core.Segment, string) {
 	if !strings.Contains(content, "<@") {
-		return []core.Segment{core.TextSegment(content)}, content, nil
+		return []core.Segment{core.TextSegment(content)}, content
 	}
-	var segs []core.Segment
-	raw := strings.Builder{}
-	var ids []string
+	var pieces []mentionPiece
 	last := 0
 	for _, loc := range mentionToken.FindAllStringSubmatchIndex(content, -1) {
 		if pre := content[last:loc[0]]; pre != "" {
-			segs = append(segs, core.TextSegment(pre))
-			raw.WriteString(pre)
+			pieces = append(pieces, mentionPiece{text: pre})
 		}
 		id := content[loc[2]:loc[3]]
-		ids = append(ids, id)
-		info, ok := names[id]
-		if !ok {
-			info = mentionInfo{user: id}
+		info, known := names[id]
+		last = loc[1]
+		if strip && (!known || info.self) {
+			// 整块丢弃, 并吃掉标记后的一个空格, 免得剥完残留双空格。
+			if last < len(content) && content[last] == ' ' {
+				last++
+			}
+			continue
 		}
-		segs = append(segs, core.Segment{Type: "at", Data: map[string]interface{}{"qq": info.user, "name": info.name}})
 		display := info.name
 		if display == "" {
 			display = "成员"
 		}
-		raw.WriteString("@" + display)
-		last = loc[1]
+		pieces = append(pieces, mentionPiece{text: "@" + display, at: true, qq: info.user, name: info.name})
 	}
 	if tail := content[last:]; tail != "" {
-		segs = append(segs, core.TextSegment(tail))
-		raw.WriteString(tail)
+		pieces = append(pieces, mentionPiece{text: tail})
 	}
-	return segs, raw.String(), ids
+	if strip {
+		for len(pieces) > 0 && !pieces[0].at {
+			pieces[0].text = strings.TrimLeft(pieces[0].text, " ")
+			if pieces[0].text != "" {
+				break
+			}
+			pieces = pieces[1:]
+		}
+		for len(pieces) > 0 {
+			lastIdx := len(pieces) - 1
+			if pieces[lastIdx].at {
+				break
+			}
+			pieces[lastIdx].text = strings.TrimRight(pieces[lastIdx].text, " ")
+			if pieces[lastIdx].text != "" {
+				break
+			}
+			pieces = pieces[:lastIdx]
+		}
+	}
+	var segs []core.Segment
+	raw := strings.Builder{}
+	for _, piece := range pieces {
+		if piece.at {
+			data := map[string]interface{}{"qq": piece.qq}
+			if piece.name != "" {
+				data["name"] = piece.name
+			}
+			segs = append(segs, core.Segment{Type: "at", Data: data})
+		} else if piece.text != "" {
+			segs = append(segs, core.TextSegment(piece.text))
+		}
+		raw.WriteString(piece.text)
+	}
+	return segs, raw.String()
 }
 
 func attachmentSegments(list []inboundAttachment) []core.Segment {
@@ -552,7 +600,7 @@ func (c *QQBot) onMessageEvent(kind string, raw []byte, outerID string) {
 	names := map[string]mentionInfo{}
 	for _, x := range m.Mentions {
 		user := firstNonEmpty(x.ID, x.MemberOpenid)
-		info := mentionInfo{user: user, name: firstNonEmpty(x.MemberNickname, x.Username)}
+		info := mentionInfo{user: user, name: firstNonEmpty(x.MemberNickname, x.Username), self: x.IsYou}
 		names[x.MemberOpenid] = info
 		if x.ID != "" {
 			names[x.ID] = info
@@ -561,23 +609,29 @@ func (c *QQBot) onMessageEvent(kind string, raw []byte, outerID string) {
 			c.people.put(groupID, user, person{memberID: x.MemberOpenid, nickname: info.name})
 		}
 	}
-	segs, rawText, tokens := splitMentions(m.Content, names)
-	segs = append(segs, attachmentSegments(m.Attachments)...)
+	// GROUP_AT_MESSAGE_CREATE 由平台剥掉 @ 记号; GROUP_MESSAGE_CREATE 不剥,
+	// 两类行为不同, 只有后者需要自己还原/丢弃正文里的 <@openid>。
+	segs, rawText := splitMentions(m.Content, names, kind == eventGroupMessage)
+	attachments := attachmentSegments(m.Attachments)
+	segs = append(segs, attachments...)
 
-	// 每条群消息都确保机器人在该群的成员标识在后台刷新, 以便识别全量消息里的 @。
-	// SelfMemberID 只读缓存, 不在接收路径上发起网络请求。
+	// 判 @ 只看 mentions[].is_you 与事件类型: mentions 可能整键缺失或为空数组,
+	// 而 @ 了别人时 len(mentions) > 0, 都不能作为依据。
 	mentioned := kind == eventGroupATMessage
-	if isGroup && !mentioned && len(tokens) > 0 {
-		if self := c.SelfMemberID(groupID); self != "" {
-			for _, id := range tokens {
-				if id == self {
-					mentioned = true
-					break
-				}
-			}
+	for _, x := range m.Mentions {
+		if x.IsYou {
+			mentioned = true
+			break
 		}
-	} else if isGroup {
+	}
+	if isGroup {
+		// 只维护机器人在群内的成员标识缓存(需要时后台刷新), 不参与 @ 判定。
 		c.SelfMemberID(groupID)
+	}
+
+	// 剥完只剩空白且没有附件: 没有可处理的内容, 不建 turn。
+	if strings.TrimSpace(rawText) == "" && len(attachments) == 0 {
+		return
 	}
 
 	ext := sceneExt(m.MessageScene.Ext)
