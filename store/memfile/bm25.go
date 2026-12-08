@@ -14,7 +14,7 @@ import (
 )
 
 // IndexVersion 变化时缓存整体重建，避免读到旧结构。
-const IndexVersion = 2
+const IndexVersion = 3
 
 // metaFieldBoost 是 frontmatter 元信息（name/description/tags）的字段权重。
 // 取 2.0 的理由：元信息是作者自己写的一句话摘要，命中等价于正文一次完整命中
@@ -36,12 +36,12 @@ type FileState struct {
 
 // IndexedChunk 是落盘索引里的一段正文。保留元信息是为了检索时不再读文件。
 type IndexedChunk struct {
-	Path        string         `json:"path"`
-	StartLine   int            `json:"start_line"`
-	EndLine     int            `json:"end_line"`
-	Heading     string         `json:"heading,omitempty"`
-	Length      int            `json:"length"`
-	TF          map[string]int `json:"tf"`
+	Path      string         `json:"path"`
+	StartLine int            `json:"start_line"`
+	EndLine   int            `json:"end_line"`
+	Heading   string         `json:"heading,omitempty"`
+	Length    int            `json:"length"`
+	TF        map[string]int `json:"tf"`
 	// Meta 是 frontmatter 元信息（name/description/tags）的词频，单独计分：
 	// 它不参与正文长度归一化，命中权重由 metaFieldBoost 决定。
 	Meta        map[string]int `json:"meta,omitempty"`
@@ -50,6 +50,7 @@ type IndexedChunk struct {
 	Description string         `json:"description,omitempty"`
 	Tags        []string       `json:"tags,omitempty"`
 	Project     string         `json:"project,omitempty"`
+	Scope       string         `json:"scope,omitempty"`
 	Importance  int            `json:"importance,omitempty"`
 	Status      string         `json:"status,omitempty"`
 }
@@ -114,6 +115,7 @@ func (f *FS) buildChunks(rel, raw string) []IndexedChunk {
 			Description: fm.Description,
 			Tags:        fm.Tags,
 			Project:     fm.Project,
+			Scope:       fm.Scope,
 			Importance:  fm.Importance,
 			Status:      fm.EffectiveStatus(),
 		})
@@ -312,6 +314,7 @@ func chunkFrontmatter(c IndexedChunk) Frontmatter {
 		Description: c.Description,
 		Tags:        c.Tags,
 		Project:     c.Project,
+		Scope:       c.Scope,
 		Importance:  c.Importance,
 		Status:      c.Status,
 	}

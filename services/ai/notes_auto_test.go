@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -169,6 +171,14 @@ func TestAutoNotesStayOffMainPath(t *testing.T) {
 	}
 	if len(files) != 4 {
 		t.Fatalf("应生成 4 篇笔记, got=%d", len(files))
+	}
+	// 笔记必须带私聊作用域，且私聊内容不能被群检索看到（群与私聊隔离的前提）。
+	body, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "scope: private:user-1") {
+		t.Fatalf("私聊笔记缺少 scope 元信息:\n%s", body)
 	}
 }
 

@@ -268,10 +268,12 @@ func (f *FS) atomicWrite(rel string, data []byte) error {
 // Filter 是列表/检索共用的元信息过滤条件。
 // Status 为空时只看 active；传 "all" 或 "*" 表示不过滤状态。
 // Tags 要求全部命中；Project 为空表示不限制。
+// Scopes 为空表示不限制；非空时 scope 必须精确命中其中之一（用于群/私聊隔离）。
 type Filter struct {
 	Status  []string
 	Tags    []string
 	Project string
+	Scopes  []string
 }
 
 // Match 判断一条元信息是否满足过滤条件。
@@ -298,6 +300,19 @@ func (fl Filter) Match(fm Frontmatter) bool {
 	}
 	if fl.Project != "" && !strings.EqualFold(strings.TrimSpace(fm.Project), strings.TrimSpace(fl.Project)) {
 		return false
+	}
+	if len(fl.Scopes) > 0 {
+		scope := strings.TrimSpace(fm.Scope)
+		matched := false
+		for _, want := range fl.Scopes {
+			if want = strings.TrimSpace(want); want != "" && strings.EqualFold(scope, want) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
 	}
 	for _, want := range fl.Tags {
 		want = strings.TrimSpace(want)
@@ -342,7 +357,10 @@ func (f *FS) walkNotes() ([]noteFile, error) {
 			if rerr != nil {
 				return rerr
 			}
-			if filepath.ToSlash(rel) == "index" {
+			relSlash := filepath.ToSlash(rel)
+			if relSlash == "index" || relSlash == "scopes" {
+				// index 是检索缓存；scopes 是自动笔记按作用域拆分的独立根目录，
+				// 必须由各自的 FS 检索，不能让根目录的检索把它们混在一起。
 				return filepath.SkipDir
 			}
 			return nil

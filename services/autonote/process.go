@@ -233,6 +233,7 @@ func (s *Service) writeNote(ctx context.Context, scope Scope, day string, d *Dra
 			Description: desc,
 			Tags:        sanitizeTags(d.Tags),
 			Project:     project,
+			Scope:       scope.Key(),
 			Importance:  clampImportance(d.Importance),
 			Status:      memfile.StatusActive,
 			CreatedAt:   now,
@@ -247,7 +248,7 @@ func (s *Service) writeNote(ctx context.Context, scope Scope, day string, d *Dra
 	if err := fs.Write(ctx, note); err != nil {
 		return "", "", err
 	}
-	if err := s.appendIndex(ctx, fs, day, rel, title, indexLine); err != nil {
+	if err := s.appendIndex(ctx, fs, day, rel, scope, title, indexLine); err != nil {
 		return "", "", err
 	}
 	return rel, indexLine, nil
@@ -275,7 +276,7 @@ func uniqueNotePath(ctx context.Context, fs *memfile.FS, day, slug, digest strin
 	return "", fmt.Errorf("同名笔记过多: %s", slug)
 }
 
-func (s *Service) appendIndex(ctx context.Context, fs *memfile.FS, day, notePath, title, line string) error {
+func (s *Service) appendIndex(ctx context.Context, fs *memfile.FS, day, notePath string, scope Scope, title, line string) error {
 	indexPath := path.Join("daily", day+".md")
 	if _, err := fs.Read(ctx, indexPath); err != nil {
 		if !os.IsNotExist(err) {
@@ -288,6 +289,7 @@ func (s *Service) appendIndex(ctx context.Context, fs *memfile.FS, day, notePath
 				Name:        day + " 笔记索引",
 				Description: day + " 的主题笔记列表",
 				Tags:        []string{"daily"},
+				Scope:       scope.Key(),
 				Status:      memfile.StatusActive,
 				CreatedAt:   now,
 				UpdatedAt:   now,

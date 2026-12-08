@@ -25,10 +25,13 @@ const (
 // 时间统一用字符串保存（RFC3339 或用户自己的写法），保证读进来再写出去
 // 不会被 Go 的时间格式悄悄改写，git diff 干净。
 type Frontmatter struct {
-	Name         string                 `yaml:"name,omitempty"`
-	Description  string                 `yaml:"description,omitempty"`
-	Tags         []string               `yaml:"tags,omitempty"`
-	Project      string                 `yaml:"project,omitempty"`
+	Name        string   `yaml:"name,omitempty"`
+	Description string   `yaml:"description,omitempty"`
+	Tags        []string `yaml:"tags,omitempty"`
+	Project     string   `yaml:"project,omitempty"`
+	// Scope 是笔记的可见范围（如 group:<群标识> / private:<用户标识>）。
+	// 检索默认不限制；带 Scopes 过滤时没有 scope 的旧笔记不会出现。
+	Scope        string                 `yaml:"scope,omitempty"`
 	Importance   int                    `yaml:"importance,omitempty"`
 	Status       string                 `yaml:"status,omitempty"`
 	CreatedAt    string                 `yaml:"created_at,omitempty"`
