@@ -19,6 +19,7 @@ type FS struct {
 
 	mu       sync.Mutex
 	locks    map[string]*sync.Mutex
+	indexMu  sync.Mutex
 	searcher Searcher
 }
 

@@ -166,6 +166,11 @@ func main() {
 			} else if lerr := memFS.EnsureLayout(); lerr != nil {
 				log.Printf("[memory] 文件记忆层布局失败: %v", lerr)
 			} else {
+				var vectorizer memfile.Vectorizer
+				if embedder != nil {
+					vectorizer = memory.NewEmbedderVectorizer(embedder)
+				}
+				memFS.SetSearcher(memfile.NewHybridSearcher(memFS, vectorizer))
 				log.Printf("[memory] 文件记忆层已就绪: %s", memFS.Root())
 			}
 		}
