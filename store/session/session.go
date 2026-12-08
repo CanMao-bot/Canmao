@@ -594,22 +594,51 @@ func (s *Store) Switch(scope string, groupID, userID string, id int64) error {
 	})
 }
 
-// Append 追加消息到指定会话
+// Append 追加消息到指定会话。
+//
+// 读-改-写走 revision CAS：先读快照，再 `WHERE id=? AND revision=?` 条件写，
+// 冲突（RowsAffected=0）说明另一个进程在读取之后追加过，必须重读合并后重试。
+// 不能改成"读全量直接写回"——那正是跨进程丢更新的来源。
 func (s *Store) Append(id int64, msgs []Message, maxWindow int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	se, err := s.getByIDLocked(id)
-	if err != nil || se == nil {
-		return fmt.Errorf("会话不存在: %w", err)
+	const maxAttempts = 8
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		se, err := s.getByIDLocked(id)
+		if err != nil {
+			return err
+		}
+		if se == nil {
+			return fmt.Errorf("会话不存在: %d", id)
+		}
+		merged := make([]Message, 0, len(se.Messages)+len(msgs))
+		merged = append(merged, se.Messages...)
+		merged = append(merged, msgs...)
+		if maxWindow > 0 && len(merged) > maxWindow {
+			merged = merged[len(merged)-maxWindow:]
+		}
+		raw, err := json.Marshal(merged)
+		if err != nil {
+			return err
+		}
+		res, err := s.db.Exec(`UPDATE sessions SET messages=?, updated_at=?, revision=revision+1 WHERE id=? AND revision=?`,
+			string(raw), time.Now().Unix(), id, se.Revision)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 1 {
+			return nil
+		}
+		// 冲突：另一个进程先提交了。退避后重读，避免双方持续对撞。
+		if attempt+1 < maxAttempts {
+			time.Sleep(time.Duration(attempt+1) * time.Millisecond)
+		}
 	}
-	se.Messages = append(se.Messages, msgs...)
-	if maxWindow > 0 && len(se.Messages) > maxWindow {
-		se.Messages = se.Messages[len(se.Messages)-maxWindow:]
-	}
-	raw, _ := json.Marshal(se.Messages)
-	_, err = s.db.Exec(`UPDATE sessions SET messages=?, updated_at=?, revision=revision+1 WHERE id=?`,
-		string(raw), time.Now().Unix(), id)
-	return err
+	return ErrConflict
 }
 
 // SetSummary 替换摘要；空串明确表示清除。

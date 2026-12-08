@@ -405,3 +405,76 @@ func TestGetCurrentHasSingleWinnerAcrossStores(t *testing.T) {
 		}
 	}
 }
+
+// ---- Append 的 revision CAS ----
+
+// TestAppendKeepsConcurrentMessagesAcrossStores 两个 Store 同时追加：
+// 任何一条消息都不能被"读全量再写回"覆盖掉。
+func TestAppendKeepsConcurrentMessagesAcrossStores(t *testing.T) {
+	dir := t.TempDir()
+	a, b := openTwoStores(t, dir)
+	ses, err := a.Create("group", "77", "", "并发追加")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const perStore = 12
+	var wg sync.WaitGroup
+	errCh := make(chan error, perStore*2)
+	work := func(st *Store, tag string) {
+		defer wg.Done()
+		for i := 0; i < perStore; i++ {
+			msg := Message{Role: "user", Content: fmt.Sprintf("%s-%d", tag, i), Time: int64(i)}
+			if err := st.Append(ses.ID, []Message{msg}, 0); err != nil {
+				errCh <- fmt.Errorf("%s-%d: %w", tag, i, err)
+				return
+			}
+		}
+	}
+	wg.Add(2)
+	go work(a, "a")
+	go work(b, "b")
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	got, err := a.Get(ses.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != perStore*2 {
+		t.Fatalf("追加后消息数=%d, want %d（存在丢更新）", len(got.Messages), perStore*2)
+	}
+	if got.Revision != int64(perStore*2) {
+		t.Fatalf("revision=%d, want %d", got.Revision, perStore*2)
+	}
+	seen := map[string]bool{}
+	for _, m := range got.Messages {
+		seen[m.Content] = true
+	}
+	if len(seen) != perStore*2 {
+		t.Fatalf("出现重复或缺失消息：唯一内容=%d", len(seen))
+	}
+}
+
+// TestAppendCASRespectsWindow 冲突重试后仍必须按窗口裁剪，不能因为重试把窗口丢掉。
+func TestAppendCASRespectsWindow(t *testing.T) {
+	s := newStore(t)
+	ses, err := s.Create("private", "", "88", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if err := s.Append(ses.ID, []Message{{Role: "user", Content: fmt.Sprintf("m%d", i), Time: int64(i)}}, 3); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.Get(ses.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != 3 || got.Messages[0].Content != "m2" || got.Messages[2].Content != "m4" {
+		t.Fatalf("窗口裁剪错误: %+v", got.Messages)
+	}
+}
