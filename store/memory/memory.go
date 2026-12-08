@@ -66,6 +66,12 @@ func New(dataDir string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db}
+	// WAL + busy_timeout：回滚日志每次提交都要建/删 journal 并多次 fsync，
+	// 是 store 层写延迟的主要来源。详见 store/schema.EnableWAL 的注释。
+	if err := schema.EnableWAL(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("设置记忆数据库 PRAGMA: %w", err)
+	}
 	if _, err := db.Exec(memoriesSQL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("初始化记忆表: %w", err)

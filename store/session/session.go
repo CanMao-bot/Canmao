@@ -74,8 +74,21 @@ func New(dataDir string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("打开会话数据库: %w", err)
 	}
+	// B5 实测：放开到 4 条连接对写入路径毫无收益（conc=1/4/8/16 的 p50 与吞吐
+	// 完全相同），因为本包所有写与大部分读都在 s.mu 这把普通 Mutex 后面串行，
+	// 瓶颈不在连接数；只有不持锁的 List 能吃到并发，纯读微基准因此快约 25%
+	// （7.2k→9.3k 次/秒），但该量级远高于真实负载，而代价是 busy_timeout 从
+	// 「唯一连接上的设置」退化为「仅一条连接生效」。故保持 1。
+	// 数据见 docs/B5-REPORT.md 与 store/schema.EnableWAL 的说明。
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db}
+	// WAL + busy_timeout：回滚日志每次提交都要建/删 journal 并多次 fsync，
+	// 而这里每次工具调用要做 2~3 次同步提交（BeginStep/UpdateStep），是端到端
+	// 延迟的主要来源。详见 store/schema.EnableWAL 的注释。
+	if err := schema.EnableWAL(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("设置会话数据库 PRAGMA: %w", err)
+	}
 	if err := s.migrateLegacy(); err != nil {
 		db.Close()
 		return nil, err

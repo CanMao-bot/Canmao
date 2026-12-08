@@ -109,11 +109,10 @@ func New(dir string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db}
-	for _, q := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`} {
-		if _, err := db.Exec(q); err != nil {
-			db.Close()
-			return nil, err
-		}
+	// WAL + busy_timeout 与本仓库其他 store 统一走 store/schema.EnableWAL。
+	if err := schema.EnableWAL(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("设置社群数据库 PRAGMA: %w", err)
 	}
 	for _, table := range tableOrder {
 		if _, err := db.Exec(tables[table]); err != nil {
