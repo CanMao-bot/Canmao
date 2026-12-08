@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -39,6 +40,107 @@ type Session struct {
 type Store struct {
 	db *sql.DB
 	mu sync.Mutex
+}
+
+// migrateLegacyTestHook 是崩溃恢复测试的中断点注入，生产路径恒为 nil。
+// 参数是本次事务内已处理（新插入）的旧会话行数。
+var migrateLegacyTestHook func(inserted int)
+
+// queryer 是 *sql.DB、*sql.Conn 与 *txConn 的共同读取/写入子集。
+// 事务体内必须把 tx 传进来，不能回落到 s.db：conns=1 时事务独占唯一连接，
+// 任何走 s.db 的语句都会等自己，直接死锁。
+type queryer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+// txConn 是一个显式 BEGIN IMMEDIATE 的事务。
+//
+// 不用 s.db.Begin(): 它发的是 deferred BEGIN，先读后写时两个进程都能通过
+// 第一次 SELECT，第二个进程在升级写锁时才拿到 SQLITE_BUSY，而且它读到的
+// 是旧快照，重试必须整段重来。BEGIN IMMEDIATE 在进入事务时就拿写锁，
+// 把跨进程冲突前移到事务起点，由 busy_timeout 统一退避。
+type txConn struct {
+	ctx  context.Context
+	conn *sql.Conn
+}
+
+func (s *Store) withImmediateTx(fn func(tx *txConn) error) (err error) {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		conn.Close()
+		return err
+	}
+	tx := &txConn{ctx: ctx, conn: conn}
+	done := false
+	defer func() {
+		if !done {
+			_ = tx.Rollback()
+		}
+	}()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	done = true
+	return nil
+}
+
+func (t *txConn) Exec(query string, args ...any) (sql.Result, error) {
+	return t.conn.ExecContext(t.ctx, query, args...)
+}
+
+func (t *txConn) Query(query string, args ...any) (*sql.Rows, error) {
+	return t.conn.QueryContext(t.ctx, query, args...)
+}
+
+func (t *txConn) QueryRow(query string, args ...any) *sql.Row {
+	return t.conn.QueryRowContext(t.ctx, query, args...)
+}
+
+func (t *txConn) Commit() error {
+	if _, err := t.conn.ExecContext(t.ctx, `COMMIT`); err != nil {
+		_, _ = t.conn.ExecContext(t.ctx, `ROLLBACK`)
+		t.conn.Close()
+		return err
+	}
+	return t.conn.Close()
+}
+
+func (t *txConn) Rollback() error {
+	_, err := t.conn.ExecContext(t.ctx, `ROLLBACK`)
+	if cerr := t.conn.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// tableColumns 返回表的列名集合；表不存在时返回空集合。
+// PRAGMA 的参数不能用占位符，这里的表名都是包内常量，不接受外部输入。
+func tableColumns(q queryer, table string) (map[string]bool, error) {
+	rows, err := q.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt any
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols[name] = true
+	}
+	return cols, rows.Err()
 }
 
 // sessionTables 是会话表的建表语句。用户与群以平台标识(文本)记录。
@@ -161,37 +263,69 @@ func New(dataDir string) (*Store, error) {
 	return s, nil
 }
 
-// migrateLegacy 将旧版 sessions 表(key/messages/updated_at)迁移到新结构
+// migrateLegacy 将旧版 sessions 表(key/messages/updated_at)迁移到新结构。
+//
+// 整个迁移必须是一个事务：RENAME → 重建 → 循环复制 → DROP，任何一步中断
+// 都要整体回滚，下次启动可以安全重跑。判定条件也不再只认"新表里没有 scope
+// 列"：只要 sessions_legacy 还在，就说明上次迁移中断，必须进入恢复流程。
+// 这样即使崩溃发生在旧代码（无事务）留下的"新旧两表并存"状态，也能补齐。
 func (s *Store) migrateLegacy() error {
-	rows, err := s.db.Query(`PRAGMA table_info(sessions)`)
+	needed, err := s.legacyMigrationNeeded()
 	if err != nil {
 		return err
 	}
-	cols := map[string]bool{}
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dflt interface{}
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			rows.Close()
+	if !needed {
+		return nil
+	}
+	return s.withImmediateTx(func(tx *txConn) error {
+		return s.migrateLegacyTx(tx)
+	})
+}
+
+// legacyMigrationNeeded 只在事务外做结构探测；真正的判定会在事务内重做一次。
+func (s *Store) legacyMigrationNeeded() (bool, error) {
+	sessionsCols, err := tableColumns(s.db, "sessions")
+	if err != nil {
+		return false, err
+	}
+	legacyCols, err := tableColumns(s.db, "sessions_legacy")
+	if err != nil {
+		return false, err
+	}
+	// 没有旧结构，也没有中断残留：交给后续 CREATE IF NOT EXISTS。
+	if len(legacyCols) == 0 && !sessionsCols["key"] {
+		return false, nil
+	}
+	if sessionsCols["scope"] && len(legacyCols) == 0 {
+		return false, nil // 已是新结构
+	}
+	return true, nil
+}
+
+// migrateLegacyTx 在事务内执行迁移，事务体内的一切读写都走 tx。
+func (s *Store) migrateLegacyTx(tx *txConn) error {
+	sessionsCols, err := tableColumns(tx, "sessions")
+	if err != nil {
+		return err
+	}
+	legacyCols, err := tableColumns(tx, "sessions_legacy")
+	if err != nil {
+		return err
+	}
+	// 两张旧结构表同时存在无法判断哪份才是最新的，宁可停下也不猜。
+	if sessionsCols["key"] && len(legacyCols) > 0 {
+		return fmt.Errorf("迁移: sessions 与 sessions_legacy 同时是旧结构, 需人工检查")
+	}
+	if sessionsCols["key"] {
+		if _, err := tx.Exec(`ALTER TABLE sessions RENAME TO sessions_legacy`); err != nil {
+			return fmt.Errorf("迁移: 重命名旧表失败: %w", err)
+		}
+		if legacyCols, err = tableColumns(tx, "sessions_legacy"); err != nil {
 			return err
 		}
-		cols[name] = true
 	}
-	rows.Close()
-
-	// 新结构含 scope 列, 旧结构含 key 列
-	if cols["scope"] {
-		return nil // 已是新结构
-	}
-	if !cols["key"] {
-		return nil // 无 sessions 表或未知结构, 交由后续 CREATE 处理
-	}
-
-	// 备份并读取旧数据
-	if _, err := s.db.Exec(`ALTER TABLE sessions RENAME TO sessions_legacy`); err != nil {
-		return fmt.Errorf("迁移: 重命名旧表失败: %w", err)
+	if len(legacyCols) == 0 {
+		return nil
 	}
 
 	type legacyRow struct {
@@ -200,7 +334,7 @@ func (s *Store) migrateLegacy() error {
 		updated  int64
 	}
 	var legacy []legacyRow
-	rs, err := s.db.Query(`SELECT key, messages, updated_at FROM sessions_legacy`)
+	rs, err := tx.Query(`SELECT key, messages, updated_at FROM sessions_legacy`)
 	if err != nil {
 		return fmt.Errorf("迁移: 读取旧数据失败: %w", err)
 	}
@@ -212,48 +346,66 @@ func (s *Store) migrateLegacy() error {
 		}
 		legacy = append(legacy, r)
 	}
+	if err := rs.Err(); err != nil {
+		rs.Close()
+		return err
+	}
 	rs.Close()
 
-	// 重建新表
-	createSQL := `CREATE TABLE IF NOT EXISTS sessions (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		scope TEXT NOT NULL,
-		group_id INTEGER NOT NULL DEFAULT 0,
-		user_id INTEGER NOT NULL DEFAULT 0,
-		title TEXT DEFAULT '',
-		summary TEXT DEFAULT '',
-		messages TEXT DEFAULT '[]',
-		created_at INTEGER DEFAULT 0,
-		updated_at INTEGER DEFAULT 0
-	)`
-	if _, err := s.db.Exec(createSQL); err != nil {
+	// 先确保目标表存在；session_state 也必须在这里建好，否则下面的指针写入
+	// 会在"只有旧 sessions 表"的库上失败。
+	if _, err := tx.Exec(sessionTables["sessions"]); err != nil {
 		return fmt.Errorf("迁移: 重建表失败: %w", err)
 	}
+	if _, err := tx.Exec(sessionTables["session_state"]); err != nil {
+		return fmt.Errorf("迁移: 初始化当前会话表失败: %w", err)
+	}
 
-	// 插入旧数据, key 格式: g<group>_u<user> 或 p<user>
-	for _, r := range legacy {
+	migrated := 0
+	for i, r := range legacy {
 		scope, gid, uid := parseLegacyKey(r.key)
 		now := r.updated
 		if now == 0 {
 			now = time.Now().Unix()
 		}
-		res, err := s.db.Exec(
-			`INSERT INTO sessions(scope, group_id, user_id, title, messages, created_at, updated_at) VALUES(?,?,?,?,?,?,?)`,
-			scope, gid, uid, "", r.messages, now, now)
-		if err != nil {
-			return fmt.Errorf("迁移: 插入数据失败: %w", err)
+		// 幂等：上次迁移可能已经复制过这一行（旧代码在循环中途崩溃）。
+		var id int64
+		err := tx.QueryRow(
+			`SELECT id FROM sessions WHERE scope=? AND group_id=? AND user_id=? AND messages=? LIMIT 1`,
+			scope, gid, uid, r.messages).Scan(&id)
+		switch {
+		case err == sql.ErrNoRows:
+			res, err := tx.Exec(
+				`INSERT INTO sessions(scope, group_id, user_id, title, messages, created_at, updated_at) VALUES(?,?,?,?,?,?,?)`,
+				scope, gid, uid, "", r.messages, now, now)
+			if err != nil {
+				return fmt.Errorf("迁移: 插入数据失败: %w", err)
+			}
+			if id, err = res.LastInsertId(); err != nil {
+				return fmt.Errorf("迁移: 读取新会话 id 失败: %w", err)
+			}
+			migrated++
+		case err != nil:
+			return fmt.Errorf("迁移: 检查已有数据失败: %w", err)
 		}
-		id, _ := res.LastInsertId()
-		// 记录为当前会话
-		_, _ = s.db.Exec(`INSERT OR REPLACE INTO session_state(scope, group_id, user_id, current_id) VALUES(?,?,?,?)`,
-			scope, gid, uid, id)
+		// 只在没有当前指针时补，避免恢复时覆盖用户后来切换过的会话。
+		if _, err := tx.Exec(
+			`INSERT INTO session_state(scope, group_id, user_id, current_id) VALUES(?,?,?,?)
+			 ON CONFLICT(scope, group_id, user_id) DO NOTHING`,
+			scope, gid, uid, id); err != nil {
+			return fmt.Errorf("迁移: 写入当前会话失败: %w", err)
+		}
+		if migrateLegacyTestHook != nil {
+			migrateLegacyTestHook(i + 1)
+		}
 	}
 
-	// 删除旧表
-	if _, err := s.db.Exec(`DROP TABLE sessions_legacy`); err != nil {
+	if _, err := tx.Exec(`DROP TABLE IF EXISTS sessions_legacy`); err != nil {
 		return fmt.Errorf("迁移: 删除旧表失败: %w", err)
 	}
-	fmt.Printf("[session] 已迁移 %d 条旧会话记录\n", len(legacy))
+	if migrated > 0 {
+		fmt.Printf("[session] 已迁移 %d 条旧会话记录\n", migrated)
+	}
 	return nil
 }
 
