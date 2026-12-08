@@ -131,19 +131,66 @@ func (s *Service) capture(ctx context.Context, scriptPath string, args map[strin
 	return s.imageHandler(ctx, name, data, send)
 }
 
+// probePython verifies that a LookPath hit actually runs. Windows ships
+// "python3.exe"/"python.exe" app execution alias stubs in WindowsApps that
+// LookPath finds happily but that exit with 9009 ("Python was not found") for
+// every argument, so LookPath alone is not proof of a usable interpreter.
+func probePython(program string, prefix []string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	args := append(append([]string{}, prefix...), "-c", "print(1)")
+	cmd := exec.CommandContext(ctx, program, args...)
+	cmd.WaitDelay = time.Second
+	configureProcess(cmd)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return fmt.Errorf("探测超时: %w", ctx.Err())
+	}
+	if err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail != "" {
+			return fmt.Errorf("%w（%s）", err, detail)
+		}
+		return err
+	}
+	if got := strings.TrimSpace(stdout.String()); got != "1" {
+		return fmt.Errorf("探测输出异常: %q", got)
+	}
+	return nil
+}
+
 func (s *Service) pythonCommand() (string, []string, error) {
 	if s.cfg.Python != "" {
 		return s.cfg.Python, nil, nil
 	}
-	for _, candidate := range []string{"python3", "python", "py"} {
-		if path, err := exec.LookPath(candidate); err == nil {
-			if candidate == "py" {
-				return path, []string{"-3"}, nil
-			}
-			return path, nil, nil
-		}
+	candidates := []struct {
+		name string
+		args []string
+	}{
+		{"python3", nil},
+		{"python", nil},
+		{"py", []string{"-3"}}, // The py launcher needs -3 to pick a Python 3 install.
 	}
-	return "", nil, fmt.Errorf("未找到Python，请安装Python或配置web.python")
+	var rejected []string
+	for _, candidate := range candidates {
+		path, err := exec.LookPath(candidate.name)
+		if err != nil {
+			continue
+		}
+		if err := probePython(path, candidate.args); err != nil {
+			rejected = append(rejected, fmt.Sprintf("%s: %v", path, err))
+			continue
+		}
+		return path, candidate.args, nil
+	}
+	message := "未找到可用的Python，请安装Python或配置web.python"
+	if len(rejected) > 0 {
+		message += "；以下候选能被找到但无法执行：" + strings.Join(rejected, "；")
+	}
+	message += "。若在 Windows 上看到退出码 9009 或“Python was not found”，可能是 Windows 应用执行别名桩，可在 设置→应用→高级应用设置→应用执行别名 关闭它"
+	return "", nil, fmt.Errorf("%s", message)
 }
 
 func (s *Service) runScript(ctx context.Context, scriptPath string, options map[string]interface{}) (string, error) {

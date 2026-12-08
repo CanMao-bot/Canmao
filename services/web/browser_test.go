@@ -12,7 +12,7 @@ func pythonFixture(t *testing.T) *Service {
 	t.Helper()
 	s := New(Config{})
 	if _, _, err := s.pythonCommand(); err != nil {
-		t.Skip("Python interpreter required for worker protocol test")
+		t.Skipf("跳过 worker 协议测试：本机没有可用的 Python 解释器（%v）", err)
 	}
 	return s
 }
