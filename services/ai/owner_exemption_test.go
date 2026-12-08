@@ -3,7 +3,9 @@ package ai
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,6 +20,7 @@ func TestOwnerToolsBypassAllReviewsWithoutReplayingEffects(t *testing.T) {
 			t.Run(mode+"/"+groupID, func(t *testing.T) {
 				s := securityFixture(t)
 				s.cfg.AI.CommandReview = mode
+				callLimit := toolCallSoftLimit(t, s)
 				var reviews, effects atomic.Int32
 				installTestModel(t, s, func(w http.ResponseWriter, r *http.Request) {
 					reviews.Add(1)
@@ -52,16 +55,15 @@ func TestOwnerToolsBypassAllReviewsWithoutReplayingEffects(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					ctx, cancel := context.WithTimeout(core.WithEvent(context.Background(), securityEvent("1", groupID, "执行操作")), time.Second)
+					ctx := core.WithEvent(context.Background(), securityEvent("1", groupID, "执行操作"))
 					ctx = context.WithValue(ctx, runContextKey{}, run)
 					before := effects.Load()
 					call := callFor(spec.name, `{}`, "owner-call")
 					for i := 0; i < 2; i++ {
-						if result := s.executeTool(ctx, call); result != "executed" {
+						if result := runToolWithWatchdog(t, s, ctx, call, callLimit); result != "executed" {
 							t.Fatal(spec.name, result)
 						}
 					}
-					cancel()
 					steps, err := s.session.Steps(run.ID)
 					if err != nil || len(steps) != 1 || steps[0].Status != "succeeded" || effects.Load() != before+1 {
 						t.Fatal("owner execution was not recorded exactly once", steps, err, effects.Load())
@@ -132,5 +134,77 @@ func TestOwnerNativeQQMutationNeedsNoApproval(t *testing.T) {
 	}
 	if len(sender.actions) != 3 || len(sender.sent) != 0 || s.approvals.Debug() != 0 {
 		t.Fatal("owner QQ mutation required approval")
+	}
+}
+
+// toolCallSoftLimit 从本机当前的实际落盘耗时推导单次工具调用的“卡死”软阈值。
+//
+// executeTool 在工具前后要写 2-3 次 session 步骤记录，每次都是一次同步 SQLite
+// 提交。并发跑多个测试进程时实测（B4 收尾排查）：BeginStep 的 insert_ms 可到
+// 3982ms、UpdateStep 的 update_ms 可到 1869ms，而连接池等待 pool_wait_ms=0、
+// 纯内存的假工具回调始终 0-1ms。也就是说慢的是磁盘 fsync，不是锁竞争，也不是
+// CPU 被抢；固定 5s 会把“磁盘抖一下”误判成死锁。
+//
+// 做法：先做 5 次与执行路径相同的 BeginStep+UpdateStep 往返，取中位数作为当前
+// 基线，再乘 20。一次 executeTool 最多只做 3 次这种提交，20 倍足以覆盖参数校验
+// 与记录以外的固定开销；空闲机器上 20×基线仍小于 5s，因此保留 5s 下限，让真正
+// 的死锁仍能快速暴露。软上限只告警并继续等待，硬上限取 4×软上限：实测 fsync
+// 抖动峰值 5.85s（软上限 5s 时仅 1.17×），4 倍给一次磁盘突发留余量，同时仍能
+// 给真正的挂死一个有界的失败时间。
+func toolCallSoftLimit(t *testing.T, s *Service) time.Duration {
+	t.Helper()
+	ses, err := s.session.Create("private", "", "1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, _, err := s.session.BeginRun(ses.ID, "", "基线")
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples := make([]time.Duration, 0, 5)
+	for i := 0; i < cap(samples); i++ {
+		started := time.Now()
+		step, _, err := s.session.BeginStep(run.ID, fmt.Sprintf("baseline-%d", i), "baseline", "{}")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.session.UpdateStep(step.ID, "succeeded", ""); err != nil {
+			t.Fatal(err)
+		}
+		samples = append(samples, time.Since(started))
+	}
+	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+	limit := 20 * samples[len(samples)/2]
+	if limit < 5*time.Second {
+		limit = 5 * time.Second
+	}
+	return limit
+}
+
+// runToolWithWatchdog 只对单次工具调用做卡死保护：正常路径等待完成 channel，
+// 不把整段测试塞进一个共享的固定 deadline。之前用 1s 上下文包住 24 次调用，
+// 机器忙时后续调用会被误判为 context deadline exceeded（B3 报告里的 flaky）。
+// 现在阈值由 toolCallSoftLimit 按当前磁盘基线派生；超过软上限先告警并继续等，
+// 到硬上限仍未返回才判定卡死，避免把并发下的 fsync 抖动当成死锁。
+func runToolWithWatchdog(t *testing.T, s *Service, parent context.Context, call ToolCall, soft time.Duration) string {
+	t.Helper()
+	hard := 4 * soft
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	done := make(chan string, 1)
+	go func() { done <- s.executeTool(ctx, call) }()
+	select {
+	case result := <-done:
+		return result
+	case <-time.After(soft):
+		t.Logf("[soft-limit] 工具 %s 超过软上限 %s，继续等待至硬上限 %s（疑似磁盘 fsync 抖动，不是死锁）", call.Function.Name, soft, hard)
+		select {
+		case result := <-done:
+			return result
+		case <-time.After(hard - soft):
+			cancel()
+			t.Fatalf("工具 %s 在 %s 内未返回（硬上限，疑似卡死）", call.Function.Name, hard)
+			return ""
+		}
 	}
 }
