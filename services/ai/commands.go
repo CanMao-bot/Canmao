@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -47,6 +48,8 @@ func (s *Service) handleCommands(ctx context.Context, bot *core.Bot, ev *core.Ev
 			return true, s.handleProvider(ctx, bot, ev, arg, isMaster)
 		case "/sched", "/定时":
 			return true, s.handleSchedCmd(ctx, bot, ev, arg, isMaster)
+		case "/mode", "/模式":
+			return true, s.handleModeCommand(bot, ev, arg)
 		}
 		return false, false
 	}
@@ -56,6 +59,8 @@ func (s *Service) handleCommands(ctx context.Context, bot *core.Bot, ev *core.Ev
 		return true, s.handleHelp(ctx, bot, ev, isMaster)
 	case "/sched", "/定时":
 		return true, s.handleSchedCmd(ctx, bot, ev, arg, isMaster)
+	case "/mode", "/模式":
+		return true, s.handleModeCommand(bot, ev, arg)
 	case "/bot":
 		role, _ := s.perm.GetGroupRole(ev.GroupID, ev.UserID)
 		if isMaster || role == "admin" || isAdmin(bot, ev.UserID) {
@@ -129,6 +134,55 @@ func cmdOf(text string) (cmd, arg string) {
 		arg = strings.Join(fields[1:], " ")
 	}
 	return cmd, arg
+}
+
+// ---- 会话模式命令 ----
+
+// handleModeCommand 处理 /mode [work|code]：查看、切换、锁定群拒绝、非法值提示。
+func (s *Service) handleModeCommand(bot *core.Bot, ev *core.Event, arg string) bool {
+	scope, gid, uid := s.sessionScope(ev)
+	ses, err := s.session.GetCurrent(scope, gid, uid, "")
+	if err != nil || ses == nil {
+		bot.Reply(ev, "读取会话失败: "+errString(err))
+		return true
+	}
+	current := s.modeForSession(ses)
+	if strings.TrimSpace(arg) == "" {
+		locked := ""
+		if ev.IsGroup() && s.modeLocked(ev.GroupID) {
+			locked = "\n本群已锁定模式(ai.mode_locked)，不能切换。"
+		}
+		bot.Reply(ev, fmt.Sprintf("当前模式: %s（%s）\n可用模式: work（工作模式）, code（代码模式）\n切换: /mode work 或 /mode code%s",
+			current, modeLabel(current), locked))
+		return true
+	}
+	mode, ok := normalizeModeName(arg)
+	if !ok {
+		bot.Reply(ev, "未知模式: "+strings.TrimSpace(arg)+"\n可用: work / code")
+		return true
+	}
+	old, err := s.applyMode(ev, ses, mode, "用户命令 /mode", "command")
+	if err != nil {
+		if errors.Is(err, errModeLocked) {
+			bot.Reply(ev, err.Error())
+		} else {
+			bot.Reply(ev, "切换失败: "+err.Error())
+		}
+		return true
+	}
+	if old == mode {
+		bot.Reply(ev, "当前已经是"+modeLabel(mode)+"（旧模式: "+old+"）")
+		return true
+	}
+	bot.Reply(ev, fmt.Sprintf("已切到%s：%s。\n（旧模式: %s，可随时 /mode 切回）", modeLabel(mode), modeNotice(mode), old))
+	return true
+}
+
+func errString(err error) string {
+	if err == nil {
+		return "未知错误"
+	}
+	return err.Error()
 }
 
 // ---- 会话管理命令 ----

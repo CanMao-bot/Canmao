@@ -238,6 +238,7 @@ func (s *Service) registerBuiltinTools() {
 	s.registerAdminTools()
 	s.registerQQTools()
 	s.registerHistoryTool()
+	s.registerModeTool()
 	s.tools = append(s.tools, NewTool("send_group_message", "向指定群发送消息",
 		map[string]*ToolParam{
 			"group_id": {Type: "string", Description: "目标群的标识"},
