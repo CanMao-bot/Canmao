@@ -38,10 +38,23 @@ type anchor struct {
 }
 
 type anchorCache struct {
-	mu      sync.Mutex
-	byScope map[string]*anchor // 会话 -> 最近一条入站消息
-	byUser  map[string]*anchor // 会话内的某个用户 -> 该用户最近一条入站消息
+	mu        sync.Mutex
+	byScope   map[string]*anchor // 会话 -> 最近一条入站消息
+	byUser    map[string]*anchor // 会话内的某个用户 -> 该用户最近一条入站消息
+	lastPrune time.Time
 }
+
+// seq 状态按 msg_id 维度记账, 每个锚点自带计数器。回收策略:
+//   - 时间: 锚点超过 maxPassiveAge(55 分钟)就作废, 而平台的被动回复窗口是 60 分钟,
+//     所以作废的锚点不可能再收到合法回复, 丢弃它的 seq 不会造成序号回退。
+//   - 数量: 存活锚点总数硬上限 anchorHardLimit。被 flood 或长跑撑到上限时先清过期,
+//     再按时间从旧到新淘汰; 被淘汰的锚点只是不再用于被动回复(降级为主动消息),
+//     绝不会把过期序号重新发给同一个 msg_id。
+//   - 频率: 最多每分钟整理一次, 避免每条入站事件都做全量扫描。
+const (
+	anchorHardLimit     = 4096
+	anchorPruneInterval = time.Minute
+)
 
 func newAnchorCache() *anchorCache {
 	return &anchorCache{byScope: map[string]*anchor{}, byUser: map[string]*anchor{}}
@@ -53,27 +66,54 @@ func (a *anchorCache) observe(scope, userID, messageID string) {
 	if messageID == "" {
 		return
 	}
-	fresh := &anchor{id: messageID, at: time.Now()}
+	now := time.Now()
+	fresh := &anchor{id: messageID, at: now}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.byScope[scope] = fresh
 	if userID != "" {
 		a.byUser[userAnchorKey(scope, userID)] = fresh
 	}
-	if len(a.byScope) > 4096 {
-		a.pruneLocked()
-	}
+	a.pruneLocked(now)
 }
 
-func (a *anchorCache) pruneLocked() {
+// pruneLocked 清理过期锚点并把状态总量压在硬上限内。调用方必须持锁。
+func (a *anchorCache) pruneLocked(now time.Time) {
+	total := len(a.byScope) + len(a.byUser)
+	if total <= anchorHardLimit && now.Sub(a.lastPrune) < anchorPruneInterval {
+		return
+	}
+	a.lastPrune = now
 	for key, item := range a.byScope {
-		if time.Since(item.at) >= maxPassiveAge {
+		if now.Sub(item.at) >= maxPassiveAge {
 			delete(a.byScope, key)
 		}
 	}
 	for key, item := range a.byUser {
-		if time.Since(item.at) >= maxPassiveAge {
+		if now.Sub(item.at) >= maxPassiveAge {
 			delete(a.byUser, key)
+		}
+	}
+	for len(a.byScope)+len(a.byUser) > anchorHardLimit {
+		oldestKey, oldestUser := "", false
+		var oldestAt time.Time
+		for key, item := range a.byScope {
+			if oldestKey == "" || item.at.Before(oldestAt) {
+				oldestKey, oldestAt, oldestUser = key, item.at, false
+			}
+		}
+		for key, item := range a.byUser {
+			if oldestKey == "" || item.at.Before(oldestAt) {
+				oldestKey, oldestAt, oldestUser = key, item.at, true
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		if oldestUser {
+			delete(a.byUser, oldestKey)
+		} else {
+			delete(a.byScope, oldestKey)
 		}
 	}
 }
@@ -100,21 +140,6 @@ func (a *anchorCache) next(target sendTarget, trigger *core.Event) (string, uint
 		return "", 0
 	}
 	return chosen.id, chosen.seq.Add(1)
-}
-
-// resequence 在平台判定重复发送后换用下一个回复序号。
-func (a *anchorCache) resequence(target sendTarget, messageID string) uint32 {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for _, key := range []string{target.scope(), userAnchorKey(target.scope(), target.userID)} {
-		if item := a.byScope[key]; item != nil && item.id == messageID {
-			return item.seq.Add(1)
-		}
-		if item := a.byUser[key]; item != nil && item.id == messageID {
-			return item.seq.Add(1)
-		}
-	}
-	return 1
 }
 
 // retire 在平台告知锚点的回复额度用尽后作废该锚点, 后续发送直接作为主动消息。

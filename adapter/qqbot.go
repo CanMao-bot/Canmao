@@ -203,6 +203,52 @@ const (
 	codeNoAppPrivilege      = 11253    // 应用无接口访问权限
 )
 
+// QQErrorInfo 描述一个平台错误码的语义。Retryable 只表示"把同一个请求原样再发一次"
+// 是否安全; 业务错误码说明请求已被平台解析并拒绝, 因此这里收录的码都是不可重试的。
+type QQErrorInfo struct {
+	Code      int    `json:"code"`
+	Message   string `json:"message"`
+	Retryable bool   `json:"retryable"`
+	Note      string `json:"note"`
+}
+
+var qqErrorTable = []QQErrorInfo{
+	{codeMsgIDExpired, "消息ID已过期，不能回复", false, "锚点过期: 降级为主动消息"},
+	{codeMsgIDExpiredLate, "回复消息msg_id已过期", false, "锚点过期: 降级为主动消息"},
+	{codeMsgIDInvalid, "请求参数msg_id无效或越权", false, "锚点无效: 降级为主动消息"},
+	{codePassiveExhausted, "被动回复时间或次数超限", false, "额度用尽: 降级为主动消息"},
+	{codeMessageDeduplicated, "消息被去重，请检查请求msgseq", false, "同一 msg_id 的 msg_seq 必须从 1 严格递增; 原样重试只会再次被拒"},
+}
+
+var qqErrorIndex = func() map[int]QQErrorInfo {
+	index := make(map[int]QQErrorInfo, len(qqErrorTable))
+	for _, info := range qqErrorTable {
+		index[info.Code] = info
+	}
+	return index
+}()
+
+// QQErrorInfoByCode 按平台错误码查询语义; 未收录的码返回 false。
+func QQErrorInfoByCode(code int) (QQErrorInfo, bool) {
+	info, ok := qqErrorIndex[code]
+	return info, ok
+}
+
+// APIErrorRetryable 判断一个平台错误按原样重试是否安全。未收录的业务错误一律按
+// 不可重试处理(保守), 网络层失败也不在这里判定: 请求可能已被平台执行, 发送类操作
+// 必须由调用方核对结果, 不能自动重试。
+func APIErrorRetryable(err error) bool {
+	code := APIErrorCode(err)
+	if code == 0 {
+		return false
+	}
+	info, ok := QQErrorInfoByCode(code)
+	if !ok {
+		return false
+	}
+	return info.Retryable
+}
+
 // IsNoPrivilege 判断错误是否为机器人未获该接口的访问权限。
 func IsNoPrivilege(err error) bool { return APIErrorCode(err) == codeNoAppPrivilege }
 
@@ -360,16 +406,13 @@ func (c *QQBot) postMessage(ctx context.Context, target sendTarget, payload map[
 	if err == nil {
 		return out, nil
 	}
-	if msgID != "" && APIErrorCode(err) == codeMessageDeduplicated {
-		// 进程重启后序号从 1 重新计数, 平台可能判定为重复发送: 换下一个序号重试一次。
-		payload["msg_seq"] = c.anchors.resequence(target, msgID)
-		retry := c.call(ctx, http.MethodPost, target.messagesPath(), action, nil, payload, &out)
-		if retry == nil {
-			return out, nil
-		}
-		err = retry
-	}
 	code := APIErrorCode(err)
+	if code == codeMessageDeduplicated {
+		// 实测(2026-12-08): 同一 msg_id 把 msg_seq 退回旧值会返回 40054005。
+		// 这是请求语义错误, 说明序号记账出错; 换一个序号重发只是掩盖 bug, 平台
+		// 仍可能再次去重, 所以这里不重试, 把错误原样交给调用方。
+		return out, err
+	}
 	if msgID != "" && (code == codeMsgIDExpired || code == codeMsgIDExpiredLate || code == codeMsgIDInvalid || code == codePassiveExhausted) {
 		delete(payload, "msg_id")
 		delete(payload, "msg_seq")
