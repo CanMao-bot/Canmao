@@ -17,6 +17,7 @@ import (
 	"gobot/core"
 	"gobot/services/autonote"
 	"gobot/services/memory"
+	"gobot/services/subagent"
 	"gobot/store/allow"
 	"gobot/store/perm"
 	"gobot/store/provider"
@@ -44,6 +45,7 @@ type Service struct {
 	models            *ModelRegistry
 	memory            *memory.Manager
 	notes             *autonote.Service
+	subagents         *subagent.Manager
 	interjections     *interjectionScheduler
 	moodMgr           *MoodManager
 	personaMgr        *PersonaManager
@@ -105,6 +107,11 @@ func New(cfg *core.Config, p *perm.Store, s *session.Store, allowStore *allow.St
 	}
 	// 热加载防抖 1s；文件缺失时立刻回退内置提示词，不让会话失去系统提示。
 	svc.prompts = NewPromptStore(promptDir, promptFallbacks(), time.Second)
+	// 内部子代理：默认 15 分钟超时、同会话 2 并发、构建类全局 1、默认禁止嵌套。
+	// 调度循环由 main 通过 bot.GoBackground(RunSubagents) 启动；未启动时工具会
+	// 明确报错而不是假装受理。
+	svc.subagents = subagent.New(subagent.Config{})
+	svc.subagents.SetRunner(subagentRunner{svc: svc})
 	svc.registerBuiltinTools()
 	return svc
 }
@@ -343,6 +350,7 @@ func (s *Service) registerBuiltinTools() {
 	if core.FeatureOn(s.cfg.Features.GroupMeta) {
 		s.registerMemberInfoTool()
 	}
+	s.registerSubagentTools()
 }
 
 // rememberCallback AI 主动记忆

@@ -106,6 +106,11 @@ func main() {
 
 	// AI 服务
 	aiSvc := ai.New(cfg, permStore, sessStore, allowStore, bot)
+	// 内部子代理：长任务挪出主 turn，主会话立即返回。调度循环挂进进程生命周期，
+	// 停机时取消在途任务并 drain 队列。
+	if bot.GoBackground(aiSvc.RunSubagents) {
+		log.Printf("[subagent] 内部子代理已启用 (同会话并发 2, 构建类全局 1, 默认超时 15m, 默认禁止嵌套)")
+	}
 	var workspaces *workspacestore.Store
 	if core.FeatureOn(cfg.Workspace.Enabled) {
 		dir := cfg.Workspace.Dir

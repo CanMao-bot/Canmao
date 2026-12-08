@@ -1,0 +1,658 @@
+package subagent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// DefaultQueueSize 是有界队列容量。子代理任务通常比自动笔记重得多，
+	// 16 个待处理已经意味着十几分钟以上的积压；再大只会让结果过期。
+	DefaultQueueSize = 16
+	// DefaultMaxPerSession 是同一会话的并发上限：两个任务足够“查资料 + 写东西”
+	// 并行，又不会把同一会话的模型额度瞬间打满。
+	DefaultMaxPerSession = 2
+	// DefaultMaxBuildGlobal 是构建类任务的全局并发上限：编译/测试本身会吃满
+	// CPU，串行执行比并行更快。
+	DefaultMaxBuildGlobal = 1
+	// DefaultTimeout 是单个子代理任务的硬上限（15 分钟）。
+	DefaultTimeout = 15 * time.Minute
+	// DefaultStopTimeout 是停机/取消时等待在途任务退出的上限。
+	DefaultStopTimeout = 5 * time.Second
+	// DefaultMaxDepth 默认 0：只允许主会话 spawn，子代理里再 spawn 一律拒绝。
+	// 最多可配到 1（允许一层嵌套）。
+	DefaultMaxDepth = 0
+	// maxConfiguredDepth 是硬上限，配置再大也不接受。
+	maxConfiguredDepth = 1
+)
+
+// Config 是 Manager 的配置。零值由 withDefaults 补齐。
+type Config struct {
+	QueueSize      int
+	MaxPerSession  int
+	MaxBuildGlobal int
+	DefaultTimeout time.Duration
+	StopTimeout    time.Duration
+	MaxDepth       int
+	Now            func() time.Time
+	Logf           func(format string, args ...interface{})
+}
+
+func (c Config) withDefaults() Config {
+	if c.QueueSize <= 0 {
+		c.QueueSize = DefaultQueueSize
+	}
+	if c.MaxPerSession <= 0 {
+		c.MaxPerSession = DefaultMaxPerSession
+	}
+	if c.MaxBuildGlobal <= 0 {
+		c.MaxBuildGlobal = DefaultMaxBuildGlobal
+	}
+	if c.DefaultTimeout <= 0 {
+		c.DefaultTimeout = DefaultTimeout
+	}
+	if c.StopTimeout <= 0 {
+		c.StopTimeout = DefaultStopTimeout
+	}
+	if c.MaxDepth < 0 {
+		c.MaxDepth = 0
+	}
+	if c.MaxDepth > maxConfiguredDepth {
+		c.MaxDepth = maxConfiguredDepth
+	}
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+	if c.Logf == nil {
+		c.Logf = log.Printf
+	}
+	return c
+}
+
+// Stats 是运行期计数，便于测试与运维观察。
+type Stats struct {
+	Submitted int64
+	Started   int64
+	Completed int64
+	Canceled  int64
+	TimedOut  int64
+	Failed    int64
+	Dropped   int64
+}
+
+type task struct {
+	id      string
+	spec    Spec
+	depth   int
+	timeout time.Duration
+	ctx     context.Context
+	cancel  context.CancelFunc
+
+	status     Status
+	result     RunResult
+	err        error
+	queuedAt   time.Time
+	startedAt  time.Time
+	finishedAt time.Time
+
+	notify     bool
+	delivery   Delivery
+	deliverOne sync.Once
+	done       chan struct{}
+	closeOne   sync.Once
+}
+
+func (t *task) snapshot() Task {
+	return Task{
+		ID:         t.id,
+		Status:     t.status,
+		Mode:       t.spec.Mode,
+		Task:       t.spec.Task,
+		Summary:    t.result.Summary,
+		Output:     t.result.Output,
+		Files:      append([]string(nil), t.result.Files...),
+		Error:      errText(t.err),
+		Depth:      t.depth,
+		Scope:      t.spec.Scope,
+		QueuedAt:   t.queuedAt,
+		StartedAt:  t.startedAt,
+		FinishedAt: t.finishedAt,
+		Delivery:   t.delivery,
+	}
+}
+
+type counters struct {
+	submitted atomic.Int64
+	started   atomic.Int64
+	completed atomic.Int64
+	canceled  atomic.Int64
+	timedOut  atomic.Int64
+	failed    atomic.Int64
+	dropped   atomic.Int64
+}
+
+// Manager 是子代理调度器。零值不可用，必须用 New 构造。
+type Manager struct {
+	cfg       Config
+	runner    Runner
+	deliverer Deliverer
+
+	mu       sync.Mutex
+	cond     *sync.Cond
+	tasks    map[string]*task
+	queue    []*task
+	sessions map[string]int // scope key -> running
+	builds   int            // running build-mode tasks
+
+	seq atomic.Int64
+
+	started  bool
+	stopping bool
+	stopOnce sync.Once
+	stopCh   chan struct{}
+	done     chan struct{}
+	taskWG   sync.WaitGroup
+
+	stats counters
+}
+
+// New 构造 Manager。worker 需要显式 Start/Run 才会启动。
+func New(cfg Config) *Manager {
+	cfg = cfg.withDefaults()
+	m := &Manager{
+		cfg:      cfg,
+		tasks:    map[string]*task{},
+		sessions: map[string]int{},
+		stopCh:   make(chan struct{}),
+		done:     make(chan struct{}),
+	}
+	m.cond = sync.NewCond(&m.mu)
+	return m
+}
+
+// SetRunner 注入执行器。
+func (m *Manager) SetRunner(r Runner) {
+	m.mu.Lock()
+	m.runner = r
+	m.mu.Unlock()
+}
+
+// SetDeliverer 注入回投器。为空时结果只能通过 Check 读取（测试/降级）。
+func (m *Manager) SetDeliverer(d Deliverer) {
+	m.mu.Lock()
+	m.deliverer = d
+	m.mu.Unlock()
+}
+
+// MaxDepth 返回允许的嵌套深度。
+func (m *Manager) MaxDepth() int { return m.cfg.MaxDepth }
+
+// Started 表示调度循环是否已启动。
+func (m *Manager) Started() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.started
+}
+
+// Start 在后台启动调度循环，lifetime 结束时优雅停机。
+func (m *Manager) Start(lifetime context.Context) {
+	m.mu.Lock()
+	if m.started {
+		m.mu.Unlock()
+		return
+	}
+	m.started = true
+	m.mu.Unlock()
+	go m.watchLifetime(lifetime)
+	go m.runLoop(lifetime)
+}
+
+// Run 启动调度循环并阻塞到停止；bot.GoBackground(Run) 可挂进进程生命周期。
+func (m *Manager) Run(lifetime context.Context) {
+	m.mu.Lock()
+	if m.started {
+		m.mu.Unlock()
+		<-lifetime.Done()
+		return
+	}
+	m.started = true
+	m.mu.Unlock()
+	go m.watchLifetime(lifetime)
+	m.runLoop(lifetime)
+}
+
+func (m *Manager) watchLifetime(lifetime context.Context) {
+	select {
+	case <-lifetime.Done():
+	case <-m.stopCh:
+	}
+	m.beginStop()
+}
+
+func (m *Manager) beginStop() {
+	m.mu.Lock()
+	if !m.stopping {
+		m.stopping = true
+		for _, t := range m.tasks {
+			if t.status == StatusRunning && t.cancel != nil {
+				t.cancel()
+			}
+		}
+	}
+	m.cond.Broadcast()
+	m.mu.Unlock()
+}
+
+// Spawn 入队一个子代理任务。
+//
+// callerDepth 是调用方所在层级：主会话为 0，第一层子代理为 1。
+// 配置 MaxDepth=0 时，子代理（callerDepth>=1）再 spawn 会被 ErrDepthLimit 拒绝。
+func (m *Manager) Spawn(spec Spec, callerDepth int) (Task, error) {
+	spec.Task = trimSpace(spec.Task)
+	if spec.Task == "" {
+		return Task{}, ErrBadSpec
+	}
+	if spec.Mode == "" {
+		spec.Mode = ModeGeneral
+	}
+	if spec.Mode != ModeGeneral && spec.Mode != ModeBuild {
+		return Task{}, fmt.Errorf("未知的子代理模式: %s", spec.Mode)
+	}
+	if spec.Timeout <= 0 {
+		spec.Timeout = m.cfg.DefaultTimeout
+	}
+	if callerDepth > m.cfg.MaxDepth {
+		return Task{}, ErrDepthLimit
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.started {
+		return Task{}, ErrNotRunning
+	}
+	if m.stopping {
+		return Task{}, ErrStopped
+	}
+	if m.runner == nil {
+		return Task{}, fmt.Errorf("子代理执行器未配置")
+	}
+	if len(m.queue) >= m.cfg.QueueSize {
+		m.stats.dropped.Add(1)
+		return Task{}, ErrQueueFull
+	}
+	id := fmt.Sprintf("sa-%d-%d", m.cfg.Now().UnixNano(), m.seq.Add(1))
+	t := &task{
+		id:       id,
+		spec:     spec,
+		depth:    callerDepth + 1,
+		timeout:  spec.Timeout,
+		status:   StatusQueued,
+		queuedAt: m.cfg.Now(),
+		notify:   spec.Notify,
+		done:     make(chan struct{}),
+	}
+	m.tasks[id] = t
+	m.queue = append(m.queue, t)
+	m.stats.submitted.Add(1)
+	m.cond.Signal()
+	return t.snapshot(), nil
+}
+
+// Check 返回任务快照。
+func (m *Manager) Check(id string) (Task, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t := m.tasks[id]
+	if t == nil {
+		return Task{}, ErrNotFound
+	}
+	return t.snapshot(), nil
+}
+
+// Wait 等待任务结束，最多 wait。返回 (快照, 是否已结束)。
+func (m *Manager) Wait(ctx context.Context, id string, wait time.Duration) (Task, bool) {
+	m.mu.Lock()
+	t := m.tasks[id]
+	if t == nil {
+		m.mu.Unlock()
+		return Task{}, false
+	}
+	done := t.done
+	m.mu.Unlock()
+
+	if wait <= 0 {
+		wait = m.cfg.DefaultTimeout
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-done:
+		snap, err := m.Check(id)
+		return snap, err == nil
+	case <-ctx.Done():
+		snap, err := m.Check(id)
+		return snap, err == nil && snap.Status.Terminal()
+	case <-timer.C:
+		snap, _ := m.Check(id)
+		return snap, snap.Status.Terminal()
+	}
+}
+
+// EnableDelivery 在“前台等待超时、转为后台”时调用，确保结果仍会推送。
+// 若任务恰好在此时已完成，返回 finished=true，调用方应直接展示结果。
+func (m *Manager) EnableDelivery(id string) (Task, bool) {
+	m.mu.Lock()
+	t := m.tasks[id]
+	if t == nil {
+		m.mu.Unlock()
+		return Task{}, false
+	}
+	t.notify = true
+	finished := t.status.Terminal()
+	snap := t.snapshot()
+	m.mu.Unlock()
+	if finished {
+		m.deliver(t)
+		snap, _ = m.Check(id)
+	}
+	return snap, finished
+}
+
+// Cancel 取消任务。运行中的任务会真正 cancel 底层 context，并等待其退出
+// （最多 StopTimeout）。重复取消安全。
+func (m *Manager) Cancel(ctx context.Context, id string) (Task, error) {
+	m.mu.Lock()
+	t := m.tasks[id]
+	if t == nil {
+		m.mu.Unlock()
+		return Task{}, ErrNotFound
+	}
+	switch t.status {
+	case StatusQueued:
+		m.removeQueuedLocked(t)
+		t.status = StatusCanceled
+		t.finishedAt = m.cfg.Now()
+		m.closeDoneLocked(t)
+		snap := t.snapshot()
+		m.stats.canceled.Add(1)
+		m.mu.Unlock()
+		return snap, nil
+	case StatusRunning:
+		cancel := t.cancel
+		done := t.done
+		m.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		timer := time.NewTimer(m.cfg.StopTimeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+			snap, _ := m.Check(id)
+			return snap, nil
+		case <-ctx.Done():
+			snap, _ := m.Check(id)
+			return snap, ctx.Err()
+		case <-timer.C:
+			snap, _ := m.Check(id)
+			return snap, fmt.Errorf("取消已发出，但任务在 %s 内未退出", m.cfg.StopTimeout)
+		}
+	default:
+		snap := t.snapshot()
+		m.mu.Unlock()
+		return snap, nil
+	}
+}
+
+// Stop 停止接收新任务、取消在途任务并等待调度循环退出。
+func (m *Manager) Stop(ctx context.Context) error {
+	m.mu.Lock()
+	started := m.started
+	m.mu.Unlock()
+	if !started {
+		return nil
+	}
+	m.stopOnce.Do(func() { close(m.stopCh) })
+	m.beginStop()
+	select {
+	case <-m.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Stats 返回计数快照。
+func (m *Manager) Stats() Stats {
+	return Stats{
+		Submitted: m.stats.submitted.Load(),
+		Started:   m.stats.started.Load(),
+		Completed: m.stats.completed.Load(),
+		Canceled:  m.stats.canceled.Load(),
+		TimedOut:  m.stats.timedOut.Load(),
+		Failed:    m.stats.failed.Load(),
+		Dropped:   m.stats.dropped.Load(),
+	}
+}
+
+func (m *Manager) runLoop(lifetime context.Context) {
+	defer close(m.done)
+	for {
+		m.mu.Lock()
+		for !m.stopping && !m.hasStartableLocked() {
+			m.cond.Wait()
+		}
+		if m.stopping {
+			m.drainLocked()
+			m.mu.Unlock()
+			// 在途任务已经在 beginStop 里 cancel；等它们真正退出。
+			m.taskWG.Wait()
+			return
+		}
+		t := m.popStartableLocked()
+		m.startLocked(t, lifetime)
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) hasStartableLocked() bool {
+	for _, t := range m.queue {
+		if m.canStartLocked(t) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) canStartLocked(t *task) bool {
+	if t.status != StatusQueued {
+		return false
+	}
+	if m.sessions[t.spec.Scope.Key()] >= m.cfg.MaxPerSession {
+		return false
+	}
+	if t.spec.Mode == ModeBuild && m.builds >= m.cfg.MaxBuildGlobal {
+		return false
+	}
+	return true
+}
+
+func (m *Manager) popStartableLocked() *task {
+	for i, t := range m.queue {
+		if m.canStartLocked(t) {
+			m.queue = append(m.queue[:i], m.queue[i+1:]...)
+			return t
+		}
+	}
+	return nil
+}
+
+func (m *Manager) startLocked(t *task, lifetime context.Context) {
+	ctx, cancel := context.WithTimeout(lifetime, t.timeout)
+	t.ctx = ctx
+	t.cancel = cancel
+	t.status = StatusRunning
+	t.startedAt = m.cfg.Now()
+	m.sessions[t.spec.Scope.Key()]++
+	if t.spec.Mode == ModeBuild {
+		m.builds++
+	}
+	m.stats.started.Add(1)
+	m.taskWG.Add(1)
+	go m.runTask(t)
+}
+
+func (m *Manager) runTask(t *task) {
+	defer m.taskWG.Done()
+	req := RunRequest{
+		TaskID:  t.id,
+		Task:    t.spec.Task,
+		Mode:    t.spec.Mode,
+		Summary: t.spec.Summary,
+		Scope:   t.spec.Scope,
+		ActorID: t.spec.ActorID,
+		Depth:   t.depth,
+	}
+	res, err := m.runner.Run(t.ctx, req)
+
+	m.mu.Lock()
+	t.result = res
+	t.err = err
+	t.finishedAt = m.cfg.Now()
+	switch {
+	case err == nil:
+		t.status = StatusSucceeded
+		m.stats.completed.Add(1)
+	case errors.Is(t.ctx.Err(), context.DeadlineExceeded):
+		t.status = StatusTimeout
+		m.stats.timedOut.Add(1)
+		m.warnf("task_timeout id=%s depth=%d", t.id, t.depth)
+	case errors.Is(t.ctx.Err(), context.Canceled):
+		t.status = StatusCanceled
+		m.stats.canceled.Add(1)
+	default:
+		t.status = StatusFailed
+		m.stats.failed.Add(1)
+		m.warnf("task_failed id=%s err=%v", t.id, err)
+	}
+	notify := t.notify
+	status := t.status
+	m.mu.Unlock()
+
+	if notify && status != StatusCanceled {
+		m.deliver(t)
+	}
+
+	m.mu.Lock()
+	m.releaseLocked(t)
+	m.closeDoneLocked(t)
+	m.cond.Broadcast()
+	m.mu.Unlock()
+}
+
+func (m *Manager) releaseLocked(t *task) {
+	key := t.spec.Scope.Key()
+	if m.sessions[key] > 0 {
+		m.sessions[key]--
+		if m.sessions[key] == 0 {
+			delete(m.sessions, key)
+		}
+	}
+	if t.spec.Mode == ModeBuild && m.builds > 0 {
+		m.builds--
+	}
+}
+
+func (m *Manager) deliver(t *task) {
+	m.mu.Lock()
+	d := m.deliverer
+	m.mu.Unlock()
+	if d == nil {
+		return
+	}
+	t.deliverOne.Do(func() {
+		snap, err := m.Check(t.id)
+		if err != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		var result Delivery
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					result = Delivery{Error: fmt.Sprintf("回投 panic: %v", r)}
+				}
+			}()
+			result = d.Deliver(ctx, snap)
+		}()
+		m.mu.Lock()
+		t.delivery = result
+		m.mu.Unlock()
+		if result.Pushed {
+			m.debugf("delivered id=%s", t.id)
+		} else if result.FallbackPath != "" {
+			m.warnf("push_failed id=%s fallback=%s err=%s", t.id, result.FallbackPath, result.Error)
+		} else {
+			m.warnf("push_failed id=%s no_fallback err=%s", t.id, result.Error)
+		}
+	})
+}
+
+func (m *Manager) drainLocked() {
+	for _, t := range m.queue {
+		if t.status == StatusQueued {
+			t.status = StatusCanceled
+			t.finishedAt = m.cfg.Now()
+			m.closeDoneLocked(t)
+			m.stats.dropped.Add(1)
+			m.stats.canceled.Add(1)
+			m.warnf("shutdown dropped_queued id=%s", t.id)
+		}
+	}
+	m.queue = nil
+}
+
+func (m *Manager) removeQueuedLocked(t *task) {
+	for i, q := range m.queue {
+		if q == t {
+			m.queue = append(m.queue[:i], m.queue[i+1:]...)
+			return
+		}
+	}
+}
+
+func (m *Manager) closeDoneLocked(t *task) {
+	t.closeOne.Do(func() { close(t.done) })
+}
+
+func trimSpace(s string) string {
+	start, end := 0, len(s)
+	for start < end && (s[start] == ' ' || s[start] == '\t' || s[start] == '\n' || s[start] == '\r') {
+		start++
+	}
+	for end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\n' || s[end-1] == '\r') {
+		end--
+	}
+	return s[start:end]
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func (m *Manager) debugf(format string, args ...interface{}) {
+	m.cfg.Logf("DEBUG subagent: "+format, args...)
+}
+
+func (m *Manager) warnf(format string, args ...interface{}) {
+	m.cfg.Logf("WARN subagent: "+format, args...)
+}

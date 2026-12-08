@@ -14,9 +14,14 @@ import (
 
 type runContextKey struct{}
 type toolSetKey struct{}
+type exactToolSetKey struct{}
 
 func (s *Service) requestTools(ctx context.Context) []Tool {
 	if tools, ok := ctx.Value(toolSetKey{}).([]Tool); ok {
+		// 子代理使用精确工具集：连常驻的 qq_send_message 也不能偷偷混进来。
+		if exact, _ := ctx.Value(exactToolSetKey{}).(bool); exact {
+			return tools
+		}
 		return s.withResidentTools(tools)
 	}
 	return s.toolsSnapshot()
