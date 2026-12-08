@@ -28,6 +28,7 @@ import (
 	"gobot/store/allow"
 	communitystore "gobot/store/community"
 	"gobot/store/group"
+	memfile "gobot/store/memfile"
 	memstore "gobot/store/memory"
 	moodstore "gobot/store/mood"
 	"gobot/store/perm"
@@ -154,6 +155,19 @@ func main() {
 			memMgr := memory.New(memStore, embedder, cfg)
 			aiSvc.SetMemoryManager(memMgr)
 			log.Printf("[memory] 记忆机制已启用 (%s，按用户与会话隔离)", mode)
+
+			// 文件型记忆层：人可读、可 git diff，布局对齐 QwenPaw。
+			filesDir := cfg.Memory.FilesDir
+			if filesDir == "" {
+				filesDir = filepath.Join(cfg.Data.Dir, "memory")
+			}
+			if memFS, ferr := memfile.New(filesDir); ferr != nil {
+				log.Printf("[memory] 文件记忆层初始化失败: %v", ferr)
+			} else if lerr := memFS.EnsureLayout(); lerr != nil {
+				log.Printf("[memory] 文件记忆层布局失败: %v", lerr)
+			} else {
+				log.Printf("[memory] 文件记忆层已就绪: %s", memFS.Root())
+			}
 		}
 	}
 	// 心情系统

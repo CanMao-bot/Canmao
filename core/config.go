@@ -131,6 +131,8 @@ type MemoryConfig struct {
 	EmbedModel   string `yaml:"embed_model"`
 	RecallLimit  int    `yaml:"recall_limit"`
 	VisionModel  string `yaml:"vision_model"` // ai.image_mode=caption 时使用的图片转述模型
+	// FilesDir 文件型记忆根目录（MEMORY.md/daily/digest/index）；空表示 <data.dir>/memory
+	FilesDir string `yaml:"files_dir"`
 }
 
 type BotConfig struct {
@@ -264,6 +266,9 @@ func LoadConfig(path string) (*Config, error) {
 		cfg.AI.PromptDir = absDir(filepath.Dir(abs), cfg.AI.PromptDir)
 		if cfg.Workspace.Dir != "" {
 			cfg.Workspace.Dir = absDir(filepath.Dir(abs), cfg.Workspace.Dir)
+		}
+		if cfg.Memory.FilesDir != "" {
+			cfg.Memory.FilesDir = absDir(filepath.Dir(abs), cfg.Memory.FilesDir)
 		}
 	}
 	return cfg, nil
