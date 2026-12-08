@@ -872,6 +872,20 @@ func (c *QQBot) botState(ctx context.Context, groupID string) (botState, error) 
 	return state, err
 }
 
+// ProactiveAllowed 返回该群是否允许机器人发送主动消息。
+// 这是回投结果前的真机判定：allow_proactive_msg=false 时不尝试推送，
+// 直接走记忆层降级，避免把一次必然失败的网络请求当成“已通知”。
+func (c *QQBot) ProactiveAllowed(ctx context.Context, groupID string) (bool, error) {
+	if groupID == "" {
+		return false, fmt.Errorf("缺少群标识")
+	}
+	state, err := c.botState(ctx, groupID)
+	if err != nil {
+		return false, err
+	}
+	return state.AllowProactive, nil
+}
+
 // ---- 群信息与成员 ----
 
 func (c *QQBot) GetGroupInfo(groupID string) (map[string]interface{}, error) {

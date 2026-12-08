@@ -471,3 +471,9 @@ func (b *Bot) CommandArgs(ev *Event, name string) string {
 type BotRoleGetter interface {
 	BotGroupRole(groupID string) string
 }
+
+// ProactiveCapability 提供群主动消息可用性。平台事实：GET /v2/groups/{id}/bot_state
+// 的 allow_proactive_msg 才是能否主动推送的依据，不能靠事件类型猜测。
+type ProactiveCapability interface {
+	ProactiveAllowed(ctx context.Context, groupID string) (bool, error)
+}

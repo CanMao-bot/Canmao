@@ -112,6 +112,7 @@ func New(cfg *core.Config, p *perm.Store, s *session.Store, allowStore *allow.St
 	// 明确报错而不是假装受理。
 	svc.subagents = subagent.New(subagent.Config{})
 	svc.subagents.SetRunner(subagentRunner{svc: svc})
+	svc.subagents.SetDeliverer(subagentDelivery{svc: svc})
 	svc.registerBuiltinTools()
 	return svc
 }
