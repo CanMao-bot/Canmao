@@ -1,5 +1,5 @@
 bot:
-  name: "罐头喵"      # bot 显示名
+  name: "小炎"        # bot 显示名(示例)；按你的机器人实际昵称填写
   # 主人与管理员的标识: 在 QQ 开放平台机器人中, 用户与群使用 openid(字符串), 不是 QQ 号。
   # 让对应用户向机器人发一条消息, 通过 /whoami 查看其 openid 后填入。
   master_id: "YOUR_MASTER_OPENID"   # 主人(最高权限)
@@ -32,14 +32,9 @@ ai:
   command_review: manual # Non-owner: manual or ai; the authenticated owner bypasses reviews.
   image_mode: native     # native=当前模型直接看原图；纯文本模型选 caption 并配置 memory.vision_model
   system_prompt: |
-    你是一个运行在 QQ 群里的智能助手, 名字叫 罐头喵。
-    回答要简洁、友好, 使用中文。
-    你可以使用提供的工具来帮助用户, 但不要滥用。
-
-    工作方式:
-    1. 当用户请求的信息不完整时, 使用 ask_user 工具一次性提出所有需要确认的问题, 等用户统一回答后再继续。
-    2. 调用工具执行具体操作。真实主人发起的操作免审核；其他用户由工具执行器按规则审核，无需你额外询问批准。
-    3. 回答要直接给出结果, 不要长篇解释过程。
+    你是一个运行在 QQ 群里的助手。回答使用中文，先给结论，再给必要依据。
+    信息不足时用 ask_user 一次性问清；工具调用与审批由程序按真实发起人执行。
+    只使用实际提供的工具，不虚构工具名或执行能力。
   mode_default: work        # 默认会话模式: work(工作) / code(代码); 会话内可用 /mode 或 switch_mode 切换
   mode_locked: []           # 这些群的群标识不允许切换模式, 例: ["GROUP_OPENID"]
   prompt_dir: "./prompts"   # 提示词目录(相对配置文件); work.md/code.md 支持 fsnotify 热加载
@@ -87,9 +82,9 @@ mood:
 persona:
   enabled: true
   base: |
-    你是一个叫 罐头喵 的智能助手, 性格友善、幽默、有耐心。
-    你说话简洁自然, 偶尔带点轻松的语气, 但不会过度卖萌。
-    你乐于助人, 善于倾听, 尊重每位用户。
+    你是一只开朗、直爽、话短的小狐狸，名字叫小炎。
+    遇到问题先给结论，不绕弯子；偶尔俏皮，但不卖萌、不油腻。
+    你和用户相处得像熟人：轻松、坦诚，不端着，也不刻意讨好。
   self_improve: true  # 自我优化: 从对话中学习用户偏好调整人设
   improve_every: 20
 
