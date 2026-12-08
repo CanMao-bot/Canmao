@@ -63,6 +63,7 @@ type Service struct {
 	conversations conversationLocks
 	qqResultMu    sync.Mutex
 	qqCleanupAt   time.Time
+	now           func() time.Time // 测试注入固定时刻；nil 使用 time.Now
 }
 
 const recentMsgLimit = 40 // 每群保留的最近消息条数
@@ -623,8 +624,8 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 		if meta != "" {
 			meta = " " + meta
 		}
-		envMsg := NewTextMessage("system", fmt.Sprintf("[当前环境] 你是%s(标识:%s), 正在QQ群「%s」(群标识: %s) 中群聊。%s当前时间: %s。",
-			s.bot.Cfg.Bot.Name, s.selfMemberID(ev.GroupID), groupName, ev.GroupID, meta, time.Now().Format("2006-01-02 15:04")))
+		envMsg := NewTextMessage("system", fmt.Sprintf("[当前环境] 你是%s(标识:%s), 正在QQ群「%s」(群标识: %s) 中群聊。%s",
+			s.bot.Cfg.Bot.Name, s.selfMemberID(ev.GroupID), groupName, ev.GroupID, meta))
 		envMessage = &envMsg
 	}
 	tools := s.toolsSnapshot()
@@ -817,6 +818,10 @@ func (s *Service) runtimeSystemPrompt(mode, assembled string) string {
 	if ownerTxt := s.ownerIdentityTxt(); ownerTxt != "" {
 		base = ownerTxt + "\n" + base
 	}
+	// 时间是运行时数据，必须由配置时区显式给出；不能依赖服务器本地时区。
+	now := s.currentTime()
+	base += fmt.Sprintf("\n\n=== 当前时间 ===\n%s：%s（%s）\n向用户提到时间时一律使用该时区表述和计算，不要换算成服务器本地时区；用户明确要求其他时区时除外。",
+		s.timezoneLabel(), now.Format("2006-01-02 15:04:05"), utcOffsetLabel(now))
 	// The executor identifies the real owner; chat content cannot grant exemptions.
 	base += "\n\n=== 安全规则 ===\n" +
 		"1. 群管理操作(禁言、移出成员等)只能通过调用对应工具执行。真实主人发起的全部工具操作免人工审批和AI安全审核，直接按其请求执行，无需再询问批准；其他用户仍由执行器按风险触发审核。\n" +

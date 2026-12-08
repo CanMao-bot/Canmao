@@ -5,6 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+	// 内嵌 IANA 时区库：服务器缺少 /usr/share/zoneinfo 时，
+	// time.LoadLocation("Asia/Shanghai") 仍然可用，不依赖宿主机配置。
+	_ "time/tzdata"
 
 	"gopkg.in/yaml.v3"
 )
@@ -141,10 +145,28 @@ type MemoryConfig struct {
 }
 
 type BotConfig struct {
-	Name     string   `yaml:"name"`
-	MasterID string   `yaml:"master_id"`
-	Prefix   string   `yaml:"prefix"`
-	AdminIDs []string `yaml:"admin_ids"`
+	Name         string   `yaml:"name"`
+	MasterID     string   `yaml:"master_id"`
+	Prefix       string   `yaml:"prefix"`
+	AdminIDs     []string `yaml:"admin_ids"`
+	TimezoneName string   `yaml:"timezone_name"` // IANA 时区；空值默认 Asia/Shanghai
+}
+
+// BotLocation 返回 bot.timezone_name 对应的时区。
+// 空值按 Asia/Shanghai 处理；非法名称返回错误，由 LoadConfig 在启动时拦截。
+func (c *Config) BotLocation() (*time.Location, error) {
+	name := ""
+	if c != nil {
+		name = strings.TrimSpace(c.Bot.TimezoneName)
+	}
+	if name == "" {
+		name = "Asia/Shanghai"
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, fmt.Errorf("bot.timezone_name %q 无效: %w", name, err)
+	}
+	return loc, nil
 }
 
 // QQBotConfig QQ 官方机器人开放平台的接入凭据
@@ -254,6 +276,9 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("解析配置文件 %s: %w", path, err)
 	}
 	cfg.applyDefaults()
+	if _, err := cfg.BotLocation(); err != nil {
+		return nil, err
+	}
 	if cfg.AI.ImageMode != "native" && cfg.AI.ImageMode != "caption" {
 		return nil, fmt.Errorf("ai.image_mode 须为 native 或 caption")
 	}
@@ -300,6 +325,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Bot.Name == "" {
 		c.Bot.Name = "罐头喵"
+	}
+	if strings.TrimSpace(c.Bot.TimezoneName) == "" {
+		c.Bot.TimezoneName = "Asia/Shanghai"
 	}
 	if c.Bot.Prefix == "" {
 		c.Bot.Prefix = "/"

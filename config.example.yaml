@@ -5,6 +5,7 @@ bot:
   master_id: "YOUR_MASTER_OPENID"   # 主人(最高权限)
   admin_ids: []          # 额外管理员(openid)
   prefix: "/"
+  timezone_name: "Asia/Shanghai"  # 时间表述与计算使用的 IANA 时区；默认北京时间
 
 # QQ 官方机器人开放平台(q.qq.com)的接入凭据, 不再依赖 NapCat/OneBot。
 qqbot:

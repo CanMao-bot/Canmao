@@ -239,7 +239,7 @@ func (s *Service) handleListSessions(bot *core.Bot, ev *core.Event) bool {
 		if cur != nil && cur.ID == se.ID {
 			marker = "▶"
 		}
-		t := timeFmt(se.UpdatedAt)
+		t := s.timeFmt(se.UpdatedAt)
 		msg += fmt.Sprintf("%s #%d %s [%s] 摘要:%s\n", marker, se.ID, title, t, truncate(se.Summary, 30))
 	}
 	msg += "\n用 /resume <编号> 切换会话, /new 新建"
@@ -565,9 +565,8 @@ func (s *Service) handleUseProvider(ctx context.Context, bot *core.Bot, ev *core
 	return true
 }
 
-func timeFmt(unix int64) string {
-	t := time.Unix(unix, 0)
-	return t.Format("01-02 15:04")
+func (s *Service) timeFmt(unix int64) string {
+	return time.Unix(unix, 0).In(s.botLocation()).Format("01-02 15:04")
 }
 
 func truncate(s string, n int) string {

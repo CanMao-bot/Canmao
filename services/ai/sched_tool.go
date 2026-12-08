@@ -78,7 +78,7 @@ func (s *Service) scheduleCallback(ctx context.Context, args map[string]interfac
 	if err != nil {
 		return "创建定时任务失败: " + err.Error(), nil
 	}
-	when := sched.FormatTime(t.TargetAt)
+	when := s.displayTime(t.TargetAt)
 	if t.Type == "repeat" {
 		return fmt.Sprintf("✅ 已设置重复任务#%d (每%d秒), 首次 %s, 内容: %s", id, t.Interval, when, content), nil
 	}
@@ -109,7 +109,7 @@ func (s *Service) listTasksCallback(ctx context.Context, args map[string]interfa
 		if t.Type == "repeat" {
 			kind = fmt.Sprintf("重复(每%d秒)", t.Interval)
 		}
-		b.WriteString(fmt.Sprintf("#%d [%s] %s | %s | %s\n   内容: %s\n", t.ID, status, kind, sched.FormatTime(t.TargetAt), scopeLabel(t.Scope, t.GroupID), truncate(t.Content, 40)))
+		b.WriteString(fmt.Sprintf("#%d [%s] %s | %s | %s\n   内容: %s\n", t.ID, status, kind, s.displayTime(t.TargetAt), scopeLabel(t.Scope, t.GroupID), truncate(t.Content, 40)))
 	}
 	return b.String(), nil
 }
@@ -167,7 +167,7 @@ func (s *Service) handleSchedCmd(ctx context.Context, bot *core.Bot, ev *core.Ev
 			if t.Type == "repeat" {
 				kind = fmt.Sprintf("重复(每%d秒)", t.Interval)
 			}
-			b.WriteString(fmt.Sprintf("#%d [%s] %s | %s\n   内容: %s\n", t.ID, status, kind, sched.FormatTime(t.TargetAt), truncate(t.Content, 40)))
+			b.WriteString(fmt.Sprintf("#%d [%s] %s | %s\n   内容: %s\n", t.ID, status, kind, s.displayTime(t.TargetAt), truncate(t.Content, 40)))
 		}
 		b.WriteString("\n/cancel <任务ID> 取消")
 		bot.Reply(ev, b.String())

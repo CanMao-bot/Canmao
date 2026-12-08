@@ -69,7 +69,7 @@ func (s *Service) recentGroupContext(groupID string, limit int) []Message {
 		if msg.role == "assistant" {
 			who = "你(机器人)"
 		}
-		parts = append(parts, fmt.Sprintf("[%s] %s: %s", msg.at.Format("15:04:05"), who, msg.content))
+		parts = append(parts, fmt.Sprintf("[%s] %s: %s", msg.at.In(s.botLocation()).Format("15:04:05"), who, msg.content))
 	}
 	if len(parts) == 0 {
 		return nil

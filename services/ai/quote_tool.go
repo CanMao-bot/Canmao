@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"time"
 
 	"gobot/core"
 )
@@ -32,7 +31,7 @@ func (s *Service) registerViewMessageTool() {
 			if name == "" {
 				name = info.UserID
 			}
-			when := time.Unix(info.Time, 0).Format("2006-01-02 15:04:05")
+			when := s.displayTimeSeconds(info.Time)
 			return fmt.Sprintf("%s(%s) 于 %s: %s", name, info.UserID, when, segmentsText(info.Message)), nil
 		})
 	t.Risk = RiskLow

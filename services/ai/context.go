@@ -256,7 +256,7 @@ func (s *Service) buildContextMessages(ses *session.Session, memText string) []M
 		}
 		// Time belongs to system context, not to the assistant's example answer.
 		if m.Time > 0 && core.FeatureOn(s.cfg.Features.MsgTimestamp) {
-			fmt.Fprintf(&times, "#%d %s %s\n", len(history)+1, m.Role, time.Unix(m.Time, 0).Format("01-02 15:04"))
+			fmt.Fprintf(&times, "#%d %s %s\n", len(history)+1, m.Role, time.Unix(m.Time, 0).In(s.botLocation()).Format("01-02 15:04"))
 		}
 		history = append(history, Message{Role: m.Role, Content: content})
 	}
