@@ -37,3 +37,14 @@ jobs:
         run: go test ./...
         env:
           GOPROXY: https://goproxy.cn,direct
+
+  race:
+    name: Race detector (linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.5'
+      - name: Test with -race
+        run: go test -race ./adapter/... ./core/... ./services/... ./store/...

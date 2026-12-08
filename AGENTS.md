@@ -157,3 +157,16 @@ $ go vet ./...
 3. 有没有改任务书范围外的文件？
 4. 有没有删/弱化任何断言？
 5. 报告里出现的每个数字/文件名是否都真实存在？
+## QQ 开放平台真机事实（2026-12-08 实测，优先级高于文档摘录）
+
+- **按钮结构是 `keyboard.content.row_btns[].btns[]`**；写成 `rows/buttons` 会被拒：`40011000 请求数据异常`。
+- **`msg_seq` 对同一 `msg_id` 必须严格递增**；退回旧值报 `40054005 消息被去重，请检查请求msgseq`。
+  所以计数器按 `msg_id` 维度记账，且 **不要**把 40054005 当网络错误重试。
+- 群若设成全量推送，未 @ 的闲聊也会推 `GROUP_MESSAGE_CREATE`，且**正文保留 `<@openid>`**；
+  判定被 @ 只能用 `mentions[].is_you`，`mentions` 可能是空数组或整键缺失。
+- openid/group_openid **按 app 隔离**，跨 bot 不可复用（详见 `docs/qq-realdevice-probe.md`）。
+- **Windows 上 `python3` 可能是微软商店别名桩**：`LookPath` 能找到，但执行返回 9009 并提示 "Python was not found"。凡是要外部进程的地方（Python/Node/ffmpeg/opencode）都不能只信 LookPath，必须实际探测退出码。- **群文件可直传大体积**：实测 `file_type=4` 用 `file_data` 传 base64 8MB（原始 6MB）返回 200，所以"二进制直传上限 5MB"的说法在群文件场景不成立；分片是可选优化，不是强制前置。
+- **`GET /v2/groups/{gid}/bot_state` 返回 `allow_proactive_msg` 与 `recv_msg_setting`**：启动自检要查这两项，别靠事件类型猜群是"仅@推送"还是"全量推送"，也别断言主动消息不可用。
+- `GET /v2/groups/{gid}/info` 与 `bot_state` 实测**无需内邀**（都 200），别用 `11253` 当理由跳过实现。- **`file_data` 直传实测上限在 12~16MB 之间，超限是 TCP 连接被强制关闭（10054），不是 HTTP 错误码**；吞吐实测约 0.37 MB/s（12MB 用 32 秒）。所以上传必须**客户端预检体积并提前改走分片/URL**，不能等失败再降级（拿不到错误码），且大文件要独立的长超时与进度反馈。
+- 入群申请正确路径是 `GET /v2/groups/{gid}/join_request_list`；`me_join_approvals` 会 404/`11001 不支持的调用`。禁言配置 `restrict_chat_setting` 实测**无需内邀**（200）。
+- 本群实测**主动消息与 `msg_type=7` 主动投递都返回 200**（`allow_proactive_msg:true`）→ "先回执、后台干活、完成后主动推送结果"这条链路成立，是长任务的正解。
