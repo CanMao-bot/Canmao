@@ -1,3 +1,11 @@
+//go:build ignore
+
+// echo 插件示例。它是一个 .so 插件源码而不是独立程序:
+// 插件必须以 package main 编译(-buildmode=plugin), 通过导出符号 Plugin 被主程序加载,
+// 因此本文件没有也不需要 func main()。用 ignore 构建标签把示例排除在
+// `go build ./...` / `go vet ./...` 的常规构建之外, 需要时显式编译:
+//
+//	go build -buildmode=plugin -o echo.so ./examples/echo/main.go
 package main
 
 import (
