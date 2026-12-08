@@ -48,12 +48,16 @@ func riskForTool(t Tool) RiskLevel {
 		risk = RiskCritical
 	}
 	switch t.Function.Name {
-	case "group_ban", "group_kick", "group_set_card", "group_set_name", "run_command", "opencode_task":
+	case "group_ban", "group_kick", "group_set_card", "group_set_name", "run_command", "opencode_task", "desktop_screenshot":
 		if risk < RiskHigh {
 			risk = RiskHigh
 		}
 	case "write_file":
 		risk = RiskCritical
+	case "workspace_manage":
+		if risk < RiskMedium {
+			risk = RiskMedium
+		}
 	}
 	return risk
 }
@@ -69,6 +73,16 @@ func riskForToolCall(t Tool, args map[string]interface{}) (RiskLevel, string) {
 			risk = floor
 		}
 		key += "/" + action
+	}
+	if key == "browser" {
+		action, _ := args["action"].(string)
+		steps, _ := args["steps"].([]interface{})
+		if action == "exec" || len(steps) > 0 {
+			if risk < RiskMedium {
+				risk = RiskMedium
+			}
+			key += "/interact"
+		}
 	}
 	return risk, key
 }
@@ -120,11 +134,11 @@ func (s *Service) authorizeTool(ctx context.Context, t Tool, args map[string]int
 		return err
 	}
 	ev := core.EventFrom(ctx)
-	if ev == nil || ev.UserID <= 0 {
+	if ev == nil || ev.UserID == "" {
 		return errNoEvent
 	}
-	privileged := s.bot.Cfg.Bot.MasterID == fmtID(ev.UserID) || isAdmin(s.bot, ev.UserID)
-	if gid := int64From(args["group_id"]); gid > 0 && (!ev.IsGroup() || gid != ev.GroupID) && !privileged {
+	privileged := s.bot.Cfg.Bot.MasterID == ev.UserID || isAdmin(s.bot, ev.UserID)
+	if gid := strArg(args, "group_id"); gid != "" && (!ev.IsGroup() || gid != ev.GroupID) && !privileged {
 		return errNoPermission("不能跨会话访问其他群")
 	}
 	if t.Function.Name == "qq_call_api" {
@@ -209,6 +223,9 @@ func (s *Service) executeTool(ctx context.Context, tc ToolCall) (result string) 
 		return s.session.UpdateStep(step.ID, state, "")
 	}
 	ev := core.EventFrom(ctx)
+	// Only the transport-authenticated requester can receive the owner exemption.
+	// Keep validation, authorization, run records, and duplicate protection above.
+	ownerExempt := ev != nil && ev.UserID != "" && s.bot.Cfg.Bot.MasterID == ev.UserID
 	risk, approvalKey := riskForToolCall(t, args)
 	if isQQOutputTool(t.Function.Name) {
 		target, _ := qqMessageTargetFor(ev, args) // Already validated by authorizeTool.
@@ -216,14 +233,35 @@ func (s *Service) executeTool(ctx context.Context, tc ToolCall) (result string) 
 			if risk < RiskMedium {
 				risk = RiskMedium
 			}
-			if target.groupID > 0 {
-				approvalKey += "/group/" + fmtID(target.groupID)
+			if target.groupID != "" {
+				approvalKey += "/group/" + target.groupID
 			} else {
-				approvalKey += "/private/" + fmtID(target.userID)
+				approvalKey += "/private/" + target.userID
 			}
 		}
 	}
-	if risk > RiskLow && !s.approvals.IsAllowedFor(ev, approvalKey, risk) {
+	commandApproved := false
+	if !ownerExempt && t.Function.Name == "run_command" && s.cfg.AI.CommandReview == "ai" {
+		if err = update("reviewing_command"); err != nil {
+			return "命令审核状态保存失败: " + err.Error()
+		}
+		decision, reviewErr := s.reviewCommand(ctx, args)
+		if reviewErr != nil {
+			if ctx.Err() != nil {
+				return "请求已取消: " + ctx.Err().Error()
+			}
+			// An unavailable or invalid reviewer never silently grants execution.
+			// Also ignore old permanent grants when falling back to manual review.
+			log.Printf("[ai] command_review decision=manual_fallback")
+		} else if decision.Decision == "deny" {
+			status = "rejected"
+			return "AI 安全审核拒绝执行命令: " + decision.Reason
+		} else {
+			commandApproved = true
+		}
+	}
+	manualFallback := t.Function.Name == "run_command" && s.cfg.AI.CommandReview == "ai" && !commandApproved
+	if !ownerExempt && risk > RiskLow && !commandApproved && (manualFallback || !s.approvals.IsAllowedFor(ev, approvalKey, risk)) {
 		if err = update("awaiting_approval"); err != nil {
 			return "审批状态保存失败: " + err.Error()
 		}
@@ -235,6 +273,9 @@ func (s *Service) executeTool(ctx context.Context, tc ToolCall) (result string) 
 			status = "rejected"
 			return "操作被拒绝: " + res.Reason
 		}
+	}
+	if ownerExempt && risk > RiskLow {
+		log.Printf("[ai] tool_review decision=owner_exempt name=%s", t.Function.Name)
 	}
 	if err = ctx.Err(); err != nil {
 		return "请求已取消: " + err.Error()

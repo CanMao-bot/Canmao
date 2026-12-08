@@ -4,7 +4,7 @@ import "testing"
 
 func TestCmdOf(t *testing.T) {
 	cases := []struct {
-		in      string
+		in       string
 		cmd, arg string
 	}{
 		{"/model", "/model", ""},

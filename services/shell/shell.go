@@ -5,15 +5,22 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"gobot/services/ai"
+	"gobot/store/workspace"
 )
 
 // NewShellTool 创建系统命令执行工具
 func NewShellTool() ai.Tool {
-	t := ai.NewTool("run_command", "在服务器上执行 shell 命令并返回输出。可执行系统运维、文件操作等命令。",
+	return NewShellToolWithWorkspace(nil)
+}
+
+func NewShellToolWithWorkspace(workspaces *workspace.Store) ai.Tool {
+	t := ai.NewTool("run_command", "在运行机器上执行系统命令并返回输出。支持工作目录与超时。真实主人发起时免审核；其他用户按配置进行 AI 审核或人工审批。",
 		map[string]*ai.ToolParam{
 			"command": {Type: "string", Description: "要执行的 shell 命令"},
 			"workdir": {Type: "string", Description: "工作目录(可选)"},
@@ -22,10 +29,17 @@ func NewShellTool() ai.Tool {
 		[]string{"command"},
 		func(ctx context.Context, args map[string]interface{}) (string, error) {
 			cmdStr, _ := args["command"].(string)
-			if cmdStr == "" {
+			if strings.TrimSpace(cmdStr) == "" {
 				return "错误: command 不能为空", nil
 			}
 			workdir, _ := args["workdir"].(string)
+			if workspaces != nil && (workdir == "" || !filepath.IsAbs(workdir)) {
+				dir, err := workspaces.Directory(ctx)
+				if err != nil {
+					return "", err
+				}
+				workdir = filepath.Join(dir, workdir)
+			}
 			timeout := 30
 			if t, ok := args["timeout"].(float64); ok && t > 0 {
 				timeout = int(t)
@@ -36,8 +50,16 @@ func NewShellTool() ai.Tool {
 			}
 			return out, nil
 		})
-	// shell 命令可直接执行任意系统操作, 需人工审批(主人/管理员确认)
+	// Keep the hard risk floor; the executor selects configured AI or manual review.
 	t.Risk = ai.RiskHigh
+	if runtime.GOOS == "windows" {
+		t.Function.Description += " 当前机器是 Windows，实际使用 PowerShell。必须使用 PowerShell 语法（Get-ChildItem、Select-Object、Get-Random、$null），不要使用 /dev/null、head、shuf、bash heredoc、cmd 的 %变量% 或 & 连接符。调用 .NET 文件API时使用绝对路径或(Join-Path (Get-Location) '文件')，cd不会同步.NET当前目录。"
+	} else {
+		t.Function.Description += " 当前机器使用 bash（不可用时使用 sh），请使用对应的 Shell 语法。"
+	}
+	if workspaces != nil {
+		t.Function.Description += " 省略workdir时在当前群/私聊工作区执行，相对目录以该工作区为基准；系统命令本身仍具有完整主机权限。"
+	}
 	return t
 }
 
@@ -45,7 +67,11 @@ func runShell(ctx context.Context, cmdStr, workdir string, timeout int) (string,
 	cctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(cctx, "/bin/bash", "-c", cmdStr)
+	program, args := shellCommand(cmdStr)
+	cmd := exec.CommandContext(cctx, program, args...)
+	configureProcess(cmd)
+	// Some shell children inherit the output pipes after cancellation.
+	cmd.WaitDelay = time.Second
 	if workdir != "" {
 		cmd.Dir = workdir
 	}
@@ -63,8 +89,27 @@ func runShell(ctx context.Context, cmdStr, workdir string, timeout int) (string,
 	if cctx.Err() == context.DeadlineExceeded {
 		return out, fmt.Errorf("命令执行超时(%d秒)", timeout)
 	}
+	if cctx.Err() != nil {
+		return strings.TrimSpace(out), cctx.Err()
+	}
 	if err != nil {
 		return strings.TrimSpace(out), err
 	}
 	return strings.TrimSpace(out), nil
+}
+
+func shellCommand(command string) (string, []string) {
+	if runtime.GOOS == "windows" {
+		program := "powershell.exe"
+		if path, err := exec.LookPath("pwsh.exe"); err == nil {
+			program = path
+		}
+		// Keep Chinese output readable regardless of the host code page.
+		command = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; " + command
+		return program, []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command}
+	}
+	if path, err := exec.LookPath("bash"); err == nil {
+		return path, []string{"-c", command}
+	}
+	return "/bin/sh", []string{"-c", command}
 }

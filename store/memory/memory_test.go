@@ -24,7 +24,7 @@ func TestLegacyMigrationPreservesRowsAndReopens(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rows, err := st.Recent(context.Background(), "private", 0, 3, 10)
+		rows, err := st.Recent(context.Background(), "private", "", "3", 10)
 		if err != nil || len(rows) != 1 || rows[0].Content != "原始记忆" || len(rows[0].Vector) != 2 {
 			t.Fatal(rows, err)
 		}
@@ -38,7 +38,7 @@ func TestFactUpsertRetainsIDAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	entry := &Entry{Scope: "group", GroupID: 10, UserID: 3, Content: "原名", FactKey: "profile:name", CreatedAt: 20, UseCount: 4}
+	entry := &Entry{Scope: "group", GroupID: "10", UserID: "3", Content: "原名", FactKey: "profile:name", CreatedAt: 20, UseCount: 4}
 	id, err := st.Add(entry)
 	if err != nil {
 		t.Fatal(err)
@@ -49,11 +49,11 @@ func TestFactUpsertRetainsIDAndScope(t *testing.T) {
 	if err != nil || id2 != id {
 		t.Fatal(id, id2, err)
 	}
-	found, err := st.FindFact(context.Background(), "group", 10, 3, "profile:name")
+	found, err := st.FindFact(context.Background(), "group", "10", "3", "profile:name")
 	if err != nil || found.CreatedAt != 20 || found.UseCount != 4 || found.Content != "新名" {
 		t.Fatal(found, err)
 	}
-	entry.UserID = 4
+	entry.UserID = "4"
 	id3, err := st.Add(entry)
 	if err != nil || id3 == id {
 		t.Fatal("scope collision", id3, err)

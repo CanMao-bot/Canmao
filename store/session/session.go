@@ -7,12 +7,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"gobot/store/schema"
 )
 
 type Message struct {
@@ -24,8 +25,8 @@ type Message struct {
 type Session struct {
 	ID        int64
 	Scope     string
-	GroupID   int64
-	UserID    int64
+	GroupID   string
+	UserID    string
 	Title     string
 	Summary   string
 	Messages  []Message
@@ -37,6 +38,29 @@ type Session struct {
 type Store struct {
 	db *sql.DB
 	mu sync.Mutex
+}
+
+// sessionTables 是会话表的建表语句。用户与群以平台标识(文本)记录。
+var sessionTables = map[string]string{
+	"sessions": `CREATE TABLE IF NOT EXISTS sessions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			scope TEXT NOT NULL,
+			group_id TEXT NOT NULL DEFAULT '',
+			user_id TEXT NOT NULL DEFAULT '',
+			title TEXT DEFAULT '',
+			summary TEXT DEFAULT '',
+			messages TEXT DEFAULT '[]',
+			created_at INTEGER DEFAULT 0,
+			updated_at INTEGER DEFAULT 0,
+			revision INTEGER NOT NULL DEFAULT 0
+		)`,
+	"session_state": `CREATE TABLE IF NOT EXISTS session_state (
+			scope TEXT NOT NULL,
+			group_id TEXT NOT NULL DEFAULT '',
+			user_id TEXT NOT NULL DEFAULT '',
+			current_id INTEGER DEFAULT 0,
+			PRIMARY KEY(scope, group_id, user_id)
+		)`,
 }
 
 func New(dataDir string) (*Store, error) {
@@ -54,28 +78,8 @@ func New(dataDir string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS sessions (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			scope TEXT NOT NULL,
-			group_id INTEGER NOT NULL DEFAULT 0,
-			user_id INTEGER NOT NULL DEFAULT 0,
-			title TEXT DEFAULT '',
-			summary TEXT DEFAULT '',
-			messages TEXT DEFAULT '[]',
-			created_at INTEGER DEFAULT 0,
-			updated_at INTEGER DEFAULT 0
-		)`,
-		`CREATE TABLE IF NOT EXISTS session_state (
-			scope TEXT NOT NULL,
-			group_id INTEGER NOT NULL DEFAULT 0,
-			user_id INTEGER NOT NULL DEFAULT 0,
-			current_id INTEGER DEFAULT 0,
-			PRIMARY KEY(scope, group_id, user_id)
-		)`,
-	}
-	for _, q := range stmts {
-		if _, err := db.Exec(q); err != nil {
+	for _, table := range []string{"sessions", "session_state"} {
+		if _, err := db.Exec(sessionTables[table]); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("初始化会话表: %w", err)
 		}
@@ -101,6 +105,28 @@ func New(dataDir string) (*Store, error) {
 	rows.Close()
 	if !hasRevision {
 		if _, err := db.Exec(`ALTER TABLE sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0`); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+	// 旧版以 QQ 号(整数)记录身份; 平台标识为文本, 需要重建表。
+	for _, table := range []string{"sessions", "session_state"} {
+		outdated, err := schema.NonTextColumns(db, table, "group_id", "user_id")
+		if err != nil {
+			db.Close()
+			return nil, fmt.Errorf("检查会话表 %s: %w", table, err)
+		}
+		if len(outdated) == 0 {
+			continue
+		}
+		if err := schema.Rebuild(db, table, sessionTables[table]); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("迁移会话表 %s: %w", table, err)
+		}
+	}
+	// 合并会话与私聊会话用空串表示"没有对应用户或群", 旧表中该值为 0。
+	for _, table := range []string{"sessions", "session_state"} {
+		if err := schema.BlankZeros(db, table, "group_id", "user_id"); err != nil {
 			db.Close()
 			return nil, err
 		}
@@ -209,26 +235,23 @@ func (s *Store) migrateLegacy() error {
 }
 
 // parseLegacyKey 解析旧 key: g<group>_u<user> 或 p<user>
-func parseLegacyKey(key string) (scope string, groupID, userID int64) {
+func parseLegacyKey(key string) (scope string, groupID, userID string) {
 	if strings.HasPrefix(key, "g") {
 		// g<group>_u<user>
 		rest := strings.TrimPrefix(key, "g")
 		if idx := strings.Index(rest, "_u"); idx >= 0 {
-			gid, _ := strconv.ParseInt(rest[:idx], 10, 64)
-			uid, _ := strconv.ParseInt(rest[idx+2:], 10, 64)
-			return "group", gid, uid
+			return "group", rest[:idx], rest[idx+2:]
 		}
 	}
 	if strings.HasPrefix(key, "p") {
-		uid, _ := strconv.ParseInt(strings.TrimPrefix(key, "p"), 10, 64)
-		return "private", 0, uid
+		return "private", "", strings.TrimPrefix(key, "p")
 	}
-	return "private", 0, 0
+	return "private", "", ""
 }
 
 func (s *Store) Close() error { return s.db.Close() }
 
-func (s *Store) create(scope string, groupID, userID int64, title string) (*Session, error) {
+func (s *Store) create(scope string, groupID, userID string, title string) (*Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().Unix()
@@ -249,7 +272,7 @@ func (s *Store) create(scope string, groupID, userID int64, title string) (*Sess
 }
 
 // GetCurrent 获取当前会话, 不存在则创建
-func (s *Store) GetCurrent(scope string, groupID, userID int64, defaultTitle string) (*Session, error) {
+func (s *Store) GetCurrent(scope string, groupID, userID string, defaultTitle string) (*Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -273,13 +296,13 @@ func (s *Store) GetCurrent(scope string, groupID, userID int64, defaultTitle str
 }
 
 // Create 新建一个会话并切换为当前
-func (s *Store) Create(scope string, groupID, userID int64, title string) (*Session, error) {
+func (s *Store) Create(scope string, groupID, userID string, title string) (*Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.createLocked(scope, groupID, userID, title)
 }
 
-func (s *Store) createLocked(scope string, groupID, userID int64, title string) (*Session, error) {
+func (s *Store) createLocked(scope string, groupID, userID string, title string) (*Session, error) {
 	now := time.Now().Unix()
 	res, err := s.db.Exec(
 		`INSERT INTO sessions(scope, group_id, user_id, title, messages, created_at, updated_at) VALUES(?,?,?,?,?,?,?)`,
@@ -297,7 +320,7 @@ func (s *Store) createLocked(scope string, groupID, userID int64, title string) 
 }
 
 // List 列出该用户的所有会话(不含消息, 仅元数据)
-func (s *Store) List(scope string, groupID, userID int64) ([]Session, error) {
+func (s *Store) List(scope string, groupID, userID string) ([]Session, error) {
 	rows, err := s.db.Query(
 		`SELECT id, scope, group_id, user_id, title, summary, created_at, updated_at FROM sessions
 		 WHERE scope=? AND group_id=? AND user_id=? ORDER BY updated_at DESC`,
@@ -343,7 +366,7 @@ func (s *Store) getByIDLocked(id int64) (*Session, error) {
 }
 
 // Switch 切换当前会话
-func (s *Store) Switch(scope string, groupID, userID, id int64) error {
+func (s *Store) Switch(scope string, groupID, userID string, id int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	se, err := s.getByIDLocked(id)
@@ -418,11 +441,11 @@ func (s *Store) Delete(id int64) error {
 var ErrNotOwned = errors.New("资源不存在或不属于当前会话")
 var ErrConflict = errors.New("会话已变化，请重新读取后重试")
 
-func (se *Session) BelongsTo(scope string, groupID, userID int64) bool {
+func (se *Session) BelongsTo(scope string, groupID, userID string) bool {
 	return se.Scope == scope && se.GroupID == groupID && se.UserID == userID
 }
 
-func (s *Store) GetScoped(id int64, scope string, groupID, userID int64) (*Session, error) {
+func (s *Store) GetScoped(id int64, scope string, groupID, userID string) (*Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	se, err := s.getByIDLocked(id)
@@ -435,7 +458,7 @@ func (s *Store) GetScoped(id int64, scope string, groupID, userID int64) (*Sessi
 	return se, nil
 }
 
-func (s *Store) DeleteScoped(id int64, scope string, groupID, userID int64) error {
+func (s *Store) DeleteScoped(id int64, scope string, groupID, userID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	res, err := s.db.Exec(`DELETE FROM sessions WHERE id=? AND scope=? AND group_id=? AND user_id=?`, id, scope, groupID, userID)

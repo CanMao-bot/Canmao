@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -507,18 +505,6 @@ func (r *ModelRegistry) EndpointEx() (baseURL, apiKey, model, proxy string, err 
 	return p.BaseURL, p.APIKey, p.Model, p.Proxy, nil
 }
 
-// httpClientFor 为指定代理构造 http client
-func httpClientFor(proxy string, timeout time.Duration) *http.Client {
-	tr := &http.Transport{}
-	if proxy != "" {
-		pu, err := url.Parse(proxy)
-		if err == nil {
-			tr.Proxy = http.ProxyURL(pu)
-		}
-	}
-	return &http.Client{Timeout: timeout, Transport: tr}
-}
-
 // Fetch 从当前 provider 拉取模型列表
 func (r *ModelRegistry) Fetch(ctx context.Context) ([]ModelInfo, error) {
 	p, err := r.CurrentProvider()
@@ -530,20 +516,11 @@ func (r *ModelRegistry) Fetch(ctx context.Context) ([]ModelInfo, error) {
 
 // FetchFor 从指定 provider 拉取模型列表
 func (r *ModelRegistry) FetchFor(ctx context.Context, p *provider.Provider) ([]ModelInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", p.BaseURL+"/models", nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+p.APIKey)
 	client := httpClientFor(p.Proxy, 30*time.Second)
-	resp, err := client.Do(req)
+	defer client.CloseIdleConnections()
+	body, err := requestModelMethod(ctx, client, http.MethodGet, p.BaseURL+"/models", p.APIKey, nil)
 	if err != nil {
 		return nil, fmt.Errorf("请求模型列表: %w", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("模型列表 API 返回 %d: %s", resp.StatusCode, string(body))
 	}
 	var result struct {
 		Data []ModelInfo `json:"data"`

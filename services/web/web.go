@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os/exec"
 	"regexp"
 	"strings"
 	"time"
@@ -21,11 +20,13 @@ import (
 type Config struct {
 	Proxy   string // HTTP 代理(可选)
 	Timeout int    // 请求超时秒
+	Python  string // Python 解释器；留空自动查找
 }
 
 type Service struct {
-	cfg    Config
-	http   *http.Client
+	cfg          Config
+	http         *http.Client
+	imageHandler func(context.Context, string, []byte, bool) (string, error)
 }
 
 func New(cfg Config) *Service {
@@ -201,49 +202,7 @@ func (s *Service) NewFetchTool() ai.Tool {
 	return t
 }
 
-// NewBrowserTool 浏览器自动化工具(Playwright)
-func (s *Service) NewBrowserTool(scriptPath string) ai.Tool {
-	t := ai.NewTool("browser", "用无头浏览器打开网页。适用于需要 JS 渲染的页面、动态内容、截图等 fetch_url 无法处理的场景。支持 open(提取文本)/screenshot(截图)/exec(执行JS)。",
-		map[string]*ai.ToolParam{
-			"action": {Type: "string", Description: "操作: open=提取文本 / screenshot=截图 / exec=执行JS", Enum: []string{"open", "screenshot", "exec"}},
-			"url":    {Type: "string", Description: "网页 URL"},
-			"extra":  {Type: "string", Description: "screenshot时: 输出文件路径; exec时: 要执行的JS"},
-		},
-		[]string{"action", "url"},
-		func(ctx context.Context, args map[string]interface{}) (string, error) {
-			action, _ := args["action"].(string)
-			urlStr, _ := args["url"].(string)
-			extra, _ := args["extra"].(string)
-			if action == "" || urlStr == "" {
-				return "错误: action 和 url 必填", nil
-			}
-			cmdArgs := []string{scriptPath, action, urlStr}
-			if extra != "" {
-				cmdArgs = append(cmdArgs, extra)
-			}
-			out, err := runScript(ctx, cmdArgs)
-			if err != nil {
-				return "浏览器执行失败: " + err.Error() + "\n" + out, nil
-			}
-			return out, nil
-		})
-	t.Risk = ai.RiskMedium
-	return t
-}
-
 // ---- HTML 辅助 ----
-
-// runScript 执行 Python 脚本并捕获输出
-func runScript(ctx context.Context, args []string) (string, error) {
-	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(cctx, "python3", args...)
-	out, err := cmd.CombinedOutput()
-	if cctx.Err() == context.DeadlineExceeded {
-		return string(out), fmt.Errorf("浏览器执行超时")
-	}
-	return strings.TrimSpace(string(out)), err
-}
 
 func getText(n *html.Node) string {
 	var b strings.Builder

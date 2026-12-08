@@ -18,13 +18,13 @@ import (
 // Request 一条待审批的入群申请
 type Request struct {
 	ID               int       // 群内递增短编号
-	UserID           int64     // 申请者 QQ
+	UserID           string    // 申请者标识
 	Nickname         string    // 申请者昵称
 	Comment          string    // 验证信息/入群理由(可能含问题答案)
 	Flag             string    // 审批标识(set_group_add_request 用)
 	Time             time.Time // 收到时间
-	MessageID        int64     // actual bot request card, never a user-supplied identifier
-	PreviousMessages []int64
+	MessageID        string    // actual bot request card, never a user-supplied identifier
+	PreviousMessages []string
 }
 
 // adminCacheEntry bot 群管理身份缓存
@@ -41,20 +41,17 @@ const (
 type Manager struct {
 	bot        *core.Bot
 	perm       *perm.Store
-	selfID     int64
 	mu         sync.Mutex
-	pending    map[int64][]*Request // groupID -> 待审批队列
-	adminCache map[int64]adminCacheEntry
+	pending    map[string][]*Request // groupID -> 待审批队列
+	adminCache map[string]adminCacheEntry
 }
 
 func New(bot *core.Bot, permStore *perm.Store) *Manager {
-	selfID, _ := strconv.ParseInt(bot.Cfg.OneBot.SelfID, 10, 64)
 	return &Manager{
 		bot:        bot,
 		perm:       permStore,
-		selfID:     selfID,
-		pending:    make(map[int64][]*Request),
-		adminCache: make(map[int64]adminCacheEntry),
+		pending:    make(map[string][]*Request),
+		adminCache: make(map[string]adminCacheEntry),
 	}
 }
 
@@ -79,16 +76,16 @@ func (m *Manager) handleRequest(bot *core.Bot, ev *core.Event) bool {
 		return true
 	}
 	// bot 在该群须是管理/群主才能审批, 否则静默
-	if !m.botIsGroupAdmin(ev.GroupID, ev.SelfID) {
+	if !m.botIsGroupAdmin(ev.GroupID) {
 		return true
 	}
 	reqClient, ok := bot.Sender.(core.GroupRequestClient)
 	if !ok {
 		return true
 	}
-	// 取申请者昵称, 失败用 QQ 号
-	nickname := strconv.FormatInt(ev.UserID, 10)
-	if info, err := reqClient.GetStrangerInfo(ev.UserID); err == nil {
+	// 事件自带申请者昵称; 缺失时再向平台查询, 仍失败则用标识
+	nickname := ev.Nickname
+	if info, err := reqClient.GetStrangerInfo(ev.UserID); nickname == "" && err == nil {
 		if nick, _ := info["nickname"].(string); nick != "" {
 			nickname = nick
 		}
@@ -137,7 +134,7 @@ func (m *Manager) handleCommand(bot *core.Bot, ev *core.Event) bool {
 		for _, req := range m.pending[ev.GroupID] {
 			id, err := bot.SendTracked(context.Background(), ev, m.renderCard(req))
 			if err == nil {
-				if req.MessageID != 0 {
+				if req.MessageID != "" {
 					req.PreviousMessages = append(req.PreviousMessages, req.MessageID)
 				}
 				req.MessageID = id
@@ -146,14 +143,14 @@ func (m *Manager) handleCommand(bot *core.Bot, ev *core.Event) bool {
 		m.mu.Unlock()
 		return true
 	case "同意", "/同意", "/approve":
-		if ev.ReplyID() == 0 {
+		if ev.ReplyID() == "" {
 			if fields[0] == "同意" {
 				return false
 			}
 		}
 		return m.handleApprove(bot, ev, fields, true)
 	case "拒绝", "/拒绝", "/reject":
-		if ev.ReplyID() == 0 {
+		if ev.ReplyID() == "" {
 			if fields[0] == "拒绝" {
 				return false
 			}
@@ -165,7 +162,7 @@ func (m *Manager) handleCommand(bot *core.Bot, ev *core.Event) bool {
 
 // handleApprove 同意/拒绝审批
 func (m *Manager) handleApprove(bot *core.Bot, ev *core.Event, fields []string, approve bool) bool {
-	if ev.ReplyID() != 0 {
+	if ev.ReplyID() != "" {
 		m.mu.Lock()
 		m.cleanupLocked(ev.GroupID)
 		var targetID int
@@ -192,7 +189,7 @@ func (m *Manager) handleApprove(bot *core.Bot, ev *core.Event, fields []string, 
 			fields = append(fields, reason)
 		}
 	} else if len(fields) < 2 {
-		bot.Reply(ev, "请引用入群申请卡片回复「同意」或「拒绝 [理由]」")
+		bot.Reply(ev, "请引用入群申请卡片并@我回复「同意」或「拒绝 [理由]」，或使用 /同意 <编号>")
 		return true
 	}
 	// Authorize only after matching the quote so other approval workflows can
@@ -225,7 +222,7 @@ func (m *Manager) handleApprove(bot *core.Bot, ev *core.Event, fields []string, 
 		bot.Reply(ev, "审批失败: "+err.Error())
 		return true
 	}
-	who := fmt.Sprintf("%s %d", req.Nickname, req.UserID)
+	who := req.Nickname
 	if approve {
 		bot.Reply(ev, fmt.Sprintf("✅ 已同意 %s 的入群申请", who))
 	} else {
@@ -236,7 +233,7 @@ func (m *Manager) handleApprove(bot *core.Bot, ev *core.Event, fields []string, 
 
 // canApprove 是否可审批: 主人或该群 owner/admin
 func (m *Manager) canApprove(bot *core.Bot, ev *core.Event) bool {
-	if bot.Cfg.Bot.MasterID == strconv.FormatInt(ev.UserID, 10) {
+	if bot.Cfg.Bot.MasterID == ev.UserID || ev.Role == "owner" || ev.Role == "admin" {
 		return true
 	}
 	ga, ok := bot.Sender.(core.GroupAdminClient)
@@ -252,7 +249,7 @@ func (m *Manager) canApprove(bot *core.Bot, ev *core.Event) bool {
 }
 
 // botIsGroupAdmin bot 在该群是否为管理/群主(结果缓存 10 分钟)
-func (m *Manager) botIsGroupAdmin(groupID, evSelfID int64) bool {
+func (m *Manager) botIsGroupAdmin(groupID string) bool {
 	m.mu.Lock()
 	if e, ok := m.adminCache[groupID]; ok && time.Since(e.at) < adminCacheTTL {
 		m.mu.Unlock()
@@ -260,19 +257,19 @@ func (m *Manager) botIsGroupAdmin(groupID, evSelfID int64) bool {
 	}
 	m.mu.Unlock()
 
-	ga, ok := m.bot.Sender.(core.GroupAdminClient)
-	if !ok {
-		return false
+	role := ""
+	if state, ok := m.bot.Sender.(core.BotRoleGetter); ok {
+		role = state.BotGroupRole(groupID)
 	}
-	selfID := m.selfID
-	if selfID == 0 {
-		selfID = evSelfID
+	if role == "" {
+		ga, ok := m.bot.Sender.(core.GroupAdminClient)
+		if !ok {
+			return false
+		}
+		if info, err := ga.GetGroupMemberInfo(groupID, m.selfMemberID(groupID)); err == nil {
+			role, _ = info["role"].(string)
+		}
 	}
-	info, err := ga.GetGroupMemberInfo(groupID, selfID)
-	if err != nil {
-		return false
-	}
-	role, _ := info["role"].(string)
 	isAdmin := role == "owner" || role == "admin"
 
 	m.mu.Lock()
@@ -282,7 +279,7 @@ func (m *Manager) botIsGroupAdmin(groupID, evSelfID int64) bool {
 }
 
 // take 取出并移除指定编号的申请(顺带清理过期)
-func (m *Manager) take(groupID int64, id int) *Request {
+func (m *Manager) take(groupID string, id int) *Request {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cleanupLocked(groupID)
@@ -297,14 +294,14 @@ func (m *Manager) take(groupID int64, id int) *Request {
 }
 
 // putBack 审批失败时把申请放回队列尾部
-func (m *Manager) putBack(groupID int64, req *Request) {
+func (m *Manager) putBack(groupID string, req *Request) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pending[groupID] = append(m.pending[groupID], req)
 }
 
 // nextIDLocked 生成群内递增短编号(调用方须持锁)
-func (m *Manager) nextIDLocked(groupID int64) int {
+func (m *Manager) nextIDLocked(groupID string) int {
 	max := 0
 	for _, r := range m.pending[groupID] {
 		if r.ID > max {
@@ -315,7 +312,7 @@ func (m *Manager) nextIDLocked(groupID int64) int {
 }
 
 // cleanupLocked 清理超过 24h 的申请(调用方须持锁)
-func (m *Manager) cleanupLocked(groupID int64) {
+func (m *Manager) cleanupLocked(groupID string) {
 	list := m.pending[groupID]
 	keep := list[:0]
 	for _, r := range list {
@@ -330,9 +327,9 @@ func (m *Manager) cleanupLocked(groupID int64) {
 func (m *Manager) renderCard(req *Request) string {
 	var b strings.Builder
 	b.WriteString("📨 入群申请\n")
-	b.WriteString(fmt.Sprintf("QQ: %d  昵称: %s\n", req.UserID, req.Nickname))
+	b.WriteString(fmt.Sprintf("昵称: %s\n", req.Nickname))
 	b.WriteString(renderComment(req.Comment))
-	b.WriteString("\n群主/管理员/主人请引用本条消息回复「同意」或「拒绝 [理由]」")
+	b.WriteString("\n群主/管理员/主人请引用本条消息并@机器人回复「同意」或「拒绝 [理由]」")
 	return b.String()
 }
 
@@ -358,4 +355,12 @@ func renderComment(comment string) string {
 		return out
 	}
 	return "验证信息: " + comment
+}
+
+// selfMemberID 返回机器人在群内的成员标识; 适配层未知时为空串。
+func (m *Manager) selfMemberID(groupID string) string {
+	if getter, ok := m.bot.Sender.(core.SelfMemberGetter); ok {
+		return getter.SelfMemberID(groupID)
+	}
+	return ""
 }

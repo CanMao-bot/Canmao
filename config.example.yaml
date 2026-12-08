@@ -1,19 +1,25 @@
 bot:
   name: "罐头喵"      # bot 显示名
-  master_id: "YOUR_QQ_ID"   # 主人QQ(最高权限)
-  admin_ids: []          # 额外管理员
+  # 主人与管理员的标识: 在 QQ 开放平台机器人中, 用户与群使用 openid(字符串), 不是 QQ 号。
+  # 让对应用户向机器人发一条消息, 通过 /whoami 查看其 openid 后填入。
+  master_id: "YOUR_MASTER_OPENID"   # 主人(最高权限)
+  admin_ids: []          # 额外管理员(openid)
   prefix: "/"
-  long_message_forward: true     # 长消息用合并转发发送
-  long_message_threshold: 200    # 超过此字符数(约200汉字即霸屏)使用合并转发
 
-onebot:
-  ws_url: "ws://127.0.0.1:3001"
-  token: "YOUR_ONE_BOT_TOKEN"
-  self_id: "YOUR_BOT_QQ_ID"
+# QQ 官方机器人开放平台(q.qq.com)的接入凭据, 不再依赖 NapCat/OneBot。
+qqbot:
+  app_id: "YOUR_QQ_BOT_APP_ID"     # 机器人 AppID
+  secret: "YOUR_QQ_BOT_APP_SECRET"  # 机器人 AppSecret
+  sandbox: false                     # true 时使用平台沙箱环境
 
 data:
   dir: "./data"
   file_retention_days: 7    # 缓存文件保留天数, 0=不自动清理
+
+workspace:
+  enabled: true       # 每个QQ群一个持久共享工作区；私聊按用户独立
+  dir: ""             # 空值使用data.dir/workspaces，附件自动归档到attachments/
+  rg_binary: "rg"      # ripgrep可执行文件，可配置绝对路径
 
 ai:
   # 以下三项作为"初始默认提供商"在首次启动时导入 data/providers.json,
@@ -21,6 +27,9 @@ ai:
   base_url: "https://api.deepseek.com/v1"   # OpenAI 兼容接口
   api_key: "YOUR_API_KEY"  # 你的 API Key
   model: "deepseek-chat"
+  reasoning_effort: ""    # 传给模型的思考强度，例如 max；空值省略，须由当前提供商支持
+  # thinking_enabled: true # 支持thinking.type的提供商可显式启用；省略时不发送thinking字段
+  command_review: manual # Non-owner: manual or ai; the authenticated owner bypasses reviews.
   image_mode: native     # native=当前模型直接看原图；纯文本模型选 caption 并配置 memory.vision_model
   system_prompt: |
     你是一个运行在 QQ 群里的智能助手, 名字叫 罐头喵。
@@ -29,7 +38,7 @@ ai:
 
     工作方式:
     1. 当用户请求的信息不完整时, 使用 ask_user 工具一次性提出所有需要确认的问题, 等用户统一回答后再继续。
-    2. 调用工具执行具体操作。涉及发送消息、修改数据等操作会经过人工审核, 无需你额外询问。
+    2. 调用工具执行具体操作。真实主人发起的操作免审核；其他用户由工具执行器按规则审核，无需你额外询问批准。
     3. 回答要直接给出结果, 不要长篇解释过程。
   max_tokens: 2048
   temperature: 0.7
@@ -54,8 +63,12 @@ memory:
 
 mood:
   enabled: true
-  proactive: true     # 主动回复开关(每N条群消息后按心情决定是否搭话)
-  every_n: 10
+  proactive: true     # 适度参与群聊，后台合并消息后一次判断并拟稿
+  every_n: 10         # 仅既有心情自主管理操作的检查间隔，插话不按条数触发
+  interject_quiet_seconds: 6    # 新话题安静6秒后评估，期间的新消息会合并
+  interject_max_wait_seconds: 20 # 持续聊天最多合并20秒再评估
+  interject_timeout_seconds: 45 # 判断和拟稿共用时限，不阻塞正常回复
+  interject_hourly_limit: 6     # 每群滚动一小时上限，关怀也计入
   remember_tool: true # 给 AI 主动记忆工具(remember)
   cooldown_min_minutes: 5    # 插话冷却最小分钟(普通搭话后)
   cooldown_max_minutes: 15   # 插话冷却最大分钟(实际取 min~max 随机区间, 防刷屏更自然)
@@ -75,8 +88,10 @@ persona:
 
 web:
   enabled: true                       # Web 搜索/爬取/浏览器能力
-  proxy: ""                           # 访问国外网站走代理, 例: http://127.0.0.1:7890
+  proxy: ""                           # 访问国外网站走代理, 例: http://YOUR_PROXY_HOST:YOUR_PROXY_PORT
   browser_path: "./scripts/browser.py" # Playwright 脚本路径
+  desktop_path: "./scripts/desktop.py" # 桌面截图脚本路径
+  python: ""                          # Python解释器路径；空值自动查找python3/python/py
 
 sched:
   enabled: true        # 定时任务服务
@@ -126,10 +141,8 @@ community:
 
 features:                 # 细粒度功能开关, 缺省(不写)均为开启
   quote: true           # 引用消息注入 + view_message 工具
-  at_parse: true        # 收到的 @ 解析为 [@昵称(QQ)]
-  at_send: true         # 回复中 [@QQ号] 转为真实 at
-  file_fallback: true   # 私聊文件/图片无url时兜底接收
-  group_file_save: true # 群文件自动保存
+  at_parse: true        # 收到的 @ 解析为 [@昵称(标识)]
+  at_send: true         # 回复中 [@标识] 标记按昵称输出为 @昵称(平台不支持真正@成员)
   file_recv_hint: true  # 收到文件提示 AI
   silent_deny: true     # 群内无权限命令静默
   env_inject: true      # 群上下文注入[当前环境]

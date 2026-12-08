@@ -113,7 +113,7 @@ func (s *Service) menu(ev *core.Event, text string) bool {
 	}
 	lines = append(lines, "我的权限 / 运行状态；AI 帮助用 /help")
 	body := strings.Join(lines, "\n")
-	global, err := s.store.Settings(0)
+	global, err := s.store.Settings("")
 	if err != nil {
 		return true
 	}
@@ -139,10 +139,10 @@ func (s *Service) menu(ev *core.Event, text string) bool {
 // Templates are rendered as literal text segments. No CQ, file, network or action interpreter.
 func (s *Service) render(text string, ev *core.Event) string {
 	now := s.now().In(s.loc)
-	return strings.NewReplacer("$换行$", "\n", "$QQ$", id(ev.UserID), "$群号$", id(ev.GroupID), "$时间$", now.Format("2006-01-02 15:04:05"), "$昵称$", id(ev.UserID), "$操作者$", id(ev.OperatorID)).Replace(text)
+	return strings.NewReplacer("$换行$", "\n", "$QQ$", ev.UserID, "$群号$", ev.GroupID, "$时间$", now.Format("2006-01-02 15:04:05"), "$昵称$", ev.UserID, "$操作者$", ev.OperatorID).Replace(text)
 }
 func (s *Service) customReply(ev *core.Event, text string) bool {
-	global, err := s.store.Settings(0)
+	global, err := s.store.Settings("")
 	if err != nil {
 		return true
 	}

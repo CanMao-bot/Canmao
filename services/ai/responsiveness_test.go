@@ -27,7 +27,7 @@ func awaitSignal(t *testing.T, ch <-chan struct{}, what string) {
 
 func TestReplyAndNextTurnDoNotWaitForAuxiliaryModels(t *testing.T) {
 	s := groupPolicyFixture(t)
-	s.HandleControl(context.Background(), s.bot, securityEvent(1, 10, "/ai on"))
+	s.HandleControl(context.Background(), s.bot, securityEvent("1", "10", "/ai on"))
 	s.cfg.Mood.Enabled = true
 	moodStore, err := mood.New(t.TempDir())
 	if err != nil {
@@ -66,7 +66,7 @@ func TestReplyAndNextTurnDoNotWaitForAuxiliaryModels(t *testing.T) {
 	})
 	handle := func(message string) <-chan struct{} {
 		done := make(chan struct{})
-		go func() { s.Handle(context.Background(), s.bot, securityEvent(1, 10, message)); close(done) }()
+		go func() { s.Handle(context.Background(), s.bot, securityEvent("1", "10", message)); close(done) }()
 		return done
 	}
 	first := handle("hello")
@@ -132,7 +132,7 @@ func TestResidentMessageSendsBeforeLongToolAndRemainsAvailable(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		reply, err := s.runAgent(ctx, []Message{NewTextMessage("user", "do work")}, securityEvent(3, 0, "do work"))
+		reply, err := s.runAgent(ctx, []Message{NewTextMessage("user", "do work")}, securityEvent("3", "", "do work"))
 		if err != nil || reply != "处理完成" {
 			t.Errorf("%q %v", reply, err)
 		}
@@ -175,7 +175,7 @@ func TestPublicToolTextIsImmediateAndFinalIsNotRepeated(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
-	go func() { s.Handle(ctx, s.bot, securityEvent(3, 0, "query")); close(done) }()
+	go func() { s.Handle(ctx, s.bot, securityEvent("3", "", "query")); close(done) }()
 	awaitSignal(t, started, "任务未开始")
 	select {
 	case msg := <-s.bot.Sender.(*securitySender).sent:
@@ -196,7 +196,7 @@ func TestPublicToolTextIsImmediateAndFinalIsNotRepeated(t *testing.T) {
 
 func TestQQMessageIdentityCancellationAndReceipt(t *testing.T) {
 	s := groupPolicyFixture(t)
-	s.HandleControl(context.Background(), s.bot, securityEvent(1, 10, "/ai on"))
+	s.HandleControl(context.Background(), s.bot, securityEvent("1", "10", "/ai on"))
 	for {
 		select {
 		case <-s.bot.Sender.(*securitySender).sent:
@@ -205,7 +205,7 @@ func TestQQMessageIdentityCancellationAndReceipt(t *testing.T) {
 		}
 		break
 	}
-	ctx := core.WithEvent(context.Background(), securityEvent(3, 10, "progress"))
+	ctx := core.WithEvent(context.Background(), securityEvent("3", "10", "progress"))
 	ctx = context.WithValue(ctx, qqOutputKey{}, &qqOutputState{sent: map[qqMessageTarget]map[string]bool{}})
 	tc := callFor("qq_send_message", `{"message":"公开进度"}`, "notice")
 	if result := s.executeTool(ctx, tc); !strings.Contains(result, `"success":true`) || !strings.Contains(result, `"message_id":`) {
@@ -215,7 +215,7 @@ func TestQQMessageIdentityCancellationAndReceipt(t *testing.T) {
 		t.Fatal(result)
 	}
 	<-s.bot.Sender.(*securitySender).sent
-	for _, args := range []string{`{"user_id":4,"message":"x"}`, `{"user_id":3,"message":"x"}`, `{"group_id":11,"message":"x"}`, `{"group_id":10,"user_id":3,"message":"x"}`, `{"group_id":0,"message":"x"}`, `{"group_id":9223372036854775808,"message":"x"}`} {
+	for _, args := range []string{`{"user_id": "4","message":"x"}`, `{"user_id": "3","message":"x"}`, `{"group_id": "11","message":"x"}`, `{"group_id": "10","user_id": "3","message":"x"}`, `{"group_id": "0","message":"x"}`, `{"group_id": "9223372036854775808","message":"x"}`} {
 		tc.Function.Arguments = args
 		if result := s.executeTool(ctx, tc); !strings.Contains(result, "无权") {
 			t.Fatalf("%s: %s", args, result)
@@ -227,7 +227,7 @@ func TestQQMessageIdentityCancellationAndReceipt(t *testing.T) {
 	if result := s.executeTool(canceled, tc); !strings.Contains(result, "取消") {
 		t.Fatal(result)
 	}
-	s.HandleControl(context.Background(), s.bot, securityEvent(1, 10, "/ai off"))
+	s.HandleControl(context.Background(), s.bot, securityEvent("1", "10", "/ai off"))
 	if result := s.executeTool(ctx, tc); !strings.Contains(result, "无权") {
 		t.Fatal(result)
 	}
@@ -235,11 +235,11 @@ func TestQQMessageIdentityCancellationAndReceipt(t *testing.T) {
 
 func TestCrossConversationMessageStillNeedsApproval(t *testing.T) {
 	s := securityFixture(t)
-	ctx, cancel := context.WithCancel(core.WithEvent(context.Background(), securityEvent(1, 0, "notify")))
+	ctx, cancel := context.WithCancel(core.WithEvent(context.Background(), securityEvent("2", "", "notify")))
 	defer cancel()
 	result := make(chan string, 1)
 	go func() {
-		result <- s.executeTool(ctx, callFor("qq_send_message", `{"user_id":4,"message":"通知目标"}`, "notice"))
+		result <- s.executeTool(ctx, callFor("qq_send_message", `{"user_id": "4","message":"通知目标"}`, "notice"))
 	}()
 	select {
 	case msg := <-s.bot.Sender.(*securitySender).sent:
@@ -291,15 +291,15 @@ type receiptFailureSender struct {
 	err error
 }
 
-func (s *receiptFailureSender) SendMessageWithReceipt(context.Context, int64, int64, []core.Segment) (int64, error) {
-	return 0, s.err
+func (s *receiptFailureSender) SendMessageWithReceipt(context.Context, string, string, []core.Segment) (string, error) {
+	return "", s.err
 }
 
 func TestQQMessageNeverReportsFailedOrMissingReceiptAsSuccess(t *testing.T) {
 	for _, failure := range []error{errors.New("connection closed"), nil} {
 		s := securityFixture(t)
 		s.bot.SetSender(&receiptFailureSender{s.bot.Sender.(*securitySender), failure})
-		ctx := core.WithEvent(context.Background(), securityEvent(3, 0, "notice"))
+		ctx := core.WithEvent(context.Background(), securityEvent("3", "", "notice"))
 		result := s.executeTool(ctx, callFor("qq_send_message", `{"message":"progress"}`, "notice"))
 		if strings.Contains(result, `"success":true`) || !strings.Contains(result, "失败") {
 			t.Fatal(result)

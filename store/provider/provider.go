@@ -12,13 +12,13 @@ type Provider struct {
 	Name    string `json:"name"`
 	BaseURL string `json:"base_url"`
 	APIKey  string `json:"api_key"`
-	Model   string `json:"model"`  // 当前使用的模型
-	Proxy   string `json:"proxy"`  // 可选 HTTP/SOCKS5 代理, 如 http://127.0.0.1:7890
+	Model   string `json:"model"` // 当前使用的模型
+	Proxy   string `json:"proxy"` // 可选 HTTP/SOCKS5 代理, 如 http://127.0.0.1:7890
 }
 
 // Data 持久化数据
 type Data struct {
-	Current  string     `json:"current"`  // 当前提供商名
+	Current   string     `json:"current"` // 当前提供商名
 	Providers []Provider `json:"providers"`
 }
 

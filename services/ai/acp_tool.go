@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"path/filepath"
 	"time"
 
+	"gobot/core"
 	"gobot/services/acp"
 )
 
@@ -17,7 +19,7 @@ func (s *Service) SetACPClient(c *acp.Client) {
 	t := NewTool("opencode_task", "调用 opencode(编程智能体)执行代码任务。当需要编写/修改代码、运行测试、排查代码问题、重构项目时使用。会创建一个隔离的 opencode 会话执行任务并返回结果。",
 		map[string]*ToolParam{
 			"task": {Type: "string", Description: "要 opencode 执行的任务描述(明确、具体)"},
-			"cwd":  {Type: "string", Description: "工作目录(可选, 默认配置目录)"},
+			"cwd":  {Type: "string", Description: "工作目录(可选，默认当前群/私聊工作区，工作区关闭时使用配置目录)"},
 		},
 		[]string{"task"},
 		func(ctx context.Context, args map[string]interface{}) (string, error) {
@@ -26,6 +28,13 @@ func (s *Service) SetACPClient(c *acp.Client) {
 				return "错误: task 不能为空", nil
 			}
 			cwd, _ := args["cwd"].(string)
+			if s.workspaces != nil && (cwd == "" || !filepath.IsAbs(cwd)) {
+				dir, err := s.workspaces.Directory(ctx)
+				if err != nil {
+					return "", err
+				}
+				cwd = filepath.Join(dir, cwd)
+			}
 			if cwd == "" {
 				cwd = s.cfg.ACP.Cwd
 			}
@@ -37,7 +46,9 @@ func (s *Service) SetACPClient(c *acp.Client) {
 			defer cancel()
 
 			log.Printf("[acp] opencode 任务: %s (cwd=%s)", truncate(task, 60), cwd)
-			reply, err := c.RunTask(cctx, cwd, task, timeout)
+			ev := core.EventFrom(ctx)
+			owner := ev != nil && ev.UserID != "" && s.bot.Cfg.Bot.MasterID == ev.UserID
+			reply, err := c.RunTaskWithOptions(cctx, cwd, task, timeout, acp.TaskOptions{AutoApprove: owner})
 			if err != nil {
 				return reply, fmt.Errorf("opencode 任务未正常完成: %w", err)
 			}

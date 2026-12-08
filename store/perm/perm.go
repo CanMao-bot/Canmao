@@ -8,6 +8,8 @@ import (
 	"sync"
 
 	_ "modernc.org/sqlite"
+
+	"gobot/store/schema"
 )
 
 const (
@@ -21,6 +23,33 @@ type Store struct {
 	db *sql.DB
 	mu sync.Mutex
 }
+
+// 用户与群以平台标识(openid)记录, 均为文本。
+var tableSQL = map[string]string{
+	"users": `CREATE TABLE IF NOT EXISTS users (
+			user_id TEXT PRIMARY KEY,
+			role TEXT NOT NULL DEFAULT 'member',
+			note TEXT DEFAULT '',
+			updated_at INTEGER DEFAULT 0
+		)`,
+	"groups": `CREATE TABLE IF NOT EXISTS groups (
+			group_id TEXT PRIMARY KEY,
+			name TEXT DEFAULT '',
+			ai_enabled INTEGER DEFAULT 0,
+			bot_enabled INTEGER DEFAULT 0,
+			updated_at INTEGER DEFAULT 0
+		)`,
+	"group_members": `CREATE TABLE IF NOT EXISTS group_members (
+			group_id TEXT NOT NULL,
+			user_id TEXT NOT NULL,
+			role TEXT NOT NULL DEFAULT 'member',
+			PRIMARY KEY (group_id, user_id)
+		)`,
+	"group_ai_policy": `CREATE TABLE IF NOT EXISTS group_ai_policy(group_id TEXT PRIMARY KEY,enabled_by TEXT NOT NULL DEFAULT '',mention_only INTEGER,reply_probability REAL)`,
+	"group_ai_audit":  `CREATE TABLE IF NOT EXISTS group_ai_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,group_id TEXT NOT NULL,actor_id TEXT NOT NULL,detail TEXT NOT NULL,at INTEGER NOT NULL)`,
+}
+
+var order = []string{"users", "groups", "group_members", "group_ai_policy", "group_ai_audit"}
 
 func New(dataDir string) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
@@ -41,40 +70,37 @@ func New(dataDir string) (*Store, error) {
 }
 
 func (s *Store) init() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS users (
-			user_id INTEGER PRIMARY KEY,
-			role TEXT NOT NULL DEFAULT 'member',
-			note TEXT DEFAULT '',
-			updated_at INTEGER DEFAULT 0
-		)`,
-		`CREATE TABLE IF NOT EXISTS groups (
-			group_id INTEGER PRIMARY KEY,
-			name TEXT DEFAULT '',
-			ai_enabled INTEGER DEFAULT 0,
-			bot_enabled INTEGER DEFAULT 0,
-			updated_at INTEGER DEFAULT 0
-		)`,
-		`CREATE TABLE IF NOT EXISTS group_members (
-			group_id INTEGER NOT NULL,
-			user_id INTEGER NOT NULL,
-			role TEXT NOT NULL DEFAULT 'member',
-			PRIMARY KEY (group_id, user_id)
-		)`,
-		`CREATE TABLE IF NOT EXISTS group_ai_policy(group_id INTEGER PRIMARY KEY,enabled_by INTEGER NOT NULL DEFAULT 0,mention_only INTEGER,reply_probability REAL)`,
-		`CREATE TABLE IF NOT EXISTS group_ai_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,group_id INTEGER NOT NULL,actor_id INTEGER NOT NULL,detail TEXT NOT NULL,at INTEGER NOT NULL)`,
-	}
-	for _, q := range stmts {
-		if _, err := s.db.Exec(q); err != nil {
+	for _, table := range order {
+		if _, err := s.db.Exec(tableSQL[table]); err != nil {
 			return fmt.Errorf("初始化权限表: %w", err)
 		}
 	}
-	return nil
+	// 旧版以 QQ 号(整数)记录用户与群; 平台标识为文本, 需要重建这些表。
+	for table, columns := range map[string][]string{
+		"users":           {"user_id"},
+		"groups":          {"group_id"},
+		"group_members":   {"group_id", "user_id"},
+		"group_ai_policy": {"group_id", "enabled_by"},
+		"group_ai_audit":  {"group_id", "actor_id"},
+	} {
+		outdated, err := schema.NonTextColumns(s.db, table, columns...)
+		if err != nil {
+			return fmt.Errorf("检查权限表 %s: %w", table, err)
+		}
+		if len(outdated) == 0 {
+			continue
+		}
+		if err := schema.Rebuild(s.db, table, tableSQL[table]); err != nil {
+			return fmt.Errorf("迁移权限表 %s: %w", table, err)
+		}
+	}
+	// 旧表中用 0 表示"尚未授权", 统一为空串。
+	return schema.BlankZeros(s.db, "group_ai_policy", "enabled_by")
 }
 
 func (s *Store) Close() error { return s.db.Close() }
 
-func (s *Store) GetUserRole(userID int64) (string, error) {
+func (s *Store) GetUserRole(userID string) (string, error) {
 	var role string
 	err := s.db.QueryRow(`SELECT role FROM users WHERE user_id=?`, userID).Scan(&role)
 	if err == sql.ErrNoRows {
@@ -86,7 +112,7 @@ func (s *Store) GetUserRole(userID int64) (string, error) {
 	return role, nil
 }
 
-func (s *Store) SetUserRole(userID int64, role string) error {
+func (s *Store) SetUserRole(userID string, role string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`INSERT INTO users(user_id, role, updated_at) VALUES(?,?,unixepoch())
@@ -95,7 +121,7 @@ func (s *Store) SetUserRole(userID int64, role string) error {
 	return err
 }
 
-func (s *Store) GetGroupRole(groupID, userID int64) (string, error) {
+func (s *Store) GetGroupRole(groupID, userID string) (string, error) {
 	var role string
 	err := s.db.QueryRow(`SELECT role FROM group_members WHERE group_id=? AND user_id=?`, groupID, userID).Scan(&role)
 	if err == sql.ErrNoRows {
@@ -107,7 +133,7 @@ func (s *Store) GetGroupRole(groupID, userID int64) (string, error) {
 	return role, nil
 }
 
-func (s *Store) SetGroupRole(groupID, userID int64, role string) error {
+func (s *Store) SetGroupRole(groupID, userID string, role string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`INSERT INTO group_members(group_id, user_id, role) VALUES(?,?,?)
@@ -116,12 +142,12 @@ func (s *Store) SetGroupRole(groupID, userID int64, role string) error {
 	return err
 }
 
-func (s *Store) GroupEnabled(groupID int64) bool {
+func (s *Store) GroupEnabled(groupID string) bool {
 	g, err := s.GroupAI(groupID)
 	return err == nil && g.Enabled
 }
 
-func (s *Store) SetGroupBot(groupID int64, on bool) error {
+func (s *Store) SetGroupBot(groupID string, on bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v := 0
@@ -134,7 +160,7 @@ func (s *Store) SetGroupBot(groupID int64, on bool) error {
 	return err
 }
 
-func (s *Store) BotEnabled(groupID int64) bool {
+func (s *Store) BotEnabled(groupID string) bool {
 	var v int
 	err := s.db.QueryRow(`SELECT bot_enabled FROM groups WHERE group_id=?`, groupID).Scan(&v)
 	if err == sql.ErrNoRows {
@@ -144,7 +170,7 @@ func (s *Store) BotEnabled(groupID int64) bool {
 }
 
 // CanUseAI: 判断该用户在该群是否可用 AI
-func (s *Store) CanUseAI(groupID, userID int64, isMaster bool) (bool, error) {
+func (s *Store) CanUseAI(groupID, userID string, isMaster bool) (bool, error) {
 	if !s.BotEnabled(groupID) || !s.GroupEnabled(groupID) {
 		return false, nil
 	}
@@ -161,7 +187,7 @@ func (s *Store) CanUseAI(groupID, userID int64, isMaster bool) (bool, error) {
 	return true, nil
 }
 
-func (s *Store) CanUseBot(groupID, userID int64, isMaster bool) (bool, error) {
+func (s *Store) CanUseBot(groupID, userID string, isMaster bool) (bool, error) {
 	if isMaster {
 		return true, nil
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,8 +25,8 @@ type securitySender struct {
 	sequence atomic.Int64
 }
 
-func (s *securitySender) SendMessageWithReceipt(ctx context.Context, gid, uid int64, segs []core.Segment) (int64, error) {
-	id := s.sequence.Add(1)
+func (s *securitySender) SendMessageWithReceipt(ctx context.Context, gid, uid string, segs []core.Segment) (string, error) {
+	id := fmt.Sprint(s.sequence.Add(1))
 	return id, s.send(segs)
 }
 
@@ -36,13 +37,13 @@ func quoteApproval(s *Service, ev *core.Event, id string) *core.Event {
 		s.approvals.mu.Lock()
 		if p := s.approvals.pendings[id]; p != nil {
 			for _, msg := range p.Messages {
-				if (ev.IsGroup() && msg.GroupID == ev.GroupID) || (ev.IsPrivate() && msg.GroupID == 0 && msg.UserID == ev.UserID) {
+				if (ev.IsGroup() && msg.GroupID == ev.GroupID) || (ev.IsPrivate() && msg.GroupID == "" && msg.UserID == ev.UserID) {
 					ev.Message = append([]core.Segment{{Type: "reply", Data: map[string]interface{}{"id": msg.ID}}}, ev.Message...)
 					s.approvals.mu.Unlock()
 					return ev
 				}
 			}
-			if len(p.Messages) > 0 && (ev.IsGroup() || ev.UserID != 1) {
+			if len(p.Messages) > 0 && (ev.IsGroup() || ev.UserID != "1") {
 				ev.Message = append([]core.Segment{{Type: "reply", Data: map[string]interface{}{"id": p.Messages[0].ID}}}, ev.Message...)
 				s.approvals.mu.Unlock()
 				return ev
@@ -61,8 +62,8 @@ func (s *securitySender) send(segs []core.Segment) error {
 	}
 	return nil
 }
-func (s *securitySender) SendGroupMsg(_, _ int64, segs []core.Segment) error { return s.send(segs) }
-func (s *securitySender) SendPrivateMsg(_ int64, segs []core.Segment) error  { return s.send(segs) }
+func (s *securitySender) SendGroupMsg(_, _ string, segs []core.Segment) error { return s.send(segs) }
+func (s *securitySender) SendPrivateMsg(_ string, segs []core.Segment) error  { return s.send(segs) }
 
 func securityFixture(t *testing.T) *Service {
 	t.Helper()
@@ -97,9 +98,9 @@ func securityFixture(t *testing.T) *Service {
 	return svc
 }
 
-func securityEvent(uid, gid int64, text string) *core.Event {
+func securityEvent(uid, gid string, text string) *core.Event {
 	ev := &core.Event{Type: "message", DetailType: "private", UserID: uid, RawMessage: text, Message: []core.Segment{core.TextSegment(text)}}
-	if gid != 0 {
+	if gid != "" {
 		ev.DetailType = "group"
 		ev.GroupID = gid
 	}
@@ -162,9 +163,9 @@ func requestApproval(t *testing.T, s *Service, ev *core.Event, risk RiskLevel) (
 
 func TestApprovalRoutesToOwnerAndGrantsRequester(t *testing.T) {
 	s := securityFixture(t)
-	requester := securityEvent(3, 7, "")
+	requester := securityEvent("3", "7", "")
 	id, result := requestApproval(t, s, requester, RiskHigh)
-	if !s.approvals.Resolve(quoteApproval(s, securityEvent(3, 7, "同意"), id)) {
+	if !s.approvals.Resolve(quoteApproval(s, securityEvent("3", "7", "同意"), id)) {
 		t.Fatal("应处理无权批准的回复")
 	}
 	select {
@@ -172,13 +173,13 @@ func TestApprovalRoutesToOwnerAndGrantsRequester(t *testing.T) {
 		t.Fatal("发起人自批不得结束审批")
 	default:
 	}
-	if s.approvals.Resolve(quoteApproval(s, securityEvent(1, 8, "同意"), id)) {
+	if s.approvals.Resolve(quoteApproval(s, securityEvent("1", "8", "同意"), id)) {
 		t.Fatal("不允许跨群批准")
 	}
-	if s.approvals.Resolve(quoteApproval(s, securityEvent(1, 7, "不要以后都允许"), id)) {
+	if s.approvals.Resolve(quoteApproval(s, securityEvent("1", "7", "不要以后都允许"), id)) {
 		t.Fatal("否定句不得授权")
 	}
-	if !s.approvals.Resolve(quoteApproval(s, securityEvent(1, 7, "以后都允许"), id)) {
+	if !s.approvals.Resolve(quoteApproval(s, securityEvent("1", "7", "以后都允许"), id)) {
 		t.Fatal("主人应能定位成员请求")
 	}
 	select {
@@ -192,18 +193,18 @@ func TestApprovalRoutesToOwnerAndGrantsRequester(t *testing.T) {
 	if !s.approvals.IsAllowedFor(requester, "review_action", RiskHigh) {
 		t.Fatal("权限应授予发起人")
 	}
-	if s.approvals.IsAllowedFor(securityEvent(1, 7, ""), "review_action", RiskHigh) {
+	if s.approvals.IsAllowedFor(securityEvent("1", "7", ""), "review_action", RiskHigh) {
 		t.Fatal("不能误授予批准人")
 	}
-	if s.approvals.IsAllowedFor(securityEvent(3, 8, ""), "review_action", RiskHigh) {
+	if s.approvals.IsAllowedFor(securityEvent("3", "8", ""), "review_action", RiskHigh) {
 		t.Fatal("授权不能跨群")
 	}
 }
 
 func TestCriticalPrivateApprovalAndAmbiguousGroupRequests(t *testing.T) {
 	s := securityFixture(t)
-	id, result := requestApproval(t, s, securityEvent(3, 0, ""), RiskCritical)
-	if !s.approvals.Resolve(quoteApproval(s, securityEvent(1, 0, "同意"), id)) {
+	id, result := requestApproval(t, s, securityEvent("3", "", ""), RiskCritical)
+	if !s.approvals.Resolve(quoteApproval(s, securityEvent("1", "", "同意"), id)) {
 		t.Fatal("主人应能以编号批准私聊请求")
 	}
 	if res := <-result; !res.Approved {
@@ -211,16 +212,16 @@ func TestCriticalPrivateApprovalAndAmbiguousGroupRequests(t *testing.T) {
 	}
 	// 消费上一条成功提示。
 	<-s.bot.Sender.(*securitySender).sent
-	id1, r1 := requestApproval(t, s, securityEvent(3, 7, ""), RiskHigh)
-	id2, r2 := requestApproval(t, s, securityEvent(4, 7, ""), RiskHigh)
-	if s.approvals.Resolve(securityEvent(1, 7, "同意")) {
+	id1, r1 := requestApproval(t, s, securityEvent("3", "7", ""), RiskHigh)
+	id2, r2 := requestApproval(t, s, securityEvent("4", "7", ""), RiskHigh)
+	if s.approvals.Resolve(securityEvent("1", "7", "同意")) {
 		t.Fatal("应提示指定编号")
 	}
 	if s.approvals.Debug() != 2 {
 		t.Fatal("模糊回复不能批准任意请求")
 	}
-	s.approvals.Resolve(quoteApproval(s, securityEvent(1, 7, "同意"), id1))
-	s.approvals.Resolve(quoteApproval(s, securityEvent(1, 7, "拒绝"), id2))
+	s.approvals.Resolve(quoteApproval(s, securityEvent("1", "7", "同意"), id1))
+	s.approvals.Resolve(quoteApproval(s, securityEvent("1", "7", "拒绝"), id2))
 	if !(<-r1).Approved || (<-r2).Approved {
 		t.Fatal("编号审批结果错误")
 	}
@@ -228,14 +229,14 @@ func TestCriticalPrivateApprovalAndAmbiguousGroupRequests(t *testing.T) {
 
 func TestGrantRequiresCurrentApproverAuthority(t *testing.T) {
 	s := securityFixture(t)
-	ev := securityEvent(3, 7, "")
-	if err := s.allow.Add("group", 7, 3, "review_action"); err != nil {
+	ev := securityEvent("3", "7", "")
+	if err := s.allow.Add("group", "7", "3", "review_action"); err != nil {
 		t.Fatal(err)
 	}
 	if s.approvals.IsAllowedFor(ev, "review_action", RiskHigh) {
 		t.Fatal("旧式无批准人记录不能免审批")
 	}
-	if err := s.allow.Grant("group", 7, 3, "review_action", 2, int(RiskHigh)); err != nil {
+	if err := s.allow.Grant("group", "7", "3", "review_action", "2", int(RiskHigh)); err != nil {
 		t.Fatal(err)
 	}
 	if !s.approvals.IsAllowedFor(ev, "review_action", RiskHigh) {
@@ -249,10 +250,10 @@ func TestGrantRequiresCurrentApproverAuthority(t *testing.T) {
 
 func TestExecutorValidatesAndIsolatesTools(t *testing.T) {
 	s := securityFixture(t)
-	ctx := core.WithEvent(context.Background(), securityEvent(3, 7, ""))
+	ctx := core.WithEvent(context.Background(), securityEvent("3", "7", ""))
 	tc := ToolCall{}
 	tc.Function.Name = "send_group_message"
-	for _, raw := range []string{"{", "null", "[]", "{}", `{"group_id":"wrong","message":"x"}`, `{"group_id":7.5,"message":"x"}`} {
+	for _, raw := range []string{"{", "null", "[]", "{}", `{"group_id": "7".5,"message":"x"}`} {
 		tc.Function.Arguments = raw
 		if got := s.executeTool(ctx, tc); !strings.Contains(got, "参数无效") {
 			t.Fatalf("%s: %s", raw, got)
@@ -280,16 +281,16 @@ func TestExecutorValidatesAndIsolatesTools(t *testing.T) {
 	if riskForTool(Tool{Risk: RiskLow}) != RiskLow || riskForTool(Tool{}) != RiskMedium {
 		t.Fatal("风险零值映射错误")
 	}
-	for _, name := range []string{"group_ban", "group_kick", "group_set_card", "group_set_name", "run_command", "opencode_task"} {
+	for _, name := range []string{"group_ban", "group_kick", "group_set_card", "group_set_name", "run_command", "opencode_task", "desktop_screenshot"} {
 		if riskForTool(Tool{Function: ToolFunction{Name: name}, Risk: RiskLow}) < RiskHigh {
 			t.Fatal("危险工具风险不能降低: " + name)
 		}
 	}
 }
 
-func TestAgentHighRiskToolStillRequiresApprovalForPrivilegedRequester(t *testing.T) {
-	for _, uid := range []int64{1, 2} {
-		t.Run(fmtID(uid), func(t *testing.T) {
+func TestAgentHighRiskToolStillRequiresApprovalForNonOwnerRequester(t *testing.T) {
+	for _, uid := range []string{"2", "3"} {
+		t.Run(uid, func(t *testing.T) {
 			s := securityFixture(t)
 			effects := make(chan struct{}, 1)
 			tool := NewTool("group_ban", "test", nil, nil, func(context.Context, map[string]interface{}) (string, error) {
@@ -298,7 +299,7 @@ func TestAgentHighRiskToolStillRequiresApprovalForPrivilegedRequester(t *testing
 			})
 			tool.Risk = RiskLow // The execution boundary must enforce the hard minimum.
 			s.ReplaceToolsByPrefix("group_ban", []Tool{tool})
-			ctx, cancel := context.WithCancel(core.WithEvent(context.Background(), securityEvent(uid, 7, "")))
+			ctx, cancel := context.WithCancel(core.WithEvent(context.Background(), securityEvent(uid, "7", "")))
 			defer cancel()
 			tc := ToolCall{}
 			tc.Function.Name, tc.Function.Arguments = "group_ban", "{}"
@@ -325,7 +326,7 @@ func TestAgentHighRiskToolStillRequiresApprovalForPrivilegedRequester(t *testing
 				nonce = req.ID
 			}
 			s.approvals.mu.Unlock()
-			if nonce == "" || !s.approvals.Resolve(quoteApproval(s, securityEvent(uid, 7, "同意"), nonce)) {
+			if nonce == "" || !s.approvals.Resolve(quoteApproval(s, securityEvent("1", "7", "同意"), nonce)) {
 				t.Fatal("Agent approval not resolved")
 			}
 			select {
@@ -343,7 +344,7 @@ func TestAgentHighRiskToolStillRequiresApprovalForPrivilegedRequester(t *testing
 func TestCompactionUpdatesSnapshotAndPreservesConcurrentAppend(t *testing.T) {
 	s := securityFixture(t)
 	installTestModel(t, s, func(w http.ResponseWriter, r *http.Request) { completeText(w, "new-summary") })
-	ses, err := s.session.Create("private", 0, 3, "")
+	ses, err := s.session.Create("private", "", "3", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +366,7 @@ func TestCompactionUpdatesSnapshotAndPreservesConcurrentAppend(t *testing.T) {
 	if ses.Summary != "new-summary" {
 		t.Fatal("摘要不得追加")
 	}
-	s.handleClearSession(s.bot, securityEvent(3, 0, ""))
+	s.handleClearSession(s.bot, securityEvent("3", "", ""))
 	cleared, _ := s.session.Get(ses.ID)
 	if cleared.Summary != "" || len(cleared.Messages) != 0 {
 		t.Fatal("清空必须包含摘要")
@@ -393,7 +394,7 @@ func TestCompactionUpdatesSnapshotAndPreservesConcurrentAppend(t *testing.T) {
 func TestContextFitsBeforeExecutionAndUsesSelectedModel(t *testing.T) {
 	s := securityFixture(t)
 	installTestModel(t, s, func(w http.ResponseWriter, r *http.Request) { completeText(w, "summary") })
-	ses, _ := s.session.Create("private", 0, 3, "")
+	ses, _ := s.session.Create("private", "", "3", "")
 	for i := 0; i < 8; i++ {
 		if err := s.session.Append(ses.ID, []session.Message{{Role: "user", Content: strings.Repeat("中", 6000)}}, 0); err != nil {
 			t.Fatal(err)
@@ -438,12 +439,12 @@ func TestToolEffectIsRecordedWhenModelFailsAndMessageIsDeduplicated(t *testing.T
 	})
 	tool.Risk = RiskLow
 	s.AddTool(tool)
-	ev := securityEvent(3, 0, "run")
-	ev.MessageID = 100
+	ev := securityEvent("3", "", "run")
+	ev.MessageID = "100"
 	if !s.Handle(context.Background(), s.bot, ev) {
 		t.Fatal("not handled")
 	}
-	ses, _ := s.session.GetCurrent("private", 0, 3, "")
+	ses, _ := s.session.GetCurrent("private", "", "3", "")
 	var history string
 	for _, m := range ses.Messages {
 		history += m.Content
@@ -465,16 +466,16 @@ func TestTaskCancellationChecksScope(t *testing.T) {
 	}
 	defer st.Close()
 	s.sched = st
-	id, err := st.Add(&sched.Task{Type: "once", Scope: "private", UserID: 3, Enabled: true, TargetAt: 1})
+	id, err := st.Add(&sched.Task{Type: "once", Scope: "private", UserID: "3", Enabled: true, TargetAt: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	args := map[string]interface{}{"task_id": float64(id)}
-	got, _ := s.cancelTaskCallback(core.WithEvent(context.Background(), securityEvent(4, 0, "")), args)
+	got, _ := s.cancelTaskCallback(core.WithEvent(context.Background(), securityEvent("4", "", "")), args)
 	if !strings.Contains(got, "取消失败") {
 		t.Fatal("不能取消他人任务: " + got)
 	}
-	got, _ = s.cancelTaskCallback(core.WithEvent(context.Background(), securityEvent(3, 0, "")), args)
+	got, _ = s.cancelTaskCallback(core.WithEvent(context.Background(), securityEvent("3", "", "")), args)
 	if !strings.Contains(got, "已取消") {
 		t.Fatal(got)
 	}
@@ -543,7 +544,7 @@ func TestTurnKeepsProviderModelAndWindowAfterSwitch(t *testing.T) {
 
 func TestStepIDReusesResultAndRefusesUncertainReplay(t *testing.T) {
 	s := securityFixture(t)
-	ses, err := s.session.Create("private", 0, 3, "")
+	ses, err := s.session.Create("private", "", "3", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,7 +552,7 @@ func TestStepIDReusesResultAndRefusesUncertainReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := context.WithValue(core.WithEvent(context.Background(), securityEvent(3, 0, "")), runContextKey{}, run)
+	ctx := context.WithValue(core.WithEvent(context.Background(), securityEvent("3", "", "")), runContextKey{}, run)
 	calls := 0
 	tool := NewTool("effect_once", "test", nil, nil, func(context.Context, map[string]interface{}) (string, error) { calls++; return "done", nil })
 	tool.Risk = RiskLow
@@ -581,7 +582,7 @@ func TestStepIDReusesResultAndRefusesUncertainReplay(t *testing.T) {
 
 func TestAskAnswersBypassConversationLockAndKeepQuestionNumbers(t *testing.T) {
 	s := securityFixture(t)
-	ev := securityEvent(3, 0, "")
+	ev := securityEvent("3", "", "")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	unlock, err := s.lockConversation(ctx, ev)
@@ -600,10 +601,10 @@ func TestAskAnswersBypassConversationLockAndKeepQuestionNumbers(t *testing.T) {
 		t.Fatal("未提问")
 	}
 	// Handle 仍持有同一会话的锁时，控制回复必须先处理，否则问答互锁。
-	if !s.Handle(ctx, s.bot, securityEvent(3, 0, "2. beta")) {
+	if !s.Handle(ctx, s.bot, securityEvent("3", "", "2. beta")) {
 		t.Fatal("未接收部分回答")
 	}
-	if !s.Handle(ctx, s.bot, securityEvent(3, 0, "1. alpha")) {
+	if !s.Handle(ctx, s.bot, securityEvent("3", "", "1. alpha")) {
 		t.Fatal("未接收补充回答")
 	}
 	select {
@@ -618,8 +619,8 @@ func TestAskAnswersBypassConversationLockAndKeepQuestionNumbers(t *testing.T) {
 
 func TestRequesterCanCancelOwnHighRiskRequest(t *testing.T) {
 	s := securityFixture(t)
-	id, result := requestApproval(t, s, securityEvent(3, 7, ""), RiskHigh)
-	if !s.approvals.Resolve(quoteApproval(s, securityEvent(3, 7, "拒绝"), id)) {
+	id, result := requestApproval(t, s, securityEvent("3", "7", ""), RiskHigh)
+	if !s.approvals.Resolve(quoteApproval(s, securityEvent("3", "7", "拒绝"), id)) {
 		t.Fatal("发起人应能取消")
 	}
 	select {

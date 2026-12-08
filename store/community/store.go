@@ -12,6 +12,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"gobot/store/schema"
 )
 
 const MaxMoney int64 = 1_000_000_000_000
@@ -61,16 +63,41 @@ type Settings struct {
 	Events       map[string]string `json:"events"`
 }
 type Ranked struct {
-	UserID int64
+	UserID string
 	Value  int64
 }
 type Audit struct {
 	At     int64
-	Actor  int64
+	Actor  string
 	Action string
 	Detail string
 }
 type Store struct{ db *sql.DB }
+
+// 群与用户以平台标识(文本)记录; 作用域为空串表示全局。
+var tables = map[string]string{
+	"settings":   `CREATE TABLE IF NOT EXISTS settings(scope TEXT PRIMARY KEY, data TEXT NOT NULL)`,
+	"accounts":   `CREATE TABLE IF NOT EXISTS accounts(scope TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '', data TEXT NOT NULL, PRIMARY KEY(scope,user_id))`,
+	"roles":      `CREATE TABLE IF NOT EXISTS roles(scope TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL DEFAULT '', level INTEGER NOT NULL, PRIMARY KEY(scope,user_id))`,
+	"lists":      `CREATE TABLE IF NOT EXISTS lists(scope TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, PRIMARY KEY(scope,user_id,kind))`,
+	"selections": `CREATE TABLE IF NOT EXISTS selections(user_id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT '')`,
+	"warnings":   `CREATE TABLE IF NOT EXISTS warnings(group_id TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL DEFAULT '', count INTEGER NOT NULL, PRIMARY KEY(group_id,user_id))`,
+	"seen":       `CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY, at INTEGER NOT NULL)`,
+	"audit":      `CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, actor TEXT NOT NULL DEFAULT '', action TEXT NOT NULL, detail TEXT NOT NULL)`,
+}
+
+var tableOrder = []string{"settings", "accounts", "roles", "lists", "selections", "warnings", "seen", "audit"}
+
+// identityColumns 是各表中由整数 QQ 号改为文本的列; 表中没有的列会被跳过。
+var identityColumns = map[string][]string{
+	"settings":   {"scope"},
+	"accounts":   {"user_id"},
+	"roles":      {"scope", "user_id"},
+	"lists":      {"scope", "user_id"},
+	"selections": {"user_id", "group_id"},
+	"warnings":   {"group_id", "user_id"},
+	"audit":      {"scope", "actor"},
+}
 
 func New(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -82,17 +109,42 @@ func New(dir string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db}
+	for _, q := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`} {
+		if _, err := db.Exec(q); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+	for _, table := range tableOrder {
+		if _, err := db.Exec(tables[table]); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+	// 旧版以 QQ 号(整数)记录群与用户; 平台标识为文本, 需要重建这些表。
+	for table, columns := range identityColumns {
+		outdated, err := schema.NonTextColumns(db, table, columns...)
+		if err != nil {
+			db.Close()
+			return nil, fmt.Errorf("检查群娱表 %s: %w", table, err)
+		}
+		if len(outdated) == 0 {
+			continue
+		}
+		if err := schema.Rebuild(db, table, tables[table]); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("迁移群娱表 %s: %w", table, err)
+		}
+	}
+	// 整数 0 原本表示全局作用域, 重建后成为文本 "0", 统一改为空串。
+	for _, table := range []string{"settings", "roles", "lists", "audit"} {
+		if _, err := db.Exec(`UPDATE ` + table + ` SET scope='' WHERE scope='0'`); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("迁移群娱表 %s 的全局作用域: %w", table, err)
+		}
+	}
 	for _, q := range []string{
-		`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`,
-		`CREATE TABLE IF NOT EXISTS settings(scope INTEGER PRIMARY KEY, data TEXT NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS accounts(scope TEXT NOT NULL, user_id INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(scope,user_id))`,
-		`CREATE TABLE IF NOT EXISTS roles(scope INTEGER NOT NULL, user_id INTEGER NOT NULL, level INTEGER NOT NULL, PRIMARY KEY(scope,user_id))`,
-		`CREATE TABLE IF NOT EXISTS lists(scope INTEGER NOT NULL, user_id INTEGER NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(scope,user_id,kind))`,
-		`CREATE TABLE IF NOT EXISTS selections(user_id INTEGER PRIMARY KEY, group_id INTEGER NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS warnings(group_id INTEGER NOT NULL, user_id INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(group_id,user_id))`,
-		`CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY, at INTEGER NOT NULL)`,
 		`CREATE INDEX IF NOT EXISTS seen_at ON seen(at)`,
-		`CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, scope INTEGER NOT NULL, at INTEGER NOT NULL, actor INTEGER NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL)`,
 		`CREATE INDEX IF NOT EXISTS audit_scope ON audit(scope,id)`,
 	} {
 		if _, err := db.Exec(q); err != nil {
@@ -104,7 +156,7 @@ func New(dir string) (*Store, error) {
 }
 func (s *Store) Close() error { return s.db.Close() }
 
-func readSettings(q interface{ QueryRow(string, ...any) *sql.Row }, scope int64) (Settings, error) {
+func readSettings(q interface{ QueryRow(string, ...any) *sql.Row }, scope string) (Settings, error) {
 	v := Settings{Features: map[string]bool{}, Events: map[string]string{}, Menus: map[string]string{}}
 	var raw string
 	err := q.QueryRow(`SELECT data FROM settings WHERE scope=?`, scope).Scan(&raw)
@@ -126,8 +178,8 @@ func readSettings(q interface{ QueryRow(string, ...any) *sql.Row }, scope int64)
 	}
 	return v, err
 }
-func (s *Store) Settings(scope int64) (Settings, error) { return readSettings(s.db, scope) }
-func (s *Store) ChangeSettings(scope, actor int64, fn func(*Settings) error) error {
+func (s *Store) Settings(scope string) (Settings, error) { return readSettings(s.db, scope) }
+func (s *Store) ChangeSettings(scope, actor string, fn func(*Settings) error) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -153,7 +205,7 @@ func (s *Store) ChangeSettings(scope, actor int64, fn func(*Settings) error) err
 	return tx.Commit()
 }
 
-func readAccount(tx interface{ QueryRow(string, ...any) *sql.Row }, scope string, uid int64) (Account, error) {
+func readAccount(tx interface{ QueryRow(string, ...any) *sql.Row }, scope string, uid string) (Account, error) {
 	var a Account
 	var raw string
 	err := tx.QueryRow(`SELECT data FROM accounts WHERE scope=? AND user_id=?`, scope, uid).Scan(&raw)
@@ -166,7 +218,7 @@ func readAccount(tx interface{ QueryRow(string, ...any) *sql.Row }, scope string
 	err = json.Unmarshal([]byte(raw), &a)
 	return a, err
 }
-func saveAccount(tx *sql.Tx, scope string, uid int64, a Account) error {
+func saveAccount(tx *sql.Tx, scope string, uid string, a Account) error {
 	if a.Coins < 0 || a.Bank < 0 || a.XP < 0 || a.Coins > MaxMoney || a.Bank > MaxMoney || a.XP > MaxMoney {
 		return errors.New("账户余额或经验超出允许范围")
 	}
@@ -177,20 +229,20 @@ func saveAccount(tx *sql.Tx, scope string, uid int64, a Account) error {
 	_, err = tx.Exec(`INSERT INTO accounts VALUES(?,?,?) ON CONFLICT(scope,user_id) DO UPDATE SET data=excluded.data`, scope, uid, string(raw))
 	return err
 }
-func (s *Store) Account(scope string, uid int64) (Account, error) {
+func (s *Store) Account(scope string, uid string) (Account, error) {
 	return readAccount(s.db, scope, uid)
 }
 
 // Change commits all affected accounts and the audit row in one transaction.
-func (s *Store) Change(scope string, ids []int64, actor int64, action string, fn func(map[int64]*Account) (string, error)) (string, error) {
+func (s *Store) Change(scope string, ids []string, actor string, action string, fn func(map[string]*Account) (string, error)) (string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback()
-	accounts := map[int64]*Account{}
+	accounts := map[string]*Account{}
 	for _, uid := range ids {
-		if uid <= 0 {
+		if uid == "" {
 			return "", errors.New("用户编号无效")
 		}
 		if accounts[uid] != nil {
@@ -212,7 +264,7 @@ func (s *Store) Change(scope string, ids []int64, actor int64, action string, fn
 		}
 	}
 	if action != "speech" {
-		if err = audit(tx, 0, actor, action, scope+": "+msg); err != nil {
+		if err = audit(tx, "", actor, action, scope+": "+msg); err != nil {
 			return "", err
 		}
 	}
@@ -267,7 +319,7 @@ func (s *Store) SpeechRank(scope, field, period string) ([]Ranked, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) Role(scope, uid int64) (int, error) {
+func (s *Store) Role(scope, uid string) (int, error) {
 	var v int
 	err := s.db.QueryRow(`SELECT level FROM roles WHERE scope=? AND user_id=?`, scope, uid).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -292,8 +344,8 @@ func (s *Store) StreakRank(scope, day, yesterday string) ([]Ranked, error) {
 	}
 	return out, rows.Err()
 }
-func (s *Store) SetRole(scope, uid int64, level int, actor int64) error {
-	if uid <= 0 || (scope == 0 && level != 0 && level != 50) || (scope > 0 && level != 0 && level != 30) {
+func (s *Store) SetRole(scope, uid string, level int, actor string) error {
+	if uid == "" || (scope == "" && level != 0 && level != 50) || (scope != "" && level != 0 && level != 30) {
 		return errors.New("权限值无效")
 	}
 	tx, err := s.db.Begin()
@@ -304,20 +356,20 @@ func (s *Store) SetRole(scope, uid int64, level int, actor int64) error {
 	if _, err = tx.Exec(`INSERT INTO roles VALUES(?,?,?) ON CONFLICT(scope,user_id) DO UPDATE SET level=excluded.level`, scope, uid, level); err != nil {
 		return err
 	}
-	if err = audit(tx, scope, actor, "role", fmt.Sprintf("user=%d level=%d", uid, level)); err != nil {
+	if err = audit(tx, scope, actor, "role", fmt.Sprintf("user=%s level=%d", uid, level)); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
-func (s *Store) Roles(scope int64) ([]int64, error) {
+func (s *Store) Roles(scope string) ([]string, error) {
 	rows, err := s.db.Query(`SELECT user_id FROM roles WHERE scope=? AND level>0 ORDER BY user_id LIMIT 200`, scope)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var ids []int64
+	var ids []string
 	for rows.Next() {
-		var id int64
+		var id string
 		if err = rows.Scan(&id); err != nil {
 			return nil, err
 		}
@@ -325,13 +377,13 @@ func (s *Store) Roles(scope int64) ([]int64, error) {
 	}
 	return ids, rows.Err()
 }
-func (s *Store) Listed(scope, uid int64, kind string) (bool, error) {
+func (s *Store) Listed(scope, uid string, kind string) (bool, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT count(*) FROM lists WHERE scope=? AND user_id=? AND kind=?`, scope, uid, kind).Scan(&n)
 	return n > 0, err
 }
-func (s *Store) SetList(scope, uid int64, kind string, on bool, actor int64) error {
-	if uid <= 0 || !strings.Contains("|black|white|gray|private|contact|", "|"+kind+"|") {
+func (s *Store) SetList(scope, uid string, kind string, on bool, actor string) error {
+	if uid == "" || !strings.Contains("|black|white|gray|private|contact|", "|"+kind+"|") {
 		return errors.New("名单类型无效")
 	}
 	tx, err := s.db.Begin()
@@ -347,20 +399,20 @@ func (s *Store) SetList(scope, uid int64, kind string, on bool, actor int64) err
 	if err != nil {
 		return err
 	}
-	if err = audit(tx, scope, actor, "list", fmt.Sprintf("user=%d kind=%s enabled=%v", uid, kind, on)); err != nil {
+	if err = audit(tx, scope, actor, "list", fmt.Sprintf("user=%s kind=%s enabled=%v", uid, kind, on)); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
-func (s *Store) List(scope int64, kind string) ([]int64, error) {
+func (s *Store) List(scope string, kind string) ([]string, error) {
 	rows, err := s.db.Query(`SELECT user_id FROM lists WHERE scope=? AND kind=? ORDER BY user_id LIMIT 200`, scope, kind)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var ids []int64
+	var ids []string
 	for rows.Next() {
-		var id int64
+		var id string
 		if err = rows.Scan(&id); err != nil {
 			return nil, err
 		}
@@ -368,19 +420,19 @@ func (s *Store) List(scope int64, kind string) ([]int64, error) {
 	}
 	return ids, rows.Err()
 }
-func (s *Store) SelectGroup(uid, gid int64) error {
+func (s *Store) SelectGroup(uid, gid string) error {
 	_, err := s.db.Exec(`INSERT INTO selections VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET group_id=excluded.group_id`, uid, gid)
 	return err
 }
-func (s *Store) Selected(uid int64) (int64, error) {
-	var gid int64
+func (s *Store) Selected(uid string) (string, error) {
+	var gid string
 	err := s.db.QueryRow(`SELECT group_id FROM selections WHERE user_id=?`, uid).Scan(&gid)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
+		return "", nil
 	}
 	return gid, err
 }
-func (s *Store) Warn(gid, uid, delta int64) (int64, error) {
+func (s *Store) Warn(gid, uid string, delta int64) (int64, error) {
 	var n int64
 	if delta == 0 {
 		err := s.db.QueryRow(`SELECT count FROM warnings WHERE group_id=? AND user_id=?`, gid, uid).Scan(&n)
@@ -413,11 +465,11 @@ func (s *Store) Claim(key string, now time.Time) (bool, error) {
 	}
 	return n > 0, tx.Commit()
 }
-func audit(tx *sql.Tx, scope, actor int64, action, detail string) error {
+func audit(tx *sql.Tx, scope, actor string, action, detail string) error {
 	_, err := tx.Exec(`INSERT INTO audit(scope,at,actor,action,detail) VALUES(?,unixepoch(),?,?,?)`, scope, actor, action, detail)
 	return err
 }
-func (s *Store) Audit(scope, actor int64, action, detail string) error {
+func (s *Store) Audit(scope, actor string, action, detail string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -428,7 +480,7 @@ func (s *Store) Audit(scope, actor int64, action, detail string) error {
 	}
 	return tx.Commit()
 }
-func (s *Store) Audits(scope int64) ([]Audit, error) {
+func (s *Store) Audits(scope string) ([]Audit, error) {
 	rows, err := s.db.Query(`SELECT at,actor,action,detail FROM audit WHERE scope=? ORDER BY id DESC LIMIT 20`, scope)
 	if err != nil {
 		return nil, err

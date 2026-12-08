@@ -2,16 +2,16 @@ package ai
 
 import (
 	"bytes"
-	_ "embed"
 	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
+
+	"gobot/core"
 )
 
-// Native APIs use 64-bit identifiers; float64 decoding silently rounds them.
+// decodeQQJSON keeps numeric identifiers exact instead of rounding them through float64.
 func decodeQQJSON(data []byte, target interface{}) error {
 	if !json.Valid(data) {
 		return fmt.Errorf("无效的 JSON")
@@ -21,57 +21,23 @@ func decodeQQJSON(data []byte, target interface{}) error {
 	return decoder.Decode(target)
 }
 
-//go:embed qq_actions.json
-var qqCatalogJSON []byte
+var qqActionPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
-type qqAction struct {
-	Action      string          `json:"action"`
-	Summary     string          `json:"summary"`
-	Description string          `json:"description"`
-	Tags        []string        `json:"tags"`
-	Parameters  json.RawMessage `json:"parameters"`
-	Stream      bool            `json:"stream"`
-}
-
-var qqCatalog = sync.OnceValue(func() map[string]qqAction {
-	var doc struct {
-		Actions []qqAction `json:"actions"`
-	}
-	if err := json.Unmarshal(qqCatalogJSON, &doc); err != nil {
-		panic(err)
-	}
-	m := make(map[string]qqAction, len(doc.Actions))
-	for _, a := range doc.Actions {
-		m[a.Action] = a
-	}
-	return m
-})
-
-var qqActionPattern = regexp.MustCompile(`^[A-Za-z_.][A-Za-z0-9_.]{0,95}$`)
-
-// NapCat aliases have exactly the same authority as the synchronous action.
+// canonicalQQAction normalizes a catalog name. Names are matched exactly; the
+// catalog is the only authority for what can be called.
 func canonicalQQAction(action string) (string, error) {
-	if !qqActionPattern.MatchString(action) {
-		return "", fmt.Errorf("无效的 QQ 接口名")
-	}
-	for {
-		next := strings.TrimSuffix(strings.TrimSuffix(action, "_async"), "_rate_limited")
-		if next == action {
-			break
-		}
-		action = next
-	}
+	action = strings.ToLower(strings.TrimSpace(action))
 	if !qqActionPattern.MatchString(action) {
 		return "", fmt.Errorf("无效的 QQ 接口名")
 	}
 	return action, nil
 }
 
-func searchQQActions(query string) []qqAction {
+func searchQQActions(query string) []core.QQAction {
 	words := strings.Fields(strings.ToLower(query))
-	var result []qqAction
-	for _, a := range qqCatalog() {
-		haystack := strings.ToLower(a.Action + " " + a.Summary + " " + a.Description + " " + strings.Join(a.Tags, " "))
+	var result []core.QQAction
+	for _, a := range core.QQActions {
+		haystack := strings.ToLower(a.Name + " " + a.Summary + " " + a.Description + " " + strings.Join(a.Tags, " "))
 		match := true
 		for _, word := range words {
 			if !strings.Contains(haystack, word) {
@@ -83,11 +49,11 @@ func searchQQActions(query string) []qqAction {
 			result = append(result, a)
 		}
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].Action < result[j].Action })
+	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result
 }
 
-// jsonPointer resolves RFC 6901 paths without interpreting user input as a path
+// qqJSONPointer resolves RFC 6901 paths without interpreting user input as a path
 // on the local filesystem. Empty pointer selects the entire JSON value.
 func qqJSONPointer(v interface{}, pointer string) (interface{}, error) {
 	if pointer == "" {

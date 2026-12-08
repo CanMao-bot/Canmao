@@ -44,8 +44,8 @@ func ValidContent(content string) error {
 	}
 	return nil
 }
-func validScope(scope string, gid, uid int64) error {
-	if uid <= 0 || (scope == "group" && gid <= 0) || (scope == "private" && gid != 0) || (scope != "group" && scope != "private") {
+func validScope(scope string, gid, uid string) error {
+	if uid == "" || (scope == "group" && gid == "") || (scope == "private" && gid != "") || (scope != "group" && scope != "private") {
 		return fmt.Errorf("记忆必须绑定真实用户及当前会话")
 	}
 	return nil
@@ -71,10 +71,10 @@ func (m *Manager) vector(ctx context.Context, text string) ([]float64, string) {
 	}
 	return vec, fmt.Sprintf("%x", sha256.Sum256([]byte(m.embed.cfg.BaseURL+"\n"+m.embed.cfg.Model)))
 }
-func (m *Manager) Save(ctx context.Context, scope string, gid, uid int64, content string) error {
-	return m.SaveFact(ctx, scope, gid, uid, content, "", 0)
+func (m *Manager) Save(ctx context.Context, scope string, gid, uid string, content string) error {
+	return m.SaveFact(ctx, scope, gid, uid, content, "", "")
 }
-func (m *Manager) SaveFact(ctx context.Context, scope string, gid, uid int64, content, key string, messageID int64) error {
+func (m *Manager) SaveFact(ctx context.Context, scope string, gid, uid string, content, key string, messageID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -150,7 +150,7 @@ func lexicalScore(query, content string) float64 {
 	}
 	return float64(hits) / math.Sqrt(float64(len(a)*len(b)))
 }
-func (m *Manager) Recall(ctx context.Context, scope string, gid, uid int64, query string, limit int) (string, error) {
+func (m *Manager) Recall(ctx context.Context, scope string, gid, uid string, query string, limit int) (string, error) {
 	if err := validScope(scope, gid, uid); err != nil {
 		return "", err
 	}
@@ -216,7 +216,7 @@ func (m *Manager) Recall(ctx context.Context, scope string, gid, uid int64, quer
 		if seen[key] {
 			continue
 		}
-		line := fmt.Sprintf("- [记忆:%d 用户:%d 更新:%s] %s\n", e.ID, e.UserID, time.Unix(max(e.UpdatedAt, e.CreatedAt), 0).Format("2006-01-02"), e.Content)
+		line := fmt.Sprintf("- [记忆:%d 用户:%s 更新:%s] %s\n", e.ID, e.UserID, time.Unix(max(e.UpdatedAt, e.CreatedAt), 0).Format("2006-01-02"), e.Content)
 		if len([]rune(b.String()))+len([]rune(line)) > 1800 {
 			break
 		}
@@ -230,13 +230,13 @@ func (m *Manager) Recall(ctx context.Context, scope string, gid, uid int64, quer
 	}
 	return b.String(), ctx.Err()
 }
-func (m *Manager) List(ctx context.Context, scope string, gid, uid int64, limit int) ([]*memory.Entry, error) {
+func (m *Manager) List(ctx context.Context, scope string, gid, uid string, limit int) ([]*memory.Entry, error) {
 	if err := validScope(scope, gid, uid); err != nil {
 		return nil, err
 	}
 	return m.store.Recent(ctx, scope, gid, uid, limit)
 }
-func (m *Manager) Forget(ctx context.Context, scope string, gid, uid, id int64) (bool, error) {
+func (m *Manager) Forget(ctx context.Context, scope string, gid, uid string, id int64) (bool, error) {
 	if err := validScope(scope, gid, uid); err != nil {
 		return false, err
 	}

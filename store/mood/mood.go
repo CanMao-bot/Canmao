@@ -10,19 +10,19 @@ import (
 
 // State 全局心情状态
 type State struct {
-	Value     int       `json:"value"`     // 0-100, 50=中性
-	Emotion   string    `json:"emotion"`   // happy/angry/sad/neutral/...
-	Reason    string    `json:"reason"`    // 当前心情的原因
+	Value     int       `json:"value"`   // 0-100, 50=中性
+	Emotion   string    `json:"emotion"` // happy/angry/sad/neutral/...
+	Reason    string    `json:"reason"`  // 当前心情的原因
 	UpdatedAt int64     `json:"updated_at"`
 	History   []MoodLog `json:"history"`
 }
 
 // MoodLog 心情变化日志
 type MoodLog struct {
-	From    int    `json:"from"`
-	To      int    `json:"to"`
-	Reason  string `json:"reason"`
-	Time    int64  `json:"time"`
+	From   int    `json:"from"`
+	To     int    `json:"to"`
+	Reason string `json:"reason"`
+	Time   int64  `json:"time"`
 }
 
 type Store struct {

@@ -1,6 +1,8 @@
 package ai
 
 import (
+	"context"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -69,21 +71,47 @@ func TestLevelOf(t *testing.T) {
 	defer pst.Close()
 	svc := &Service{perm: pst, bot: bot}
 
-	masterEv := &core.Event{Type: "message", UserID: 1000001, DetailType: "private"}
+	masterEv := &core.Event{Type: "message", UserID: "1000001", DetailType: "private"}
 	if lvl := svc.levelOf(bot, masterEv, true); lvl != levelMaster {
 		t.Fatalf("主人级别 = %v, want levelMaster", lvl)
 	}
 
 	// 群内 admin
-	ev := &core.Event{Type: "message", UserID: 555, GroupID: 123, DetailType: "group"}
-	pst.SetGroupRole(123, 555, "admin")
+	ev := &core.Event{Type: "message", UserID: "555", GroupID: "123", DetailType: "group"}
+	pst.SetGroupRole("123", "555", "admin")
 	if lvl := svc.levelOf(bot, ev, false); lvl != levelAdmin {
 		t.Fatalf("群admin级别 = %v, want levelAdmin", lvl)
 	}
 
 	// 普通成员
-	ev2 := &core.Event{Type: "message", UserID: 666, GroupID: 123, DetailType: "group"}
+	ev2 := &core.Event{Type: "message", UserID: "666", GroupID: "123", DetailType: "group"}
 	if lvl := svc.levelOf(bot, ev2, false); lvl != levelMember {
 		t.Fatalf("普通成员级别 = %v, want levelMember", lvl)
+	}
+}
+
+// 平台使用 openid 标识用户, 任何人都能查看自己的标识, 以便配置主人; 不调用模型。
+func TestWhoamiIsOpenToEveryoneWithoutAModel(t *testing.T) {
+	s := securityFixture(t)
+	s.cfg.Bot.Prefix = "/"
+	installTestModel(t, s, func(w http.ResponseWriter, r *http.Request) {
+		completeText(w, "这是模型的回答")
+	})
+	for _, ev := range []*core.Event{
+		securityEvent("3", "", "/whoami"),
+		securityEvent("3", "10", "/whoami"),
+	} {
+		ev.MemberID = "MEMBER"
+		if !s.Handle(context.Background(), s.bot, ev) {
+			t.Fatal("whoami was not handled", ev)
+		}
+		if reply := <-s.bot.Sender.(*securitySender).sent; !strings.Contains(reply, "你的用户标识: 3") || !strings.Contains(reply, "成员标识: MEMBER") || strings.Contains(reply, "用户标识: 1") {
+			t.Fatal("whoami reply wrong", reply)
+		}
+	}
+	// 前缀相同但不同的命令不会被误判为 whoami。
+	s.Handle(context.Background(), s.bot, securityEvent("3", "", "/whoami_extra"))
+	if reply := <-s.bot.Sender.(*securitySender).sent; strings.Contains(reply, "你的用户标识") {
+		t.Fatal("unrelated command was treated as whoami", reply)
 	}
 }

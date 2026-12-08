@@ -130,9 +130,9 @@ func (s *Service) cancelTaskCallback(ctx context.Context, args map[string]interf
 	return "✅ 已取消定时任务 #" + strconv.FormatInt(int64(id), 10), nil
 }
 
-func scopeLabel(scope string, gid int64) string {
+func scopeLabel(scope string, gid string) string {
 	if scope == "group" {
-		return "群" + strconv.FormatInt(gid, 10)
+		return "群" + gid
 	}
 	return "私聊"
 }

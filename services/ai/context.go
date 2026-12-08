@@ -39,7 +39,7 @@ func estimateMessagesTokens(msgs []session.Message) int {
 func estimateMessageListTokens(msgs []Message) int {
 	total := 0
 	for _, m := range msgs {
-		content := m.TextContent()
+		content := m.TextContent() + m.ReasoningContent
 		if parts, ok := m.Content.([]ContentPart); ok {
 			for _, part := range parts {
 				if part.Type == "image_url" && part.ImageURL != nil {

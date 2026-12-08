@@ -49,10 +49,10 @@ func amount(text string) (int64, error) {
 	}
 	return v, nil
 }
-func target(text string) (int64, error) {
-	v, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64)
-	if err != nil || v <= 0 {
-		return 0, errors.New("请使用有效的用户编号")
+func target(text string) (string, error) {
+	v := strings.TrimSpace(text)
+	if v == "" {
+		return "", errors.New("请提供有效的用户编号(可@对方)")
 	}
 	return v, nil
 }
@@ -100,7 +100,7 @@ func (s *Service) entertainment(ev *core.Event, text string) bool {
 	now := s.now().In(s.loc)
 	day := now.Format("2006-01-02")
 	change := func(action string, fn func(*data.Account) (string, error)) {
-		msg, err := s.store.Change(scope, []int64{ev.UserID}, ev.UserID, action, func(m map[int64]*data.Account) (string, error) { return fn(m[ev.UserID]) })
+		msg, err := s.store.Change(scope, []string{ev.UserID}, ev.UserID, action, func(m map[string]*data.Account) (string, error) { return fn(m[ev.UserID]) })
 		s.respond(ev, msg, err)
 	}
 	switch cmd {
@@ -116,7 +116,7 @@ func (s *Service) entertainment(ev *core.Event, text string) bool {
 			}
 			a.LastSign = day
 			a.Signs++
-			seed := scope + ":" + id(ev.UserID) + ":" + day
+			seed := scope + ":" + ev.UserID + ":" + day
 			coins := int64(100 + daily(seed+"coins", 101))
 			xp := int64(10 + daily(seed+"xp", 11))
 			for _, m := range mounts {
@@ -183,10 +183,10 @@ func (s *Service) entertainment(ev *core.Event, text string) bool {
 		}
 		s.bot.Reply(ev, msg)
 	case "今日人品":
-		s.bot.Reply(ev, fmt.Sprintf("今日人品：%d / 100（每日固定）", daily(scope+id(ev.UserID)+day+"luck", 101)))
+		s.bot.Reply(ev, fmt.Sprintf("今日人品：%d / 100（每日固定）", daily(scope+ev.UserID+day+"luck", 101)))
 	case "抽签":
 		signs := []string{"大吉：今天适合迈出第一步", "中吉：耐心会带来好结果", "小吉：留心身边的小惊喜", "平：照顾好自己，稳稳前进", "末吉：放慢脚步，明天还有机会"}
-		s.bot.Reply(ev, signs[daily(scope+id(ev.UserID)+day+"fortune", len(signs))]+"\n仅供娱乐")
+		s.bot.Reply(ev, signs[daily(scope+ev.UserID+day+"fortune", len(signs))]+"\n仅供娱乐")
 	case "dice":
 		msg, err := roll(text)
 		s.respond(ev, msg, err)
@@ -196,11 +196,11 @@ func (s *Service) entertainment(ev *core.Event, text string) bool {
 			return true
 		}
 		f := strings.Fields(arg)
-		if at := ev.AtQQs(); len(at) > 0 && len(f) == 1 {
-			f = append([]string{id(at[0])}, f...)
+		if at := ev.AtIDs(); len(at) > 0 && len(f) == 1 {
+			f = append([]string{at[0]}, f...)
 		}
 		if len(f) != 2 {
-			s.bot.Reply(ev, "用法：赠送 对方QQ 数量（最低100）")
+			s.bot.Reply(ev, "用法：赠送 @对方 数量（最低100）")
 			return true
 		}
 		uid, err := target(f[0])
@@ -218,14 +218,14 @@ func (s *Service) entertainment(ev *core.Event, text string) bool {
 			return true
 		}
 		fee := n * int64(s.bot.Cfg.Community.TransferFeeBPS) / 10000
-		msg, err := s.store.Change(scope, []int64{ev.UserID, uid}, ev.UserID, "transfer", func(m map[int64]*data.Account) (string, error) {
+		msg, err := s.store.Change(scope, []string{ev.UserID, uid}, ev.UserID, "transfer", func(m map[string]*data.Account) (string, error) {
 			from, to := m[ev.UserID], m[uid]
 			if from.Coins < n {
 				return "", errors.New("金币不足")
 			}
 			from.Coins -= n
 			to.Coins += n - fee
-			return fmt.Sprintf("已赠送 %s %d 金币，手续费 %d；余额 %d", id(uid), n-fee, fee, from.Coins), nil
+			return fmt.Sprintf("已赠送 %s %d 金币，手续费 %d；余额 %d", uid, n-fee, fee, from.Coins), nil
 		})
 		s.respond(ev, msg, err)
 	case "存款", "取款":
@@ -267,7 +267,7 @@ func (s *Service) entertainment(ev *core.Event, text string) bool {
 		}
 		lines := []string{cmd + "（当前数据范围，前10名）"}
 		for i, r := range list {
-			lines = append(lines, fmt.Sprintf("%d. %d：%d", i+1, r.UserID, r.Value))
+			lines = append(lines, fmt.Sprintf("%d. %s：%d", i+1, r.UserID, r.Value))
 		}
 		if len(list) == 0 {
 			lines = append(lines, "暂无记录")

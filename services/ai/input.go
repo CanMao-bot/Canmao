@@ -7,12 +7,13 @@ import (
 	"gobot/core"
 )
 
-// Some OneBot implementations omit raw_message but still supply text segments.
+// eventUserContent returns the readable text of a message. Mentions carry their
+// display names in the event, so no platform codes need to be resolved.
 func eventUserContent(ev *core.Event) string {
 	if strings.TrimSpace(ev.RawMessage) != "" {
 		return ev.RawMessage
 	}
-	return ev.Text()
+	return segmentsText(ev.Message)
 }
 
 // Punctuation and emoji carry conversational meaning. Preserve the exact text

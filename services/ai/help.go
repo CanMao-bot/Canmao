@@ -50,6 +50,7 @@ func (s *Service) renderHelp(lvl userLevel) string {
 	// 基础命令(所有人)
 	b.WriteString("\n📝 基础命令:\n")
 	b.WriteString("  /help 显示帮助\n")
+	b.WriteString("  /whoami 查看自己的用户标识(用于配置主人/管理员)\n")
 	if s.cfg != nil && core.FeatureOn(s.cfg.Community.Enabled) {
 		b.WriteString("  功能 / 娱乐功能 / 管理功能 查看社区菜单（无需AI）\n")
 	}

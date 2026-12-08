@@ -35,21 +35,21 @@ func TestMemoryUsesRealSpeakerInMergedGroupAndIgnoresQuotes(t *testing.T) {
 	}
 	defer st.Close()
 	s.SetMemoryManager(memoryservice.New(st, nil, s.cfg))
-	ev := securityEvent(3, 7, "我喜欢咖啡")
+	ev := securityEvent("3", "7", "我喜欢咖啡")
 	s.saveMemories(context.Background(), ev, "[用户4][引用消息] 我叫假的名字", "assistant invented fact")
-	entries, err := st.ListByScope("group", 7, 3)
+	entries, err := st.ListByScope("group", "7", "3")
 	if err != nil || len(entries) != 1 || entries[0].Content != "我喜欢咖啡" {
 		t.Fatal(entries, err)
 	}
-	anonymous, _ := st.ListByScope("group", 7, 0)
+	anonymous, _ := st.ListByScope("group", "7", "")
 	if len(anonymous) != 0 {
 		t.Fatal("speaker identity discarded")
 	}
-	ctx := core.WithEvent(context.Background(), securityEvent(4, 7, ""))
-	if _, err := s.memory.Forget(ctx, "group", 7, 4, entries[0].ID); err != nil {
+	ctx := core.WithEvent(context.Background(), securityEvent("4", "7", ""))
+	if _, err := s.memory.Forget(ctx, "group", "7", "4", entries[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	entries, _ = st.ListByScope("group", 7, 3)
+	entries, _ = st.ListByScope("group", "7", "3")
 	if len(entries) != 1 {
 		t.Fatal("other speaker forgot fact")
 	}

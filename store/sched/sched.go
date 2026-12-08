@@ -10,7 +10,24 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"gobot/store/schema"
 )
+
+// tasksSQL 是定时任务表的建表语句。用户与群以平台标识(文本)记录。
+const tasksSQL = `CREATE TABLE IF NOT EXISTS tasks (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	type TEXT NOT NULL,
+	content TEXT NOT NULL,
+	scope TEXT NOT NULL,
+	group_id TEXT NOT NULL DEFAULT '',
+	user_id TEXT NOT NULL DEFAULT '',
+	target_at INTEGER DEFAULT 0,
+	interval INTEGER DEFAULT 0,
+	enabled INTEGER DEFAULT 1,
+	run_count INTEGER DEFAULT 0,
+	created_at INTEGER DEFAULT 0
+)`
 
 // Task 定时任务
 type Task struct {
@@ -18,8 +35,8 @@ type Task struct {
 	Type      string `json:"type"`    // once=一次性 / repeat=重复
 	Content   string `json:"content"` // 要发送的内容
 	Scope     string `json:"scope"`   // group / private
-	GroupID   int64  `json:"group_id"`
-	UserID    int64  `json:"user_id"`
+	GroupID   string `json:"group_id"`
+	UserID    string `json:"user_id"`
 	TargetAt  int64  `json:"target_at"` // 首次触发时间(unix)
 	Interval  int64  `json:"interval"`  // repeat 间隔秒
 	Enabled   bool   `json:"enabled"`
@@ -43,21 +60,26 @@ func New(dataDir string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db}
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS tasks (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		type TEXT NOT NULL,
-		content TEXT NOT NULL,
-		scope TEXT NOT NULL,
-		group_id INTEGER NOT NULL DEFAULT 0,
-		user_id INTEGER NOT NULL DEFAULT 0,
-		target_at INTEGER DEFAULT 0,
-		interval INTEGER DEFAULT 0,
-		enabled INTEGER DEFAULT 1,
-		run_count INTEGER DEFAULT 0,
-		created_at INTEGER DEFAULT 0
-	)`); err != nil {
+	if _, err := db.Exec(tasksSQL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("初始化定时表: %w", err)
+	}
+	// 旧版以 QQ 号(整数)记录身份; 平台标识为文本, 需要重建表。
+	outdated, err := schema.NonTextColumns(db, "tasks", "group_id", "user_id")
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("检查定时表: %w", err)
+	}
+	if len(outdated) > 0 {
+		if err := schema.Rebuild(db, "tasks", tasksSQL); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("迁移定时表: %w", err)
+		}
+	}
+	// 不区分具体用户或群的任务用空串表示, 旧表中该值为 0。
+	if err := schema.BlankZeros(db, "tasks", "group_id", "user_id"); err != nil {
+		db.Close()
+		return nil, err
 	}
 	return s, nil
 }
@@ -99,7 +121,7 @@ func (s *Store) Due(now int64) ([]*Task, error) {
 }
 
 // List 列出某用户的所有任务
-func (s *Store) List(scope string, groupID, userID int64) ([]*Task, error) {
+func (s *Store) List(scope string, groupID, userID string) ([]*Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(
@@ -136,7 +158,7 @@ func (s *Store) Disable(id int64) error {
 	return err
 }
 
-func (s *Store) DisableScoped(id int64, scope string, groupID, userID int64) error {
+func (s *Store) DisableScoped(id int64, scope string, groupID, userID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	res, err := s.db.Exec(`UPDATE tasks SET enabled=0 WHERE id=? AND scope=? AND group_id=? AND user_id=?`, id, scope, groupID, userID)

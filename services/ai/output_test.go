@@ -99,7 +99,7 @@ func TestCleanModelOutputIsSentAndStored(t *testing.T) {
 	installTestModel(t, s, func(w http.ResponseWriter, r *http.Request) {
 		completeText(w, "【05-06 07:08·系统时间标注】输出正常")
 	})
-	s.Handle(context.Background(), s.bot, securityEvent(1, 0, "hello"))
+	s.Handle(context.Background(), s.bot, securityEvent("1", "", "hello"))
 	select {
 	case reply := <-s.bot.Sender.(*securitySender).sent:
 		if reply != "输出正常" {
@@ -108,7 +108,7 @@ func TestCleanModelOutputIsSentAndStored(t *testing.T) {
 	default:
 		t.Fatal("no final reply")
 	}
-	ses, err := s.session.GetCurrent("private", 0, 1, "")
+	ses, err := s.session.GetCurrent("private", "", "1", "")
 	if err != nil || len(ses.Messages) != 2 || ses.Messages[1].Content != "输出正常" {
 		t.Fatal("unclean output reached stored history", err)
 	}
@@ -120,19 +120,19 @@ func TestDuplicateLegacyOutputIsCleanedWithoutReexecuting(t *testing.T) {
 		t.Error("duplicate request must not call the model")
 		completeText(w, "unexpected")
 	})
-	ses, err := s.session.GetCurrent("private", 0, 1, "")
+	ses, err := s.session.GetCurrent("private", "", "1", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	run, _, err := s.session.BeginRun(ses.ID, "private:0:1:321", "hello")
+	run, _, err := s.session.BeginRun(ses.ID, "private::1:321", "hello")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := s.session.FinishRun(run, "completed", "【05-06 07:08·系统时间标注】旧回复", ""); err != nil {
 		t.Fatal(err)
 	}
-	ev := securityEvent(1, 0, "hello")
-	ev.MessageID = 321
+	ev := securityEvent("1", "", "hello")
+	ev.MessageID = "321"
 	s.Handle(context.Background(), s.bot, ev)
 	select {
 	case reply := <-s.bot.Sender.(*securitySender).sent:

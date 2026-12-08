@@ -23,8 +23,8 @@ type Question struct {
 type AskRequest struct {
 	key       string
 	Questions []Question
-	UserID    int64
-	GroupID   int64
+	UserID    string
+	GroupID   string
 	Channel   chan AskResult
 	ExpireAt  time.Time
 }
@@ -53,9 +53,9 @@ func NewAsker(bot *core.Bot, timeout time.Duration) *Asker {
 
 func askKey(ev *core.Event) string {
 	if ev.IsGroup() {
-		return "g" + int64ToStr(ev.GroupID) + "_u" + int64ToStr(ev.UserID)
+		return "g" + ev.GroupID + "_u" + ev.UserID
 	}
-	return "p" + int64ToStr(ev.UserID)
+	return "p" + ev.UserID
 }
 
 // Ask 发起一次提问会话, 阻塞等待用户回答
@@ -82,7 +82,7 @@ func (a *Asker) Ask(ctx context.Context, ev *core.Event, questions []Question) (
 
 	// 一次性输出所有问题
 	if ev.IsGroup() {
-		a.bot.Sender.SendGroupMsg(ev.GroupID, 0, []core.Segment{core.TextSegment(msg)})
+		a.bot.Sender.SendGroupMsg(ev.GroupID, ev.UserID, []core.Segment{core.TextSegment(msg)})
 	} else {
 		a.bot.Sender.SendPrivateMsg(ev.UserID, []core.Segment{core.TextSegment(msg)})
 	}

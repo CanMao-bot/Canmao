@@ -10,7 +10,7 @@ import (
 // GroupAISettings has independent owner authorization and optional trigger overrides.
 type GroupAISettings struct {
 	Enabled          bool
-	EnabledBy        int64
+	EnabledBy        string
 	MentionOnly      *bool
 	ReplyProbability *float64
 }
@@ -21,19 +21,19 @@ type GroupAIPatch struct {
 	ResetTriggers    bool
 }
 
-func (s *Store) GroupAI(groupID int64) (GroupAISettings, error) {
+func (s *Store) GroupAI(groupID string) (GroupAISettings, error) {
 	var g GroupAISettings
 	var enabled int
 	var mention sql.NullBool
 	var probability sql.NullFloat64
-	err := s.db.QueryRow(`SELECT g.ai_enabled,COALESCE(p.enabled_by,0),p.mention_only,p.reply_probability FROM groups g LEFT JOIN group_ai_policy p ON p.group_id=g.group_id WHERE g.group_id=?`, groupID).Scan(&enabled, &g.EnabledBy, &mention, &probability)
+	err := s.db.QueryRow(`SELECT g.ai_enabled,COALESCE(p.enabled_by,''),p.mention_only,p.reply_probability FROM groups g LEFT JOIN group_ai_policy p ON p.group_id=g.group_id WHERE g.group_id=?`, groupID).Scan(&enabled, &g.EnabledBy, &mention, &probability)
 	if errors.Is(err, sql.ErrNoRows) {
 		return g, nil
 	}
 	if err != nil {
 		return g, err
 	}
-	g.Enabled = enabled != 0 && g.EnabledBy > 0
+	g.Enabled = enabled != 0 && g.EnabledBy != "" && g.EnabledBy != "0"
 	if mention.Valid {
 		g.MentionOnly = &mention.Bool
 	}
@@ -45,8 +45,8 @@ func (s *Store) GroupAI(groupID int64) (GroupAISettings, error) {
 
 // ConfigureGroupAI is deliberately distinct from bot/group administrator settings.
 // Caller supplies the actual event sender and the owner from trusted configuration.
-func (s *Store) ConfigureGroupAI(groupID, actorID, masterID int64, patch GroupAIPatch) error {
-	if groupID <= 0 || masterID <= 0 || actorID != masterID {
+func (s *Store) ConfigureGroupAI(groupID, actorID, masterID string, patch GroupAIPatch) error {
+	if groupID == "" || masterID == "" || actorID != masterID {
 		return errors.New("仅配置中的主人可修改群 AI 设置")
 	}
 	if patch.ReplyProbability != nil {
@@ -66,7 +66,7 @@ func (s *Store) ConfigureGroupAI(groupID, actorID, masterID int64, patch GroupAI
 	if _, err = tx.Exec(`INSERT OR IGNORE INTO groups(group_id,ai_enabled,bot_enabled,updated_at) VALUES(?,0,0,unixepoch())`, groupID); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`INSERT OR IGNORE INTO group_ai_policy(group_id,enabled_by) VALUES(?,0)`, groupID); err != nil {
+	if _, err = tx.Exec(`INSERT OR IGNORE INTO group_ai_policy(group_id,enabled_by) VALUES(?,?)`, groupID, ""); err != nil {
 		return err
 	}
 	if patch.Enabled != nil {

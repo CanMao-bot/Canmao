@@ -48,7 +48,7 @@ func (l *conversationLocks) acquire(ctx context.Context, key string) (func(), er
 
 func (s *Service) lockConversation(ctx context.Context, ev *core.Event) (func(), error) {
 	scope, gid, uid := s.sessionScope(ev)
-	return s.conversations.acquire(ctx, fmt.Sprintf("%s:%d:%d", scope, gid, uid))
+	return s.conversations.acquire(ctx, fmt.Sprintf("%s:%s:%s", scope, gid, uid))
 }
 
 func (s *Service) HandleControl(ctx context.Context, bot *core.Bot, ev *core.Event) bool {

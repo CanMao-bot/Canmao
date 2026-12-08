@@ -18,6 +18,7 @@ import (
 	"gobot/core"
 	"gobot/services/ai"
 	"gobot/store/perm"
+	"gobot/store/workspace"
 )
 
 // FileItem 已保存的文件记录
@@ -32,7 +33,7 @@ type FileItem struct {
 type Manager struct {
 	dir           string
 	bot           *core.Bot
-	files         core.FileClient
+	files         core.FileUploader
 	perm          *perm.Store
 	retentionDays int
 	mu            sync.Mutex
@@ -40,13 +41,14 @@ type Manager struct {
 	http          *http.Client
 	cleanupTicker *time.Ticker
 	stopCh        chan struct{}
+	workspaces    *workspace.Store
 }
 
-func New(dir string, bot *core.Bot, fc core.FileClient, permStore *perm.Store, retentionDays int) *Manager {
+func New(dir string, bot *core.Bot, fu core.FileUploader, permStore *perm.Store, retentionDays int) *Manager {
 	m := &Manager{
 		dir:           filepath.Join(dir, "files"),
 		bot:           bot,
-		files:         fc,
+		files:         fu,
 		perm:          permStore,
 		retentionDays: retentionDays,
 		http:          &http.Client{Timeout: 120 * time.Second},
@@ -119,28 +121,16 @@ func (m *Manager) enabled(bot *core.Bot, ev *core.Event) bool {
 		return true
 	}
 	if m.perm != nil && !m.perm.BotEnabled(ev.GroupID) {
-		master := bot.Cfg.Bot.MasterID == fmt.Sprintf("%d", ev.UserID)
-		return master
+		return bot.Cfg.Bot.MasterID == ev.UserID
 	}
 	return true
 }
 
 func (m *Manager) Name() string { return "file-manager" }
 
-// Handle 检查消息中的图片/文件, 自动下载保存; 处理文件命令
+// Handle 自动下载保存消息中的图片和文件; 处理文件命令。
+// 平台把图片和文件都作为消息附件下发, 不再有单独的群文件上传通知。
 func (m *Manager) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) bool {
-	// 群文件通过 notice group_upload 上报(不走 message)
-	if ev.Type == "notice" && ev.NoticeType == "group_upload" {
-		if !core.FeatureOn(m.bot.Cfg.Features.GroupFileSave) {
-			return false
-		}
-		// notice 无 message_type, 补上以便 enabled/Reply 按群处理
-		ev.DetailType = "group"
-		if !m.enabled(bot, ev) {
-			return false
-		}
-		return m.handleGroupUpload(bot, ev)
-	}
 	if ev.Type != "message" {
 		return false
 	}
@@ -163,88 +153,29 @@ func (m *Manager) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 	}
 	// 自动保存收到的图片/文件(静默保存, 不回复提示)
 	for _, seg := range ev.Message {
-		switch seg.Type {
-		case "image":
-			url, _ := seg.Data["url"].(string)
-			if url != "" {
-				_, _ = m.saveFromURL(url, "", sourceOf(ev))
-				continue
-			}
-			// 无 url 时走 get_image 缓存兜底接收
-			if !core.FeatureOn(m.bot.Cfg.Features.FileFallback) {
-				continue
-			}
-			if fileID, _ := seg.Data["file"].(string); fileID != "" {
-				if _, err := m.SaveImageFromCache(fileID, sourceOf(ev)); err != nil {
-					fmt.Printf("[file] 保存图片失败: %v\n", err)
-				}
-			}
-		case "file":
-			url, _ := seg.Data["url"].(string)
-			name, _ := seg.Data["name"].(string)
-			var saved string
-			var err error
-			if url != "" {
-				saved, err = m.saveFromURL(url, name, sourceOf(ev))
-			} else {
-				// NapCat 私聊文件段常无 url, 用 file_id 走 get_file 兜底接收
-				if !core.FeatureOn(m.bot.Cfg.Features.FileFallback) {
-					continue
-				}
-				fileID := segString(seg.Data, "file", "file_id", "id")
-				if fileID == "" {
-					continue
-				}
-				saved, err = m.SaveFileFromCache(fileID, sourceOf(ev))
-			}
-			if err != nil {
-				fmt.Printf("[file] 保存文件 %s 失败: %v\n", name, err)
-				continue
-			}
-			// 追加提示到 RawMessage, 让后续 AI 服务知道文件已到(文件仍保存, 只是不提示)
-			if !core.FeatureOn(m.bot.Cfg.Features.FileRecvHint) {
-				continue
-			}
-			if name == "" {
-				name = saved
-			}
-			ev.RawMessage += fmt.Sprintf(" [收到文件: %s, 已保存为 %s]", name, saved)
+		if seg.Type != "image" && seg.Type != "file" {
+			continue
 		}
+		url, _ := seg.Data["url"].(string)
+		if url == "" {
+			continue
+		}
+		name, _ := seg.Data["name"].(string)
+		saved, err := m.saveFromURL(url, name, sourceOf(ev))
+		if err != nil {
+			fmt.Printf("[file] 保存附件 %s 失败: %v\n", name, err)
+			continue
+		}
+		if seg.Type != "file" || !core.FeatureOn(m.bot.Cfg.Features.FileRecvHint) {
+			continue
+		}
+		// 追加提示到 RawMessage, 让后续 AI 服务知道文件已到
+		if name == "" {
+			name = saved
+		}
+		ev.RawMessage += fmt.Sprintf(" [收到文件: %s, 已保存为 %s]", name, saved)
 	}
 	return false // 不消费消息, 让后续服务继续处理
-}
-
-// handleGroupUpload 静默保存群上传文件(不在群里提示)
-func (m *Manager) handleGroupUpload(bot *core.Bot, ev *core.Event) bool {
-	name, _ := ev.File["name"].(string)
-	size, _ := ev.File["size"].(float64)
-	urlStr, _ := ev.File["url"].(string)
-	id, _ := ev.File["id"].(string)
-	var saved string
-	var err error
-	if urlStr != "" {
-		saved, err = m.saveFromURL(urlStr, name, sourceOf(ev))
-	} else if id != "" {
-		saved, err = m.SaveFileFromCache(id, sourceOf(ev))
-	} else {
-		err = fmt.Errorf("群文件缺少 url/id")
-	}
-	if err != nil {
-		fmt.Printf("[file] 保存群文件 %s 失败: %v\n", name, err)
-		return true
-	}
-	fmt.Printf("[file] 已保存群文件: %s (%.1f KB)\n", saved, size/1024)
-	return true
-}
-
-// segString 依次取 data 中多个 key 的首个非空 string 值
-func segString(data map[string]interface{}, keys ...string) string {
-	for _, k := range keys {
-		if v, _ := data[k].(string); v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func (m *Manager) handleSendFile(bot *core.Bot, ev *core.Event, arg string) bool {
@@ -296,11 +227,13 @@ func (m *Manager) renderList(ev *core.Event) string {
 	return b.String()
 }
 
+// sourceOf 返回事件所属会话的范围目录名, 与工作区的范围命名一致。
 func sourceOf(ev *core.Event) string {
-	if ev.IsGroup() {
-		return fmt.Sprintf("group_%d", ev.GroupID)
+	source, err := workspace.Scope(ev)
+	if err != nil {
+		return ""
 	}
-	return fmt.Sprintf("private_%d", ev.UserID)
+	return source
 }
 
 // cmdOfFile 提取命令首个 token 和参数
@@ -408,52 +341,12 @@ func (m *Manager) saveData(data []byte, name, source string) (string, error) {
 	})
 	m.mu.Unlock()
 	m.saveIndex()
+	if m.workspaces != nil && validSource(source) {
+		if _, err := m.workspaces.SaveAttachment(source, name, data); err != nil {
+			return name, fmt.Errorf("文件已存缓存，但工作区归档失败: %w", err)
+		}
+	}
 	return name, nil
-}
-
-// SaveImageFromCache 通过 get_image 获取缓存图片信息并保存
-func (m *Manager) SaveImageFromCache(fileID, source string) (string, error) {
-	info, err := m.files.GetImage(fileID)
-	if err != nil {
-		return "", err
-	}
-	urlStr, _ := info["url"].(string)
-	if urlStr == "" {
-		return "", fmt.Errorf("图片无 URL")
-	}
-	return m.saveFromURL(urlStr, "", source)
-}
-
-// SaveFileFromCache 通过 get_file 获取文件并保存
-func (m *Manager) SaveFileFromCache(fileID, source string) (string, error) {
-	info, err := m.files.GetFile(fileID)
-	if err != nil {
-		return "", err
-	}
-	// get_file 可能返回本地路径
-	path, _ := info["file"].(string)
-	if path != "" && fileExists(path) {
-		f, err := os.Open(path)
-		if err != nil {
-			return "", err
-		}
-		defer f.Close()
-		const maxFileBytes = 100 << 20
-		data, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
-		if err != nil {
-			return "", err
-		}
-		if len(data) > maxFileBytes {
-			return "", fmt.Errorf("文件超过大小上限(%dMB)", maxFileBytes>>20)
-		}
-		return m.saveData(data, filepath.Base(path), source)
-	}
-	// 否则尝试 URL
-	urlStr, _ := info["url"].(string)
-	if urlStr == "" {
-		return "", fmt.Errorf("无法定位文件")
-	}
-	return m.saveFromURL(urlStr, "", source)
 }
 
 // SaveFromPath 将本地路径文件登记进索引(用于上传)
@@ -565,14 +458,14 @@ func (m *Manager) Tools() []ai.Tool {
 				Name:        "upload_file_to_group",
 				Description: "将本地已保存的文件上传到指定群",
 				Parameters: ai.ToolParameters{Type: "object", Properties: map[string]*ai.ToolParam{
-					"group_id": {Type: "integer", Description: "目标群号"},
+					"group_id": {Type: "string", Description: "目标群的标识"},
 					"name":     {Type: "string", Description: "已保存的文件名(用 list_files 查看)"},
 				}, Required: []string{"group_id", "name"}},
 			},
 			Risk: ai.RiskHigh,
 			Callback: func(ctx context.Context, args map[string]interface{}) (string, error) {
-				gid := int64(args["group_id"].(float64))
-				name := args["name"].(string)
+				gid, _ := args["group_id"].(string)
+				name, _ := args["name"].(string)
 				path, err := m.resolveFor(ctx, name)
 				if err != nil {
 					return err.Error(), nil
@@ -580,7 +473,7 @@ func (m *Manager) Tools() []ai.Tool {
 				if err := m.files.UploadGroupFile(gid, path, filepath.Base(path)); err != nil {
 					return "上传失败: " + err.Error(), nil
 				}
-				return "已上传到群 " + fmt.Sprintf("%d", gid), nil
+				return "已上传到群 " + gid, nil
 			},
 		},
 		{
@@ -614,25 +507,6 @@ func (m *Manager) Tools() []ai.Tool {
 					return "发送失败: " + err.Error(), nil
 				}
 				return "已发送文件: " + base, nil
-			},
-		},
-		{
-			Type: "function",
-			Function: ai.ToolFunction{
-				Name:        "get_group_files",
-				Description: "获取指定群根目录的文件列表",
-				Parameters: ai.ToolParameters{Type: "object", Properties: map[string]*ai.ToolParam{
-					"group_id": {Type: "integer", Description: "群号"},
-				}, Required: []string{"group_id"}},
-			},
-			Risk: ai.RiskLow,
-			Callback: func(ctx context.Context, args map[string]interface{}) (string, error) {
-				gid := int64(args["group_id"].(float64))
-				info, err := m.files.GetGroupRootFiles(gid)
-				if err != nil {
-					return "获取失败: " + err.Error(), nil
-				}
-				return fmt.Sprintf("%v", info), nil
 			},
 		},
 		m.readFileTool(),

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -164,16 +163,15 @@ func (s *Service) Name() string { return "plugin" }
 var pluginReloadCmdRe = regexp.MustCompile(`^/plugin\s+reload\s*$`)
 
 // isManager 主人或全局管理员
-func (s *Service) isManager(uid int64) bool {
+func (s *Service) isManager(uid string) bool {
 	if s.bot == nil || s.bot.Cfg == nil {
 		return false
 	}
-	id := strconv.FormatInt(uid, 10)
-	if s.bot.Cfg.Bot.MasterID == id {
+	if s.bot.Cfg.Bot.MasterID == uid {
 		return true
 	}
 	for _, a := range s.bot.Cfg.Bot.AdminIDs {
-		if a == id {
+		if a == uid {
 			return true
 		}
 	}
@@ -228,71 +226,35 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 }
 
 // pluginapi.Sender 实现
-func (s *Service) SendGroupMsg(groupID int64, text string) error {
-	return s.bot.Sender.SendGroupMsg(groupID, 0, []core.Segment{core.TextSegment(text)})
+func (s *Service) SendGroupMsg(groupID string, text string) error {
+	return s.bot.Sender.SendGroupMsg(groupID, "", []core.Segment{core.TextSegment(text)})
 }
 
-func (s *Service) SendPrivateMsg(userID int64, text string) error {
+func (s *Service) SendPrivateMsg(userID string, text string) error {
 	return s.bot.Sender.SendPrivateMsg(userID, []core.Segment{core.TextSegment(text)})
 }
 
 // ---- pluginapi.GroupAdmin 桥接 ----
 
-func (s *Service) SetGroupBan(groupID, userID int64, duration int) error {
+func (s *Service) SetGroupBan(groupID, userID string, duration int) error {
 	if s.gac == nil {
 		return fmt.Errorf("群管理能力不可用")
 	}
 	return s.gac.SetGroupBan(groupID, userID, duration)
 }
-func (s *Service) SetGroupWholeBan(groupID int64, enable bool) error {
+func (s *Service) SetGroupKick(groupID, userID string) error {
 	if s.gac == nil {
 		return fmt.Errorf("群管理能力不可用")
 	}
-	return s.gac.SetGroupWholeBan(groupID, enable)
+	return s.gac.SetGroupKick(groupID, userID)
 }
-func (s *Service) SetGroupKick(groupID, userID int64, rejectAddRequest bool) error {
-	if s.gac == nil {
-		return fmt.Errorf("群管理能力不可用")
-	}
-	return s.gac.SetGroupKick(groupID, userID, rejectAddRequest)
-}
-func (s *Service) SetGroupAdmin(groupID, userID int64, enable bool) error {
-	if s.gac == nil {
-		return fmt.Errorf("群管理能力不可用")
-	}
-	return s.gac.SetGroupAdmin(groupID, userID, enable)
-}
-func (s *Service) SetGroupCard(groupID, userID int64, card string) error {
-	if s.gac == nil {
-		return fmt.Errorf("群管理能力不可用")
-	}
-	return s.gac.SetGroupCard(groupID, userID, card)
-}
-func (s *Service) SetGroupName(groupID int64, name string) error {
-	if s.gac == nil {
-		return fmt.Errorf("群管理能力不可用")
-	}
-	return s.gac.SetGroupName(groupID, name)
-}
-func (s *Service) SetGroupLeave(groupID int64, isDismiss bool) error {
-	if s.gac == nil {
-		return fmt.Errorf("群管理能力不可用")
-	}
-	return s.gac.SetGroupLeave(groupID, isDismiss)
-}
-func (s *Service) SendGroupNotice(groupID int64, content string) error {
-	if s.gac == nil {
-		return fmt.Errorf("群管理能力不可用")
-	}
-	return s.gac.SendGroupNotice(groupID, content)
-}
-func (s *Service) GetGroupMemberList(groupID int64) ([]map[string]interface{}, error) {
+func (s *Service) GetGroupMemberList(groupID string) ([]map[string]interface{}, error) {
 	if s.gac == nil {
 		return nil, fmt.Errorf("群管理能力不可用")
 	}
 	return s.gac.GetGroupMemberList(groupID)
 }
-func (s *Service) GetGroupMemberInfo(groupID, userID int64) (map[string]interface{}, error) {
+func (s *Service) GetGroupMemberInfo(groupID, userID string) (map[string]interface{}, error) {
 	if s.gac == nil {
 		return nil, fmt.Errorf("群管理能力不可用")
 	}
@@ -301,14 +263,14 @@ func (s *Service) GetGroupMemberInfo(groupID, userID int64) (map[string]interfac
 
 // ---- pluginapi.Perm 桥接 ----
 
-func (s *Service) IsMaster(userID int64) bool {
+func (s *Service) IsMaster(userID string) bool {
 	if s.bot == nil || s.bot.Cfg == nil {
 		return false
 	}
-	return s.bot.Cfg.Bot.MasterID == strconv.FormatInt(userID, 10)
+	return s.bot.Cfg.Bot.MasterID == userID
 }
 
-func (s *Service) IsGroupAdmin(groupID, userID int64) bool {
+func (s *Service) IsGroupAdmin(groupID, userID string) bool {
 	if s.permS == nil {
 		return false
 	}
@@ -360,5 +322,3 @@ func safePluginToolName(name string) string {
 	}
 	return b.String()
 }
-
-func idStr(id int64) string { return strconv.FormatInt(id, 10) }

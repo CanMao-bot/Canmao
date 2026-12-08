@@ -2,14 +2,11 @@ package ai
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
@@ -35,11 +32,11 @@ func qqPageInt(args map[string]interface{}, key string, fallback, maximum int) i
 
 // Leave room for the JSON envelope and escaping under the agent's result cap.
 func (s *Service) qqResultBudget() int {
-	cap := s.cfg.AI.ToolResultMax
-	if cap <= 0 || cap > 3000 {
-		cap = 3000
+	capacity := s.cfg.AI.ToolResultMax
+	if capacity <= 0 || capacity > 3000 {
+		capacity = 3000
 	}
-	return cap
+	return capacity
 }
 
 func (s *Service) qqPageSize() int {
@@ -69,7 +66,7 @@ func (s *Service) qqTextPage(text string, args map[string]interface{}) map[strin
 }
 
 func (s *Service) registerQQTools() {
-	list := NewTool("qq_list_actions", "搜索 NapCat 的全部原生 QQ 能力（消息、好友、群管理、文件、账号资料、相册、空间等）。query 可用中文或接口名，空值列出全部；offset/limit 分页。先查询接口，再查看参数并调用。",
+	list := NewTool("qq_list_actions", "搜索 QQ 官方平台开放给机器人的接口(消息、群管理、成员、入群申请、文件等)。query 可用中文或接口名, 空值列出全部; offset/limit 分页。先查询接口, 再用 qq_describe_action 查看参数并调用。",
 		map[string]*ToolParam{"query": {Type: "string"}, "offset": {Type: "integer"}, "limit": {Type: "integer"}}, nil,
 		func(ctx context.Context, args map[string]interface{}) (string, error) {
 			query, _ := args["query"].(string)
@@ -83,7 +80,7 @@ func (s *Service) registerQQTools() {
 			end := start
 			for end < len(found) && end-start < limit {
 				a := found[end]
-				row := map[string]interface{}{"action": a.Action, "summary": truncateRunes(a.Summary, 60), "risk": riskForQQAction(a.Action).String()}
+				row := map[string]interface{}{"action": a.Name, "summary": truncateRunes(a.Summary, 60), "risk": riskForQQAction(a.Name).String()}
 				if len([]rune(qqEncode(rows)))+len([]rune(qqEncode(row))) > s.qqResultBudget()-650 && len(rows) > 0 {
 					break
 				}
@@ -97,81 +94,58 @@ func (s *Service) registerQQTools() {
 			return qqEncode(out), nil
 		})
 	list.Risk = RiskLow
-	describe := NewTool("qq_describe_action", "查看 QQ 接口参数。默认列出参数名/必填字段；schema_pointer 选择完整 JSON Schema 的 RFC6901 路径（如 /properties/message/anyOf/0），offset/limit 分页返回 json_fragment。目录仅供参考，实际参数以 NapCat 校验为准。",
-		map[string]*ToolParam{"action": {Type: "string"}, "schema_pointer": {Type: "string"}, "offset": {Type: "integer"}, "limit": {Type: "integer"}}, []string{"action"},
+	describe := NewTool("qq_describe_action", "查看 QQ 接口的调用方式: 请求方法、路径和参数(名称、类型、是否必填、含义)。标记为路径参数的填入路径, 其余参数放入 qq_call_api 的 params。offset/limit 分页返回参数列表。",
+		map[string]*ToolParam{"action": {Type: "string"}, "offset": {Type: "integer"}, "limit": {Type: "integer"}}, []string{"action"},
 		func(ctx context.Context, args map[string]interface{}) (string, error) {
-			action, err := canonicalQQAction(args["action"].(string))
+			action, err := canonicalQQAction(strArg(args, "action"))
 			if err != nil {
 				return "", err
 			}
-			a, ok := qqCatalog()[action]
+			a, ok := core.QQActionByName(action)
 			if !ok {
-				return "", fmt.Errorf("目录未收录此接口；主人可在私聊按极危审批调用，NapCat 会验证支持情况")
+				return "", fmt.Errorf("平台未向机器人开放此接口")
 			}
-			var schema map[string]interface{}
-			if err := json.Unmarshal(a.Parameters, &schema); err != nil {
-				return "", err
-			}
-			if pointer, supplied := args["schema_pointer"].(string); supplied {
-				selected, err := qqJSONPointer(schema, pointer)
-				if err != nil {
-					return "", err
-				}
-				out := s.qqTextPage(qqEncode(selected), args)
-				out["action"] = action
-				out["schema_pointer"] = pointer
-				return qqEncode(out), nil
-			}
-			props, _ := schema["properties"].(map[string]interface{})
-			keys := make([]string, 0, len(props))
-			for name := range props {
-				keys = append(keys, name)
-			}
-			sort.Strings(keys)
-			start := qqPageInt(args, "offset", 0, len(keys))
+			params := a.Params
+			start := qqPageInt(args, "offset", 0, len(params))
 			end := start + qqPageInt(args, "limit", 6, 8)
-			if end > len(keys) {
-				end = len(keys)
+			if end > len(params) {
+				end = len(params)
 			}
 			rows := []interface{}{}
-			for _, name := range keys[start:end] {
-				field, _ := props[name].(map[string]interface{})
-				row := map[string]interface{}{"name": name, "schema_pointer": "/properties/" + strings.ReplaceAll(strings.ReplaceAll(name, "~", "~0"), "/", "~1")}
-				for _, key := range []string{"type", "description", "default"} {
-					if val, ok := field[key]; ok {
-						if text, ok := val.(string); ok {
-							val = truncateRunes(text, 90)
-						}
-						row[key] = val
-					}
-				}
-				rows = append(rows, row)
+			for _, p := range params[start:end] {
+				rows = append(rows, map[string]interface{}{
+					"name": p.Name, "type": p.Type, "required": p.Required, "description": truncateRunes(p.Description, 90),
+				})
 			}
-			out := map[string]interface{}{"action": action, "summary": truncateRunes(a.Summary, 90), "risk": riskForQQAction(action).String(), "stream": a.Stream, "required": schema["required"], "fields": rows, "total_fields": len(keys)}
-			if end < len(keys) {
+			out := map[string]interface{}{
+				"action": action, "summary": truncateRunes(a.Summary, 90), "method": a.Method, "path": a.Path,
+				"risk": riskForQQAction(action).String(), "fields": rows, "total_fields": len(params),
+			}
+			if end < len(params) {
 				out["next_offset"] = end
 			}
 			return qqEncode(out), nil
 		})
 	describe.Risk = RiskLow
-	call := NewTool("qq_call_api", "调用任意 NapCat/OneBot QQ 接口。仅主人/配置管理员；参数放入 params 原生 JSON 对象，不要转字符串。先 qq_describe_action。发送及修改需按具体接口审批，账号/凭据/原生文件及未知接口限主人，凭据限私聊。别名统一同步执行，以最终回执判断成功。结果带 result_id，可用 qq_read_result 分页读取；流式数据保存为本机 NDJSON 文件。错误或结果不确定时不要自动重试。",
+	call := NewTool("qq_call_api", "调用 QQ 官方平台接口。仅主人/配置管理员; 参数放入 params 原生 JSON 对象, 不要转字符串。先 qq_describe_action。真实主人发起时免审核, 其他用户按具体接口审批; 上传类接口仅限主人。标识类参数(group_id、user_id 等)传字符串。结果带 result_id, 可用 qq_read_result 分页读取。错误或结果不确定时不要自动重试。",
 		map[string]*ToolParam{"action": {Type: "string"}, "params": {Type: "object"}}, []string{"action", "params"}, s.callQQAPI)
 	call.Risk = RiskLow // The execution boundary computes a hard floor per action.
 	call.Authorize = s.authorizeQQCall
 	call.Timeout = 2 * time.Minute
-	read := NewTool("qq_read_result", "读取已执行 QQ 接口的完整结果，绝不重复执行操作。仅原发起人、原会话。result_id 来自 qq_call_api；pointer 选 RFC6901 路径（如 /messages/0），offset/limit 按字符分页返回 json_fragment。",
+	read := NewTool("qq_read_result", "读取已执行 QQ 接口或聊天历史的完整结果, 绝不重复执行操作。仅原发起人、原会话。result_id 来自 qq_call_api 或 get_chat_history; pointer 选 RFC6901 路径(如 /messages/0、/matches/0), offset/limit 按字符分页返回 json_fragment。",
 		map[string]*ToolParam{"result_id": {Type: "string"}, "pointer": {Type: "string"}, "offset": {Type: "integer"}, "limit": {Type: "integer"}}, []string{"result_id"}, s.readQQResult)
 	read.Risk = RiskLow
 	s.tools = append(s.tools, list, describe, call, read)
 }
 
 type qqStoredResult struct {
-	UserID  int64           `json:"user_id"`
-	GroupID int64           `json:"group_id"`
+	UserID  string          `json:"user_id"`
+	GroupID string          `json:"group_id"`
 	Private bool            `json:"private"`
 	Action  string          `json:"action"`
 	Created time.Time       `json:"created"`
 	Data    json.RawMessage `json:"data"`
+	History *qqHistoryScope `json:"history,omitempty"`
 }
 
 func (s *Service) qqResultDir() string {
@@ -182,7 +156,7 @@ func (s *Service) qqResultDir() string {
 	return filepath.Join(root, "qq-results")
 }
 
-// Bound runtime storage even when queries return large histories or streams.
+// Bound runtime storage even when queries return large results.
 // Only our random result names are eligible; never traverse links/directories.
 func (s *Service) cleanQQResults(now time.Time) {
 	s.qqResultMu.Lock()
@@ -196,11 +170,10 @@ func (s *Service) cleanQQResults(now time.Time) {
 	}
 	s.qqCleanupAt = now
 	for _, entry := range entries {
-		ext := filepath.Ext(entry.Name())
-		if ext != ".json" && ext != ".ndjson" {
+		if filepath.Ext(entry.Name()) != ".json" {
 			continue
 		}
-		if !qqResultIDPattern.MatchString(strings.TrimSuffix(entry.Name(), ext)) {
+		if !qqResultIDPattern.MatchString(strings.TrimSuffix(entry.Name(), ".json")) {
 			continue
 		}
 		info, err := entry.Info()
@@ -209,6 +182,9 @@ func (s *Service) cleanQQResults(now time.Time) {
 		}
 	}
 }
+
+// maxQQResultBytes 单次接口结果允许保存的最大体积。
+const maxQQResultBytes = 32 << 20
 
 func (s *Service) callQQAPI(ctx context.Context, args map[string]interface{}) (string, error) {
 	// Keep authorization here too: callers must not bypass it via the callback.
@@ -221,89 +197,33 @@ func (s *Service) callQQAPI(ctx context.Context, args map[string]interface{}) (s
 	}
 	client, ok := s.bot.Sender.(core.QQAPIClient)
 	if !ok {
-		return "", fmt.Errorf("当前连接不支持原生 QQ API")
+		return "", fmt.Errorf("当前连接不支持原生 QQ 接口")
 	}
-	if err := os.MkdirAll(s.qqResultDir(), 0700); err != nil {
-		return "", err
-	}
-	s.cleanQQResults(time.Now())
-	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return "", err
-	}
-	id := hex.EncodeToString(nonce[:])
-	var stream *os.File
-	streamBytes, frames := 0, 0
-	completed := false
-	defer func() {
-		if stream != nil {
-			stream.Close()
-			if !completed {
-				_ = os.Remove(stream.Name())
-			}
-		}
-	}()
-	data, err := client.CallQQAPI(ctx, action, params, func(frame json.RawMessage) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		streamBytes += len(frame) + 1
-		if streamBytes > 64*1024*1024 {
-			return fmt.Errorf("QQ 流超过 64 MiB，本次接收中止，结果不确定")
-		}
-		if stream == nil {
-			var err error
-			stream, err = os.OpenFile(filepath.Join(s.qqResultDir(), id+".ndjson"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-			if err != nil {
-				return err
-			}
-		}
-		if _, err := stream.Write(append(append([]byte{}, frame...), '\n')); err != nil {
-			return err
-		}
-		frames++
-		return nil
-	})
+	data, err := client.CallQQAPI(ctx, action, params)
 	if err != nil {
 		return "", err
 	}
 	if err := ctx.Err(); err != nil {
-		return "", fmt.Errorf("QQ 调用已结束但请求取消，结果不确定: %w", err)
+		return "", fmt.Errorf("QQ 调用已结束但请求取消, 结果不确定: %w", err)
 	}
 	if len(data) == 0 {
 		data = json.RawMessage("null")
 	}
 	if !json.Valid(data) {
-		return "", fmt.Errorf("QQ 返回无效 JSON，结果不确定")
+		return "", fmt.Errorf("QQ 返回无效 JSON, 结果不确定")
 	}
-	if len(data) > 32*1024*1024 {
-		return "", fmt.Errorf("QQ 结果超过 32 MiB，未能保存；操作可能已完成，不要自动重试")
+	if len(data) > maxQQResultBytes {
+		return "", fmt.Errorf("QQ 结果超过大小上限, 未能保存; 操作可能已完成, 不要自动重试")
 	}
 	ev := core.EventFrom(ctx)
-	record := qqStoredResult{UserID: ev.UserID, GroupID: ev.GroupID, Private: ev.IsPrivate(), Action: action, Created: time.Now(), Data: data}
-	encoded, err := json.Marshal(record)
+	resultID, err := s.saveQQResult(qqStoredResult{UserID: ev.UserID, GroupID: ev.GroupID, Private: ev.IsPrivate(), Action: action, Created: time.Now(), Data: data})
 	if err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(filepath.Join(s.qqResultDir(), id+".json"), encoded, 0600); err != nil {
-		return "", fmt.Errorf("QQ 操作已返回成功，但保存结果失败，不要重复执行: %w", err)
+		return "", fmt.Errorf("QQ 操作已返回成功, 但保存结果失败, 不要重复执行: %w", err)
 	}
 	out := s.qqTextPage(string(data), nil)
 	out["success"] = true
 	out["action"] = action
-	out["result_id"] = id
-	if stream != nil {
-		if err := stream.Close(); err != nil {
-			return "", fmt.Errorf("QQ 已返回成功，但流文件保存失败: %w", err)
-		}
-		path, err := filepath.Abs(stream.Name())
-		if err != nil {
-			return "", err
-		}
-		out["stream_file"] = path
-		out["stream_frames"] = frames
-	}
-	completed = true
+	out["result_id"] = resultID
 	return qqEncode(out), nil
 }
 
@@ -319,24 +239,27 @@ func (s *Service) readQQResult(ctx context.Context, args map[string]interface{})
 		return "", err
 	}
 	var record qqStoredResult
-	if err := json.Unmarshal(data, &record); err != nil {
+	if err := decodeQQJSON(data, &record); err != nil {
 		return "", err
 	}
 	ev := core.EventFrom(ctx)
 	if ev == nil || ev.UserID != record.UserID || ev.GroupID != record.GroupID || ev.IsPrivate() != record.Private {
 		return "", errNoPermission("QQ 结果仅原发起人在原会话读取")
 	}
-	if s.bot.Cfg.Bot.MasterID != fmtID(ev.UserID) && !isAdmin(s.bot, ev.UserID) {
-		return "", errNoPermission("QQ 接口权限已撤销")
-	}
-	if err := s.authorizeQQCall(ctx, map[string]interface{}{"action": record.Action, "params": map[string]interface{}{}}); err != nil {
-		return "", err
+	if record.History != nil {
+		if err := s.authorizeHistory(ctx, *record.History); err != nil {
+			return "", err
+		}
+	} else {
+		if s.bot.Cfg.Bot.MasterID != ev.UserID && !isAdmin(s.bot, ev.UserID) {
+			return "", errNoPermission("QQ 接口权限已撤销")
+		}
+		if err := s.authorizeQQCall(ctx, map[string]interface{}{"action": record.Action, "params": map[string]interface{}{}}); err != nil {
+			return "", err
+		}
 	}
 	if time.Since(record.Created) > 24*time.Hour {
 		return "", fmt.Errorf("QQ 结果已超过 24 小时读取期限")
-	}
-	if qqCredentialAction(record.Action) && (!ev.IsPrivate() || s.bot.Cfg.Bot.MasterID != fmtID(ev.UserID)) {
-		return "", errNoPermission("凭据结果仅主人私聊读取")
 	}
 	if pointer, _ := args["pointer"].(string); pointer != "" {
 		var v interface{}

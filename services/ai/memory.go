@@ -12,11 +12,11 @@ import (
 
 // Conversation sharing never removes the identity of the person who supplied
 // a fact. Private memories are never silently carried into a group.
-func memoryScope(ev *core.Event) (string, int64, int64) {
+func memoryScope(ev *core.Event) (string, string, string) {
 	if ev.IsGroup() {
 		return "group", ev.GroupID, ev.UserID
 	}
-	return "private", 0, ev.UserID
+	return "private", "", ev.UserID
 }
 
 type memoryFact struct{ Key, Content string }

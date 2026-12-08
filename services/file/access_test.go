@@ -6,16 +6,16 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
 	"gobot/core"
+	"gobot/store/workspace"
 )
 
 func TestFileToolsRestrictOrdinaryUsersToTheirScope(t *testing.T) {
 	m, bot, _, _ := newTestManager(t)
-	ev := &core.Event{Type: "message", DetailType: "private", UserID: 3}
+	ev := &core.Event{Type: "message", DetailType: "private", UserID: "3"}
 	ctx := core.WithEvent(context.Background(), ev)
 	dir := filepath.Join(m.dir, sourceOf(ev))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -47,19 +47,52 @@ func TestFileToolsRestrictOrdinaryUsersToTheirScope(t *testing.T) {
 	if _, err := m.listDirTool().Callback(ctx, map[string]interface{}{"path": filepath.Dir(outside)}); err == nil {
 		t.Fatal("目录列表也应受限")
 	}
-	owner, _ := strconv.ParseInt(bot.Cfg.Bot.MasterID, 10, 64)
+	owner := bot.Cfg.Bot.MasterID
 	ownerCtx := core.WithEvent(context.Background(), &core.Event{Type: "message", DetailType: "private", UserID: owner})
 	if got, err := read.Callback(ownerCtx, map[string]interface{}{"path": outside}); err != nil || got != "private" {
 		t.Fatal("主人应保留服务器文件访问能力")
 	}
-	if _, err := m.resolveFor(core.WithEvent(context.Background(), &core.Event{DetailType: "private", UserID: 4}), inside); err == nil {
+	if _, err := m.resolveFor(core.WithEvent(context.Background(), &core.Event{DetailType: "private", UserID: "4"}), inside); err == nil {
 		t.Fatal("文件发送不能跨用户读取")
+	}
+}
+
+func TestWorkspaceArchivingAndSendingSurviveCacheCleanup(t *testing.T) {
+	m, _, _, _ := newTestManager(t)
+	ctx := core.WithEvent(context.Background(), &core.Event{UserID: "3", GroupID: "10", DetailType: "group"})
+	old, err := m.SaveMedia(ctx, "old.txt", []byte("before workspace"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := workspace.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	count, err := m.SetWorkspaces(st)
+	if err != nil || count != 1 {
+		t.Fatal(count, err)
+	}
+	if _, err := m.SaveMedia(ctx, "new.txt", []byte("after workspace")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"attachments/old.txt", "attachments/new.txt"} {
+		if _, err := m.resolveFor(ctx, name); err != nil {
+			t.Fatal("durable file unavailable", err)
+		}
+		other := core.WithEvent(context.Background(), &core.Event{UserID: "4", GroupID: "11", DetailType: "group"})
+		if _, err := m.resolveFor(other, name); err == nil {
+			t.Fatal("cross-group file accessible")
+		}
 	}
 }
 
 func TestFileSymlinksCannotEscapeScope(t *testing.T) {
 	m, _, _, _ := newTestManager(t)
-	ev := &core.Event{Type: "message", DetailType: "private", UserID: 3}
+	ev := &core.Event{Type: "message", DetailType: "private", UserID: "3"}
 	dir := filepath.Join(m.dir, sourceOf(ev))
 	os.MkdirAll(dir, 0o755)
 	outside := filepath.Join(t.TempDir(), "outside")
@@ -97,24 +130,20 @@ func TestSavedFileScopeSurvivesIndexReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.loadIndex()
-	list := m.listFor(&core.Event{DetailType: "private", UserID: 3})
+	list := m.listFor(&core.Event{DetailType: "private", UserID: "3"})
 	if len(list) != 1 || list[0].Name != "a.txt" || !strings.Contains(list[0].Path, "private_3") {
 		t.Fatalf("重载后丢失来源: %+v", list)
 	}
 }
 
 func TestCachedAndGeneratedFilesKeepScopeAndDoNotOverwrite(t *testing.T) {
-	m, _, _, fc := newTestManager(t)
-	src := filepath.Join(t.TempDir(), "cache.txt")
-	if err := os.WriteFile(src, []byte("cache"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	fc.getFile = map[string]interface{}{"file": src}
-	name, err := m.SaveFileFromCache("file-id", "private_3")
+	m, _, _, _ := newTestManager(t)
+	// 接收到的文件与生成的文件共用同一范围的目录与索引。
+	name, err := m.saveData([]byte("cache"), "cache.txt", "private_3")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := core.WithEvent(context.Background(), &core.Event{DetailType: "private", UserID: 3})
+	ctx := core.WithEvent(context.Background(), &core.Event{DetailType: "private", UserID: "3"})
 	if got, err := m.readFileTool().Callback(ctx, map[string]interface{}{"path": name}); err != nil || got != "cache" {
 		t.Fatalf("缓存文件不可读: %s %v", got, err)
 	}

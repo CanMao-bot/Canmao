@@ -28,7 +28,7 @@ type visionQuoteSender struct {
 	quoted *core.MessageInfo
 }
 
-func (s *visionQuoteSender) GetMsg(int64) (*core.MessageInfo, error) { return s.quoted, nil }
+func (s *visionQuoteSender) GetMessage(string) (*core.MessageInfo, error) { return s.quoted, nil }
 
 func visionImageServer(t *testing.T) *httptest.Server {
 	t.Helper()
@@ -69,13 +69,13 @@ func TestNativeImageTurnsIncludePixelsThroughToolFollowup(t *testing.T) {
 			s.AddTool(tool)
 			imageServer := visionImageServer(t)
 			seg := core.Segment{Type: "image", Data: map[string]interface{}{"url": imageServer.URL}}
-			ev := securityEvent(1, 0, "看图")
+			ev := securityEvent("1", "", "看图")
 			wantImages := 1
 			if scene != "quoted" {
 				ev.Message = append(ev.Message, seg)
 			}
 			if scene == "quoted" || scene == "combined" {
-				s.bot.SetSender(&visionQuoteSender{securitySender: s.bot.Sender.(*securitySender), quoted: &core.MessageInfo{MessageID: 88, UserID: 3, Message: []core.Segment{seg}}})
+				s.bot.SetSender(&visionQuoteSender{securitySender: s.bot.Sender.(*securitySender), quoted: &core.MessageInfo{MessageID: "88", UserID: "3", Message: []core.Segment{seg}}})
 				ev.Message = append(ev.Message, core.Segment{Type: "reply", Data: map[string]interface{}{"id": "88"}})
 				if scene == "combined" {
 					wantImages = 2
@@ -126,7 +126,7 @@ func TestNativeImageTurnsIncludePixelsThroughToolFollowup(t *testing.T) {
 					t.Fatalf("received %d images, want %d", images, wantImages)
 				}
 			}
-			ses, err := s.session.GetCurrent("private", 0, 1, "")
+			ses, err := s.session.GetCurrent("private", "", "1", "")
 			if err != nil {
 				t.Fatal(err)
 			}

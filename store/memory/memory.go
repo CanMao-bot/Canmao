@@ -13,14 +13,32 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"gobot/store/schema"
 )
+
+const memoriesSQL = `CREATE TABLE IF NOT EXISTS memories (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		scope TEXT NOT NULL,
+		group_id TEXT NOT NULL DEFAULT '',
+		user_id TEXT NOT NULL DEFAULT '',
+		content TEXT NOT NULL,
+		vector TEXT NOT NULL,
+		created_at INTEGER DEFAULT 0,
+		last_used INTEGER DEFAULT 0,
+		use_count INTEGER DEFAULT 0,
+		fact_key TEXT NOT NULL DEFAULT '',
+		updated_at INTEGER NOT NULL DEFAULT 0,
+		source_message_id TEXT NOT NULL DEFAULT '',
+		vector_model TEXT NOT NULL DEFAULT ''
+	)`
 
 // Entry 一条记忆
 type Entry struct {
 	ID              int64     `json:"id"`
 	Scope           string    `json:"scope"` // group / private
-	GroupID         int64     `json:"group_id"`
-	UserID          int64     `json:"user_id"`
+	GroupID         string    `json:"group_id"`
+	UserID          string    `json:"user_id"`
 	Content         string    `json:"content"`
 	Vector          []float64 `json:"vector"`
 	CreatedAt       int64     `json:"created_at"`
@@ -28,7 +46,7 @@ type Entry struct {
 	UseCount        int       `json:"use_count"`
 	FactKey         string    `json:"fact_key"`
 	UpdatedAt       int64     `json:"updated_at"`
-	SourceMessageID int64     `json:"source_message_id"`
+	SourceMessageID string    `json:"source_message_id"`
 	VectorModel     string    `json:"vector_model"`
 }
 
@@ -48,23 +66,9 @@ func New(dataDir string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db}
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS memories (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		scope TEXT NOT NULL,
-		group_id INTEGER NOT NULL DEFAULT 0,
-		user_id INTEGER NOT NULL DEFAULT 0,
-		content TEXT NOT NULL,
-		vector TEXT NOT NULL,
-		created_at INTEGER DEFAULT 0,
-		last_used INTEGER DEFAULT 0,
-		use_count INTEGER DEFAULT 0
-	)`); err != nil {
+	if _, err := db.Exec(memoriesSQL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("初始化记忆表: %w", err)
-	}
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_mem_scope ON memories(scope, group_id, user_id)`); err != nil {
-		db.Close()
-		return nil, err
 	}
 	rows, err := db.Query(`PRAGMA table_info(memories)`)
 	if err != nil {
@@ -89,7 +93,7 @@ func New(dataDir string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	for _, col := range []struct{ name, typ string }{{"fact_key", "TEXT NOT NULL DEFAULT ''"}, {"updated_at", "INTEGER NOT NULL DEFAULT 0"}, {"source_message_id", "INTEGER NOT NULL DEFAULT 0"}, {"vector_model", "TEXT NOT NULL DEFAULT ''"}} {
+	for _, col := range []struct{ name, typ string }{{"fact_key", "TEXT NOT NULL DEFAULT ''"}, {"updated_at", "INTEGER NOT NULL DEFAULT 0"}, {"source_message_id", "TEXT NOT NULL DEFAULT ''"}, {"vector_model", "TEXT NOT NULL DEFAULT ''"}} {
 		if !columns[col.name] {
 			if _, err := db.Exec(`ALTER TABLE memories ADD COLUMN ` + col.name + ` ` + col.typ); err != nil {
 				db.Close()
@@ -97,9 +101,30 @@ func New(dataDir string) (*Store, error) {
 			}
 		}
 	}
-	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_fact ON memories(scope,group_id,user_id,fact_key) WHERE fact_key<>''`); err != nil {
+	// 旧版以 QQ 号(整数)记录身份; 平台标识为文本, 需要重建表。
+	outdated, err := schema.NonTextColumns(db, "memories", "group_id", "user_id", "source_message_id")
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("检查记忆表: %w", err)
+	}
+	if len(outdated) > 0 {
+		if err := schema.Rebuild(db, "memories", memoriesSQL); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("迁移记忆表: %w", err)
+		}
+	}
+	if err := schema.BlankZeros(db, "memories", "group_id", "user_id", "source_message_id"); err != nil {
 		db.Close()
 		return nil, err
+	}
+	for _, q := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_mem_scope ON memories(scope, group_id, user_id)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_fact ON memories(scope,group_id,user_id,fact_key) WHERE fact_key<>''`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("初始化记忆表索引: %w", err)
+		}
 	}
 	return s, nil
 }
@@ -139,7 +164,7 @@ func ContentKey(content string) string {
 
 const entryColumns = `id,scope,group_id,user_id,content,vector,created_at,last_used,use_count,fact_key,updated_at,source_message_id,vector_model`
 
-func (s *Store) Recent(ctx context.Context, scope string, groupID, userID int64, limit int) ([]*Entry, error) {
+func (s *Store) Recent(ctx context.Context, scope string, groupID, userID string, limit int) ([]*Entry, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 500
 	}
@@ -159,7 +184,7 @@ func (s *Store) Recent(ctx context.Context, scope string, groupID, userID int64,
 	return out, rows.Err()
 }
 
-func (s *Store) FindFact(ctx context.Context, scope string, gid, uid int64, key string) (*Entry, error) {
+func (s *Store) FindFact(ctx context.Context, scope string, gid, uid string, key string) (*Entry, error) {
 	e, err := scanEntry(s.db.QueryRowContext(ctx, `SELECT `+entryColumns+` FROM memories WHERE scope=? AND group_id=? AND user_id=? AND fact_key=?`, scope, gid, uid, key))
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -167,7 +192,7 @@ func (s *Store) FindFact(ctx context.Context, scope string, gid, uid int64, key 
 	return e, err
 }
 
-func (s *Store) DeleteScoped(ctx context.Context, scope string, gid, uid, id int64) (bool, error) {
+func (s *Store) DeleteScoped(ctx context.Context, scope string, gid, uid string, id int64) (bool, error) {
 	r, err := s.db.ExecContext(ctx, `DELETE FROM memories WHERE scope=? AND group_id=? AND user_id=? AND id=?`, scope, gid, uid, id)
 	if err != nil {
 		return false, err
@@ -177,7 +202,7 @@ func (s *Store) DeleteScoped(ctx context.Context, scope string, gid, uid, id int
 }
 
 // ListByScope 列出某作用域所有记忆(含向量)
-func (s *Store) ListByScope(scope string, groupID, userID int64) ([]*Entry, error) {
+func (s *Store) ListByScope(scope string, groupID, userID string) ([]*Entry, error) {
 	rows, err := s.db.Query(
 		`SELECT `+entryColumns+` FROM memories WHERE scope=? AND group_id=? AND user_id=?`,
 		scope, groupID, userID)

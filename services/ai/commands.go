@@ -570,36 +570,32 @@ func (s *Service) handleAllowRevoke(bot *core.Bot, ev *core.Event, arg string, i
 }
 
 // sessionScope 返回会话作用域。群内按 session_mode 决定是否合并:
-//   - merged(默认): 全群共享一个会话, userID=0
+//   - merged(默认): 全群共享一个会话, userID 为空
 //   - separate: 群内每个用户独立会话
-func (s *Service) sessionScope(ev *core.Event) (scope string, groupID, userID int64) {
+func (s *Service) sessionScope(ev *core.Event) (scope string, groupID, userID string) {
 	if ev.IsGroup() {
 		if s.cfg.AI.SessionMode == "separate" {
 			return "group", ev.GroupID, ev.UserID
 		}
-		return "group", ev.GroupID, 0 // merged: 全群合并
+		return "group", ev.GroupID, "" // merged: 全群合并
 	}
-	return "private", 0, ev.UserID
+	return "private", "", ev.UserID
 }
 
-func allowScopeOf(ev *core.Event) (string, int64) {
+func allowScopeOf(ev *core.Event) (string, string) {
 	if ev.IsGroup() {
 		return "group", ev.GroupID
 	}
-	return "private", 0
+	return "private", ""
 }
 
 func (s *Service) handleGrant(bot *core.Bot, ev *core.Event, arg string, isMaster bool) bool {
 	parts := strings.Fields(arg)
 	if len(parts) < 2 {
-		bot.Reply(ev, "用法: /grant <QQ号> <admin|member>")
+		bot.Reply(ev, "用法: /grant <用户标识> <admin|member>")
 		return true
 	}
-	uid, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil {
-		bot.Reply(ev, "QQ 号格式错误")
-		return true
-	}
+	uid := parts[0]
 	role := strings.ToLower(parts[1])
 	if role != "admin" && role != "member" {
 		bot.Reply(ev, "角色只能是 admin 或 member")
@@ -613,26 +609,21 @@ func (s *Service) handleGrant(bot *core.Bot, ev *core.Event, arg string, isMaste
 		bot.Reply(ev, "设置失败: "+err.Error())
 		return true
 	}
-	bot.Reply(ev, "已将 "+parts[0]+" 设为本群 "+role)
+	bot.Reply(ev, "已将 "+uid+" 设为本群 "+role)
 	return true
 }
 
 func (s *Service) handleBan(bot *core.Bot, ev *core.Event, arg string, isMaster bool) bool {
 	parts := strings.Fields(arg)
 	if len(parts) < 1 {
-		bot.Reply(ev, "用法: /ban <QQ号>")
-		return true
-	}
-	uid, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil {
-		bot.Reply(ev, "QQ 号格式错误")
+		bot.Reply(ev, "用法: /ban <用户标识>")
 		return true
 	}
 	if !isMaster {
 		bot.Reply(ev, "仅主人可执行")
 		return true
 	}
-	if err := s.perm.SetGroupRole(ev.GroupID, uid, "banned"); err != nil {
+	if err := s.perm.SetGroupRole(ev.GroupID, parts[0], "banned"); err != nil {
 		bot.Reply(ev, "设置失败: "+err.Error())
 		return true
 	}
@@ -640,10 +631,9 @@ func (s *Service) handleBan(bot *core.Bot, ev *core.Event, arg string, isMaster 
 	return true
 }
 
-func isAdmin(bot *core.Bot, uid int64) bool {
-	s := strconv.FormatInt(uid, 10)
+func isAdmin(bot *core.Bot, uid string) bool {
 	for _, a := range bot.Cfg.Bot.AdminIDs {
-		if a == s {
+		if a == uid {
 			return true
 		}
 	}

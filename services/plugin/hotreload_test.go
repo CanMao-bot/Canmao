@@ -40,7 +40,7 @@ func TestSwapPlugins(t *testing.T) {
 	s.swapPlugins([]pluginapi.Plugin{p1})
 
 	// 事件走旧插件
-	ev := &core.Event{Type: "message", DetailType: "private", UserID: 1}
+	ev := &core.Event{Type: "message", DetailType: "private", UserID: "1"}
 	if !s.Handle(context.Background(), bot, ev) {
 		t.Fatal("插件应消费事件")
 	}
@@ -66,7 +66,7 @@ func TestHandleConsumesNewPluginAfterSwap(t *testing.T) {
 	s := NewService(nil, nil, bot, &core.Config{}, nil, nil)
 	s.swapPlugins([]pluginapi.Plugin{})
 
-	ev := &core.Event{Type: "message", DetailType: "private", UserID: 1}
+	ev := &core.Event{Type: "message", DetailType: "private", UserID: "1"}
 	if s.Handle(context.Background(), bot, ev) {
 		t.Fatal("空插件列表不应消费事件")
 	}
@@ -78,21 +78,21 @@ func TestPluginReloadCommand(t *testing.T) {
 	bot.SetSender(&fakeSenderT{})
 	s := NewService(nil, nil, bot, &core.Config{}, nil, nil)
 
-	evMaster := &core.Event{Type: "message", DetailType: "private", UserID: 10000,
+	evMaster := &core.Event{Type: "message", DetailType: "private", UserID: "10000",
 		Message: []core.Segment{core.TextSegment("/plugin reload")}}
 	if !s.Handle(context.Background(), bot, evMaster) {
 		t.Fatal("主人调用 /plugin reload 应被消费")
 	}
 	// loader 未配置 → 执行失败路径但命令被消费
-	evOther := &core.Event{Type: "message", DetailType: "private", UserID: 20000,
+	evOther := &core.Event{Type: "message", DetailType: "private", UserID: "20000",
 		Message: []core.Segment{core.TextSegment("/plugin reload")}}
 	if !s.Handle(context.Background(), bot, evOther) {
 		t.Fatal("非主人调用 /plugin reload 也应被消费(拒绝并提示)")
 	}
-	if s.isManager(20000) {
+	if s.isManager("20000") {
 		t.Fatal("20000 不应被判定为管理者")
 	}
-	if !s.isManager(10000) {
+	if !s.isManager("10000") {
 		t.Fatal("主人应被判定为管理者")
 	}
 }

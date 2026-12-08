@@ -9,11 +9,11 @@ import (
 )
 
 type fakeSender struct {
-	groupMsgs  []string
+	groupMsgs   []string
 	privateMsgs []string
 }
 
-func (f *fakeSender) SendGroupMsg(gid, uid int64, msg []core.Segment) error {
+func (f *fakeSender) SendGroupMsg(gid, uid string, msg []core.Segment) error {
 	for _, s := range msg {
 		if s.Type == "text" {
 			f.groupMsgs = append(f.groupMsgs, s.Data["text"].(string))
@@ -21,7 +21,7 @@ func (f *fakeSender) SendGroupMsg(gid, uid int64, msg []core.Segment) error {
 	}
 	return nil
 }
-func (f *fakeSender) SendPrivateMsg(uid int64, msg []core.Segment) error {
+func (f *fakeSender) SendPrivateMsg(uid string, msg []core.Segment) error {
 	for _, s := range msg {
 		if s.Type == "text" {
 			f.privateMsgs = append(f.privateMsgs, s.Data["text"].(string))
@@ -46,7 +46,7 @@ func TestSchedulerOnce(t *testing.T) {
 
 	// 添加一个已到期的一次性任务(私聊)
 	id, _ := st.Add(&sched.Task{
-		Type: "once", Content: "提醒喝水", Scope: "private", UserID: 100,
+		Type: "once", Content: "提醒喝水", Scope: "private", UserID: "100",
 		TargetAt: time.Now().Unix() - 1, Enabled: true, CreatedAt: time.Now().Unix(),
 	})
 
@@ -56,7 +56,7 @@ func TestSchedulerOnce(t *testing.T) {
 	}
 
 	// 任务应被停用
-	tasks, _ := st.List("private", 0, 100)
+	tasks, _ := st.List("private", "", "100")
 	for _, tk := range tasks {
 		if tk.ID == id && tk.Enabled {
 			t.Fatal("一次性任务执行后应停用")
@@ -75,7 +75,7 @@ func TestSchedulerRepeat(t *testing.T) {
 	s := New(st, bot)
 
 	st.Add(&sched.Task{
-		Type: "repeat", Content: "每10分钟", Scope: "group", GroupID: 123, UserID: 100,
+		Type: "repeat", Content: "每10分钟", Scope: "group", GroupID: "123", UserID: "100",
 		TargetAt: time.Now().Unix() - 1, Interval: 600, Enabled: true, CreatedAt: time.Now().Unix(),
 	})
 	s.runDue()
@@ -84,7 +84,7 @@ func TestSchedulerRepeat(t *testing.T) {
 		t.Fatalf("群任务未触发: %v", snd.groupMsgs)
 	}
 	// 重复任务应保留启用且更新下次时间
-	tasks, _ := st.List("group", 123, 100)
+	tasks, _ := st.List("group", "123", "100")
 	for _, tk := range tasks {
 		if !tk.Enabled {
 			t.Fatal("重复任务应保持启用")

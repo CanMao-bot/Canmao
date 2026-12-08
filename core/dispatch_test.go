@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -114,7 +115,7 @@ func TestFullExecutionPoolStillRoutesControlAndDoesNotBlockReceiver(t *testing.T
 	b.RegisterService(p)
 	defer close(p.release)
 	for i := 0; i < maxDispatchConcurrency; i++ {
-		b.Dispatch(&Event{Type: "message", MessageID: int64(i + 1)})
+		b.Dispatch(&Event{Type: "message", MessageID: fmt.Sprintf("%d", i+1)})
 	}
 	for i := 0; i < maxDispatchConcurrency; i++ {
 		select {

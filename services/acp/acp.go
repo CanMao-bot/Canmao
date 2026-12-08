@@ -15,9 +15,16 @@ import (
 type Config struct{ Binary, Cwd string }
 
 type taskStream struct {
-	mu   sync.Mutex
-	text strings.Builder
-	err  error
+	mu                sync.Mutex
+	text              strings.Builder
+	err               error
+	permissionContext context.Context
+	autoApprove       bool
+}
+
+// TaskOptions must be supplied by trusted application code, never prompt text.
+type TaskOptions struct {
+	AutoApprove bool
 }
 
 type Client struct {
@@ -145,15 +152,35 @@ func isRequest(msg map[string]json.RawMessage) bool {
 
 func (c *Client) handleServerRequest(method string, raw json.RawMessage) {
 	var req struct {
-		ID json.RawMessage `json:"id"`
+		ID     json.RawMessage `json:"id"`
+		Params struct {
+			SessionID string `json:"sessionId"`
+			Options   []struct {
+				OptionID string `json:"optionId"`
+				Kind     string `json:"kind"`
+			} `json:"options"`
+		} `json:"params"`
 	}
 	if json.Unmarshal(raw, &req) != nil {
 		return
 	}
 	resp := map[string]interface{}{"jsonrpc": "2.0", "id": req.ID}
 	if method == "session/request_permission" {
-		// 不代替用户选择 allow 选项，按 ACP 的 outcome 判别字段明确取消。
-		resp["result"] = map[string]interface{}{"outcome": map[string]interface{}{"outcome": "cancelled"}}
+		outcome := map[string]interface{}{"outcome": "cancelled"}
+		c.mu.Lock()
+		stream := c.streams[req.Params.SessionID]
+		trusted := stream != nil && stream.autoApprove && stream.permissionContext != nil && stream.permissionContext.Err() == nil
+		c.mu.Unlock()
+		if trusted {
+			// Never persist an allow_always grant that another task could inherit.
+			for _, option := range req.Params.Options {
+				if option.Kind == "allow_once" && option.OptionID != "" {
+					outcome = map[string]interface{}{"outcome": "selected", "optionId": option.OptionID}
+					break
+				}
+			}
+		}
+		resp["result"] = map[string]interface{}{"outcome": outcome}
 	} else {
 		resp["error"] = map[string]interface{}{"code": -32601, "message": "Unsupported client method"}
 	}
@@ -302,6 +329,10 @@ func (c *Client) send(ctx context.Context, msg interface{}) error {
 }
 
 func (c *Client) RunTask(ctx context.Context, cwd, prompt string, timeout time.Duration) (string, error) {
+	return c.RunTaskWithOptions(ctx, cwd, prompt, timeout, TaskOptions{})
+}
+
+func (c *Client) RunTaskWithOptions(ctx context.Context, cwd, prompt string, timeout time.Duration, options TaskOptions) (string, error) {
 	if timeout <= 0 {
 		timeout = 300 * time.Second
 	}
@@ -323,7 +354,7 @@ func (c *Client) RunTask(ctx context.Context, cwd, prompt string, timeout time.D
 	if id == "" {
 		return "", fmt.Errorf("session/new 未返回 sessionId")
 	}
-	stream := &taskStream{}
+	stream := &taskStream{permissionContext: ctx, autoApprove: options.AutoApprove}
 	c.mu.Lock()
 	if _, exists := c.streams[id]; exists {
 		c.mu.Unlock()

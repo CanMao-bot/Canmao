@@ -10,7 +10,7 @@ import (
 
 type Config struct {
 	Bot       BotConfig       `yaml:"bot"`
-	OneBot    OneBotConfig    `yaml:"onebot"`
+	QQBot     QQBotConfig     `yaml:"qqbot"`
 	Data      DataConfig      `yaml:"data"`
 	AI        AIConfig        `yaml:"ai"`
 	Memory    MemoryConfig    `yaml:"memory"`
@@ -26,6 +26,13 @@ type Config struct {
 	GroupReq  GroupReqConfig  `yaml:"group_request"`
 	Features  FeaturesConfig  `yaml:"features"`
 	Community CommunityConfig `yaml:"community"`
+	Workspace WorkspaceConfig `yaml:"workspace"`
+}
+
+type WorkspaceConfig struct {
+	Enabled  *bool  `yaml:"enabled"` // 默认开启；每群共享一个持久工作区
+	Dir      string `yaml:"dir"`     // 空值使用data.dir/workspaces
+	RGBinary string `yaml:"rg_binary"`
 }
 
 type CommunityConfig struct {
@@ -37,16 +44,14 @@ type CommunityConfig struct {
 
 // FeaturesConfig 细粒度功能开关(*bool, nil=默认开启)
 type FeaturesConfig struct {
-	Quote         *bool `yaml:"quote"`           // 引用消息注入 + view_message 工具
-	AtParse       *bool `yaml:"at_parse"`        // 收到的 [CQ:at] 解析为 [@昵称(QQ)]
-	AtSend        *bool `yaml:"at_send"`         // 回复中 [@QQ号] 转为真实 at 段
-	FileFallback  *bool `yaml:"file_fallback"`   // 私聊文件/图片无 url 时 get_file/get_image 兜底接收
-	GroupFileSave *bool `yaml:"group_file_save"` // 群文件(group_upload notice)自动保存
-	FileRecvHint  *bool `yaml:"file_recv_hint"`  // 收到文件时给 AI 追加 [收到文件] 提示
-	SilentDeny    *bool `yaml:"silent_deny"`     // 群内无权限命令静默(关闭则回复"无权限")
-	EnvInject     *bool `yaml:"env_inject"`      // 群上下文注入 [当前环境](群名/群号/时间)
-	GroupMeta     *bool `yaml:"group_meta"`      // 群 meta(自己身份/头衔/管理名单) + get_member_info 工具
-	MsgTimestamp  *bool `yaml:"msg_timestamp"`   // 独立的历史消息时间索引
+	Quote        *bool `yaml:"quote"`          // 引用消息注入 + view_message 工具
+	AtParse      *bool `yaml:"at_parse"`       // 收到的 [CQ:at] 解析为 [@昵称(QQ)]
+	AtSend       *bool `yaml:"at_send"`        // 回复中 [@QQ号] 转为真实 at 段
+	FileRecvHint *bool `yaml:"file_recv_hint"` // 收到文件时给 AI 追加 [收到文件] 提示
+	SilentDeny   *bool `yaml:"silent_deny"`    // 群内无权限命令静默(关闭则回复"无权限")
+	EnvInject    *bool `yaml:"env_inject"`     // 群上下文注入 [当前环境](群名/群号/时间)
+	GroupMeta    *bool `yaml:"group_meta"`     // 群 meta(自己身份/头衔/管理名单) + get_member_info 工具
+	MsgTimestamp *bool `yaml:"msg_timestamp"`  // 独立的历史消息时间索引
 }
 
 // FeatureOn 功能开关取值: nil 视为开启
@@ -87,6 +92,8 @@ type WebConfig struct {
 	Enabled     bool   `yaml:"enabled"`
 	Proxy       string `yaml:"proxy"`        // HTTP 代理(境内访问国外网站)
 	BrowserPath string `yaml:"browser_path"` // playwright 脚本路径
+	DesktopPath string `yaml:"desktop_path"` // 桌面截图脚本路径
+	Python      string `yaml:"python"`       // Python 解释器路径，空值自动查找
 }
 
 // PersonaConfig 人设系统配置
@@ -99,16 +106,20 @@ type PersonaConfig struct {
 
 // MoodConfig 心情/主动回复配置
 type MoodConfig struct {
-	Enabled             bool `yaml:"enabled"`                 // 心情系统开关
-	Proactive           bool `yaml:"proactive"`               // 主动回复开关
-	EveryN              int  `yaml:"every_n"`                 // 每N条群消息到达一次插话检查点(默认15)
-	RememberTool        bool `yaml:"remember_tool"`           // 是否给 AI 主动记忆工具
-	CooldownMin         int  `yaml:"cooldown_min_minutes"`    // 插话冷却最小分钟(默认5)
-	CooldownMax         int  `yaml:"cooldown_max_minutes"`    // 插话冷却最大分钟(默认15, 实际取随机区间)
-	CareCooldown        int  `yaml:"care_cooldown_minutes"`   // 情感关怀冷却分钟(默认2, 低落时更快再次安慰)
-	PunishEnabled       bool `yaml:"punish_enabled"`          // 心情驱动自主管理操作开关(心情极差时禁言/改昵称惹怒者, 免审批)
-	PunishMoodThreshold int  `yaml:"punish_mood_threshold"`   // 自主惩罚心情阈值(默认30, 值低于此或 angry 时触发)
-	PunishCooldownMin   int  `yaml:"punish_cooldown_minutes"` // 自主惩罚间隔分钟(默认30, 防反复惩罚)
+	Enabled              bool `yaml:"enabled"`                    // 心情系统开关
+	Proactive            bool `yaml:"proactive"`                  // 主动回复开关
+	EveryN               int  `yaml:"every_n"`                    // 既有心情自主管理检查间隔，聊天插话不再按条数触发
+	InterjectQuiet       int  `yaml:"interject_quiet_seconds"`    // 合并消息的安静窗口(默认6秒)
+	InterjectMaxWait     int  `yaml:"interject_max_wait_seconds"` // 持续聊天最多合并20秒再评估
+	InterjectTimeout     int  `yaml:"interject_timeout_seconds"`  // 单次判断和拟稿时限(默认45秒)
+	InterjectHourlyLimit int  `yaml:"interject_hourly_limit"`     // 每群每小时最多插话次数(默认6)
+	RememberTool         bool `yaml:"remember_tool"`              // 是否给 AI 主动记忆工具
+	CooldownMin          int  `yaml:"cooldown_min_minutes"`       // 插话冷却最小分钟(默认5)
+	CooldownMax          int  `yaml:"cooldown_max_minutes"`       // 插话冷却最大分钟(默认15, 实际取随机区间)
+	CareCooldown         int  `yaml:"care_cooldown_minutes"`      // 情感关怀冷却分钟(默认2, 低落时更快再次安慰)
+	PunishEnabled        bool `yaml:"punish_enabled"`             // 心情驱动自主管理操作开关(心情极差时禁言/改昵称惹怒者, 免审批)
+	PunishMoodThreshold  int  `yaml:"punish_mood_threshold"`      // 自主惩罚心情阈值(默认30, 值低于此或 angry 时触发)
+	PunishCooldownMin    int  `yaml:"punish_cooldown_minutes"`    // 自主惩罚间隔分钟(默认30, 防反复惩罚)
 }
 
 // MemoryConfig 记忆机制配置
@@ -122,18 +133,17 @@ type MemoryConfig struct {
 }
 
 type BotConfig struct {
-	Name                 string   `yaml:"name"`
-	MasterID             string   `yaml:"master_id"`
-	Prefix               string   `yaml:"prefix"`
-	AdminIDs             []string `yaml:"admin_ids"`
-	LongMessageForward   bool     `yaml:"long_message_forward"`   // 长消息用合并转发发送
-	LongMessageThreshold int      `yaml:"long_message_threshold"` // 长消息阈值(字符数)
+	Name     string   `yaml:"name"`
+	MasterID string   `yaml:"master_id"`
+	Prefix   string   `yaml:"prefix"`
+	AdminIDs []string `yaml:"admin_ids"`
 }
 
-type OneBotConfig struct {
-	WSURL  string `yaml:"ws_url"`
-	Token  string `yaml:"token"`
-	SelfID string `yaml:"self_id"`
+// QQBotConfig QQ 官方机器人开放平台的接入凭据
+type QQBotConfig struct {
+	AppID   string `yaml:"app_id"`  // 机器人 AppID
+	Secret  string `yaml:"secret"`  // 机器人 AppSecret
+	Sandbox bool   `yaml:"sandbox"` // 使用平台沙箱环境
 }
 
 type DataConfig struct {
@@ -145,7 +155,10 @@ type AIConfig struct {
 	BaseURL          string   `yaml:"base_url"`
 	APIKey           string   `yaml:"api_key"`
 	Model            string   `yaml:"model"`
-	ImageMode        string   `yaml:"image_mode"` // native=原图交给当前模型 / caption=独立模型转述
+	ReasoningEffort  string   `yaml:"reasoning_effort"` // 按提供商协议传递；空值不发送
+	ThinkingEnabled  *bool    `yaml:"thinking_enabled"` // nil省略；兼容thinking.type=enabled/disabled
+	CommandReview    string   `yaml:"command_review"`   // manual=人工审批 / ai=独立模型审核命令
+	ImageMode        string   `yaml:"image_mode"`       // native=原图交给当前模型 / caption=独立模型转述
 	SystemPrompt     string   `yaml:"system_prompt"`
 	MaxTokens        int      `yaml:"max_tokens"`
 	Temperature      float64  `yaml:"temperature"`
@@ -195,16 +208,25 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.AI.ImageMode != "native" && cfg.AI.ImageMode != "caption" {
 		return nil, fmt.Errorf("ai.image_mode 须为 native 或 caption")
 	}
+	if cfg.AI.CommandReview != "manual" && cfg.AI.CommandReview != "ai" {
+		return nil, fmt.Errorf("ai.command_review 须为 manual 或 ai")
+	}
 	abs, err := filepath.Abs(path)
 	if err == nil {
 		cfg.Data.Dir = absDir(filepath.Dir(abs), cfg.Data.Dir)
 		cfg.Skills.Dir = absDir(filepath.Dir(abs), cfg.Skills.Dir)
 		cfg.Plugin.Dir = absDir(filepath.Dir(abs), cfg.Plugin.Dir)
+		if cfg.Workspace.Dir != "" {
+			cfg.Workspace.Dir = absDir(filepath.Dir(abs), cfg.Workspace.Dir)
+		}
 	}
 	return cfg, nil
 }
 
 func (c *Config) applyDefaults() {
+	if c.AI.CommandReview == "" {
+		c.AI.CommandReview = "manual"
+	}
 	if c.AI.ImageMode == "" {
 		c.AI.ImageMode = "native"
 	}
@@ -225,9 +247,6 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Bot.Prefix == "" {
 		c.Bot.Prefix = "/"
-	}
-	if c.Bot.LongMessageThreshold <= 0 {
-		c.Bot.LongMessageThreshold = 200 // 群里约200汉字即霸屏, 超过转合并转发
 	}
 	if c.Data.Dir == "" {
 		c.Data.Dir = "data"

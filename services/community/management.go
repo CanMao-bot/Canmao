@@ -38,7 +38,7 @@ func (s *Service) management(ctx context.Context, ev *core.Event, text string) b
 		msg := "群娱服务已运行（无需AI模型）\n娱乐数据范围：" + s.scope(ev)
 		if ev.IsGroup() {
 			g, e := s.perm.GroupAI(ev.GroupID)
-			on := e == nil && g.Enabled && id(g.EnabledBy) == s.bot.Cfg.Bot.MasterID
+			on := e == nil && g.Enabled && g.EnabledBy == s.bot.Cfg.Bot.MasterID
 			msg += fmt.Sprintf("\n本群 bot：%v，AI：%v（仅主人用 /ai 开关和设置）", s.perm.BotEnabled(ev.GroupID), on)
 		}
 		s.bot.Reply(ev, msg)
@@ -61,15 +61,15 @@ func (s *Service) management(ctx context.Context, ev *core.Event, text string) b
 			return true
 		}
 		err = s.store.SelectGroup(ev.UserID, gid)
-		s.respond(ev, "当前管理群："+id(gid)+"；每次操作都会重新校验权限", err)
+		s.respond(ev, "当前管理群："+gid+"；每次操作都会重新校验权限", err)
 		return true
 	case "当前管理群":
 		if !ev.IsPrivate() {
-			s.bot.Reply(ev, "当前群："+id(ev.GroupID))
+			s.bot.Reply(ev, "当前群："+ev.GroupID)
 			return true
 		}
 		gid, err := s.targetGroup(ev)
-		s.respond(ev, "当前管理群："+id(gid), err)
+		s.respond(ev, "当前管理群："+gid, err)
 		return true
 	case "添加超管", "取消超管", "超管列表":
 		if !s.master(ev.UserID) {
@@ -77,7 +77,7 @@ func (s *Service) management(ctx context.Context, ev *core.Event, text string) b
 			return true
 		}
 		if cmd == "超管列表" {
-			ids, err := s.store.Roles(0)
+			ids, err := s.store.Roles("")
 			s.respond(ev, "数据库超管："+formatIDs(ids)+"\n配置中的管理员由配置管理；社区超管不具有系统命令审批权", err)
 			return true
 		}
@@ -90,7 +90,7 @@ func (s *Service) management(ctx context.Context, ev *core.Event, text string) b
 			if s.master(uid) {
 				err = errors.New("不能修改主人权限")
 			} else {
-				err = s.store.SetRole(0, uid, level, ev.UserID)
+				err = s.store.SetRole("", uid, level, ev.UserID)
 			}
 		}
 		s.respond(ev, "超管权限已更新", err)
@@ -102,10 +102,10 @@ func (s *Service) management(ctx context.Context, ev *core.Event, text string) b
 		}
 		uid, err := target(arg)
 		if err == nil {
-			if s.level(0, uid) >= 50 {
+			if s.level("", uid) >= 50 {
 				err = errors.New("不能屏蔽主人或全局管理员")
 			} else {
-				err = s.store.SetList(0, uid, "private", cmd == "私聊屏蔽", ev.UserID)
+				err = s.store.SetList("", uid, "private", cmd == "私聊屏蔽", ev.UserID)
 			}
 		}
 		s.respond(ev, "私聊屏蔽已更新", err)
@@ -115,7 +115,7 @@ func (s *Service) management(ctx context.Context, ev *core.Event, text string) b
 			s.deny(ev)
 			return true
 		}
-		s.showAudit(ev, 0)
+		s.showAudit(ev, "")
 		return true
 	}
 	// Global policy is deliberately owner-only; group authority never escalates it.
@@ -158,7 +158,7 @@ func (s *Service) management(ctx context.Context, ev *core.Event, text string) b
 		s.deny(ev)
 		return true
 	}
-	gid := int64(0)
+	gid := ""
 	var err error
 	if !global {
 		gid, err = s.targetGroup(ev)
@@ -230,9 +230,9 @@ func (s *Service) management(ctx context.Context, ev *core.Event, text string) b
 		if err == nil {
 			err = s.store.Audit(gid, ev.UserID, "bot", cmd)
 		}
-		s.respond(ev, cmd+"成功（群 "+id(gid)+"）", err)
+		s.respond(ev, cmd+"成功（群 "+gid+"）", err)
 	case "功能开关":
-		lines := []string{"功能开关（群 " + id(gid) + "，含全局默认值）"}
+		lines := []string{"功能开关（群 " + gid + "，含全局默认值）"}
 		for _, name := range featureOrder {
 			state := "关闭"
 			if s.enabled(gid, featureNames[name]) {
@@ -248,7 +248,7 @@ func (s *Service) management(ctx context.Context, ev *core.Event, text string) b
 			return true
 		}
 		err = s.store.ChangeSettings(gid, ev.UserID, func(g *data.Settings) error { g.Features[key] = cmd == "开启功能"; return nil })
-		s.respond(ev, "已更新群 "+id(gid)+" 的「"+arg+"」开关", err)
+		s.respond(ev, "已更新群 "+gid+" 的「"+arg+"」开关", err)
 	case "数据模式":
 		if arg == "" {
 			g, e := s.store.Settings(gid)
@@ -332,7 +332,7 @@ func (s *Service) management(ctx context.Context, ev *core.Event, text string) b
 	case "设置事件", "删除事件", "事件列表":
 		if cmd == "事件列表" {
 			g, e := s.store.Settings(gid)
-			lines := []string{"事件模板（群 " + id(gid) + "）"}
+			lines := []string{"事件模板（群 " + gid + "）"}
 			for _, k := range []string{"welcome", "leave", "admin", "card"} {
 				lines = append(lines, k+"："+g.Events[k])
 			}
@@ -380,7 +380,7 @@ func (s *Service) management(ctx context.Context, ev *core.Event, text string) b
 		copyEv := *ev
 		copyEv.DetailType = "group"
 		copyEv.GroupID = gid
-		msg, e := s.store.Change(s.scope(&copyEv), []int64{uid}, ev.UserID, "admin_coins", func(m map[int64]*data.Account) (string, error) {
+		msg, e := s.store.Change(s.scope(&copyEv), []string{uid}, ev.UserID, "admin_coins", func(m map[string]*data.Account) (string, error) {
 			a := m[uid]
 			if cmd == "扣除金币" {
 				if a.Coins < n {
@@ -390,7 +390,7 @@ func (s *Service) management(ctx context.Context, ev *core.Event, text string) b
 			} else {
 				a.Coins += n
 			}
-			return fmt.Sprintf("%s %d，目标 %d 余额 %d", cmd, n, uid, a.Coins), nil
+			return fmt.Sprintf("%s %d，目标 %s 余额 %d", cmd, n, uid, a.Coins), nil
 		})
 		s.respond(ev, msg, e)
 	case "警告", "查警告", "清空警告":
@@ -413,21 +413,21 @@ func (s *Service) management(ctx context.Context, ev *core.Event, text string) b
 		}
 		n, e := s.store.Warn(gid, uid, delta)
 		if e == nil && delta != 0 {
-			e = s.store.Audit(gid, ev.UserID, "warning", fmt.Sprintf("user=%d count=%d", uid, n))
+			e = s.store.Audit(gid, ev.UserID, "warning", fmt.Sprintf("user=%s count=%d", uid, n))
 		}
-		s.respond(ev, fmt.Sprintf("%d 本群警告：%d次", uid, n), e)
+		s.respond(ev, fmt.Sprintf("%s 本群警告：%d次", uid, n), e)
 	case "群审计":
 		s.showAudit(ev, gid)
 	}
 	return true
 }
-func formatIDs(ids []int64) string {
+func formatIDs(ids []string) string {
 	if len(ids) == 0 {
 		return "（空）"
 	}
 	v := make([]string, 0, len(ids))
 	for _, uid := range ids {
-		v = append(v, id(uid))
+		v = append(v, uid)
 	}
 	return strings.Join(v, "、")
 }
@@ -442,71 +442,36 @@ func listKind(v string) string {
 	}
 	return ""
 }
-func commandTarget(ev *core.Event, arg string) (int64, error) {
-	if at := ev.AtQQs(); len(at) == 1 && strings.TrimSpace(arg) == "" {
+func commandTarget(ev *core.Event, arg string) (string, error) {
+	if at := ev.AtIDs(); len(at) == 1 && strings.TrimSpace(arg) == "" {
 		return at[0], nil
 	}
 	return target(arg)
 }
-func (s *Service) selfID(ev *core.Event) int64 {
-	if ev.SelfID > 0 {
-		return ev.SelfID
-	}
-	n, _ := strconv.ParseInt(s.bot.Cfg.OneBot.SelfID, 10, 64)
-	return n
+func (s *Service) selfID(ev *core.Event) string {
+	return ev.SelfID
 }
-func (s *Service) showAudit(ev *core.Event, gid int64) {
+func (s *Service) showAudit(ev *core.Event, gid string) {
 	list, err := s.store.Audits(gid)
-	lines := []string{"最近20条审计（群 " + id(gid) + "）"}
+	lines := []string{"最近20条审计（群 " + gid + "）"}
 	for _, a := range list {
-		lines = append(lines, fmt.Sprintf("%s %d %s %s", time.Unix(a.At, 0).In(s.loc).Format("01-02 15:04"), a.Actor, a.Action, a.Detail))
+		lines = append(lines, fmt.Sprintf("%s %s %s %s", time.Unix(a.At, 0).In(s.loc).Format("01-02 15:04"), a.Actor, a.Action, a.Detail))
 	}
 	s.respond(ev, strings.Join(lines, "\n"), err)
 }
+
+// groupList 说明平台的能力边界: 官方平台不提供机器人所在群的列表,
+// 管理群需要通过「选择管理群 群标识」指定。
 func (s *Service) groupList(ev *core.Event) {
 	if !ev.IsPrivate() {
-		s.bot.Reply(ev, "请在私聊查询管理群列表")
+		s.bot.Reply(ev, "请在私聊查询管理群")
 		return
 	}
-	okClaim, claimErr := s.store.Claim(fmt.Sprintf("grouplist:%d:%d", ev.UserID, s.now().Unix()/60), s.now())
-	if claimErr != nil || !okClaim {
-		s.bot.Reply(ev, "群列表每分钟最多查询一次")
-		return
+	msg := "平台不提供机器人所在群的列表。请用「选择管理群 群标识」指定要管理的群。"
+	if gid, err := s.store.Selected(ev.UserID); err == nil && gid != "" {
+		msg += "\n当前管理群：" + gid
 	}
-	c, ok := s.bot.Sender.(groupDirectory)
-	if !ok {
-		s.bot.Reply(ev, "当前连接不支持群列表")
-		return
-	}
-	groups, err := c.GetGroupList()
-	if err != nil {
-		s.respond(ev, "", err)
-		return
-	}
-	lines := []string{"可管理群（最多100项）"}
-	global := s.level(0, ev.UserID) >= 50
-	count := 0
-	for i, g := range groups {
-		if i >= 100 {
-			break
-		}
-		gid := number(g["group_id"])
-		if gid <= 0 {
-			continue
-		}
-		if !global && s.level(gid, ev.UserID) < 30 {
-			continue
-		}
-		lines = append(lines, fmt.Sprintf("%d %v", gid, g["group_name"]))
-		count++
-		if count >= 100 {
-			break
-		}
-	}
-	if count == 0 {
-		lines = append(lines, "暂无可管理群")
-	}
-	s.plain(ev, strings.Join(lines, "\n"))
+	s.bot.Reply(ev, msg)
 }
 func number(v any) int64 {
 	switch n := v.(type) {
@@ -523,7 +488,7 @@ func number(v any) int64 {
 	return 0
 }
 
-func (s *Service) rules(ev *core.Event, gid int64, cmd, arg string) {
+func (s *Service) rules(ev *core.Event, gid string, cmd, arg string) {
 	keyword := strings.Contains(cmd, "关键词")
 	isAdd := strings.HasPrefix(cmd, "添加")
 	isDelete := strings.HasPrefix(cmd, "删除")

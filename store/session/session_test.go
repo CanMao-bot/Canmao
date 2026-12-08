@@ -20,44 +20,44 @@ func newStore(t *testing.T) *Store {
 
 func TestScopeIsolationAndInvalidLegacyPointer(t *testing.T) {
 	s := newStore(t)
-	victim, err := s.Create("private", 0, 3, "private")
+	victim, err := s.Create("private", "", "3", "private")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Switch("private", 0, 4, victim.ID); !errors.Is(err, ErrNotOwned) {
+	if err = s.Switch("private", "", "4", victim.ID); !errors.Is(err, ErrNotOwned) {
 		t.Fatalf("跨用户切换: %v", err)
 	}
-	if _, err = s.GetScoped(victim.ID, "group", 7, 0); !errors.Is(err, ErrNotOwned) {
+	if _, err = s.GetScoped(victim.ID, "group", "7", ""); !errors.Is(err, ErrNotOwned) {
 		t.Fatal(err)
 	}
-	if err = s.DeleteScoped(victim.ID, "private", 0, 4); !errors.Is(err, ErrNotOwned) {
+	if err = s.DeleteScoped(victim.ID, "private", "", "4"); !errors.Is(err, ErrNotOwned) {
 		t.Fatal(err)
 	}
 	if _, err = s.db.Exec(`INSERT INTO session_state(scope,group_id,user_id,current_id) VALUES('private',0,4,?)`, victim.ID); err != nil {
 		t.Fatal(err)
 	}
-	current, err := s.GetCurrent("private", 0, 4, "")
+	current, err := s.GetCurrent("private", "", "4", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if current.ID == victim.ID || !current.BelongsTo("private", 0, 4) {
+	if current.ID == victim.ID || !current.BelongsTo("private", "", "4") {
 		t.Fatal("旧非法指针必须隔离")
 	}
-	group, err := s.Create("group", 7, 0, "")
+	group, err := s.Create("group", "7", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Switch("group", 7, 0, group.ID); err != nil {
+	if err = s.Switch("group", "7", "", group.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Switch("group", 8, 0, group.ID); !errors.Is(err, ErrNotOwned) {
+	if err = s.Switch("group", "8", "", group.ID); !errors.Is(err, ErrNotOwned) {
 		t.Fatal("跨群切换必须失败")
 	}
 }
 
 func TestCommitContextIsAtomicAndRejectsStaleSnapshot(t *testing.T) {
 	s := newStore(t)
-	ses, _ := s.Create("private", 0, 3, "")
+	ses, _ := s.Create("private", "", "3", "")
 	if err := s.Append(ses.ID, []Message{{Role: "user", Content: "old"}}, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestRunAndStepSurviveReopenWithoutReexecution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ses, _ := s.Create("private", 0, 3, "")
+	ses, _ := s.Create("private", "", "3", "")
 	run, duplicate, err := s.BeginRun(ses.ID, "request", "input")
 	if err != nil || duplicate {
 		t.Fatal(err)

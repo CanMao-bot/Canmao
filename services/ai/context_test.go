@@ -42,7 +42,7 @@ func TestSessionStoreLifecycle(t *testing.T) {
 	defer st.Close()
 
 	// 首次获取自动创建
-	s1, err := st.GetCurrent("private", 0, 10001, "会话A")
+	s1, err := st.GetCurrent("private", "", "10001", "会话A")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +52,7 @@ func TestSessionStoreLifecycle(t *testing.T) {
 
 	// 追加
 	st.Append(s1.ID, []session.Message{{Role: "user", Content: "hi"}}, 10)
-	s2, _ := st.GetCurrent("private", 0, 10001, "")
+	s2, _ := st.GetCurrent("private", "", "10001", "")
 	if s2.ID != s1.ID {
 		t.Fatal("GetCurrent 应返回同一会话")
 	}
@@ -61,17 +61,17 @@ func TestSessionStoreLifecycle(t *testing.T) {
 	}
 
 	// 新建会话并切换
-	s3, err := st.Create("private", 0, 10001, "会话B")
+	s3, err := st.Create("private", "", "10001", "会话B")
 	if err != nil {
 		t.Fatal(err)
 	}
-	cur, _ := st.GetCurrent("private", 0, 10001, "")
+	cur, _ := st.GetCurrent("private", "", "10001", "")
 	if cur.ID != s3.ID {
 		t.Fatalf("当前会话应为新会话 %d, got %d", s3.ID, cur.ID)
 	}
 
 	// 列表
-	list, _ := st.List("private", 0, 10001)
+	list, _ := st.List("private", "", "10001")
 	if len(list) != 2 {
 		t.Fatalf("会话数 = %d, want 2", len(list))
 	}

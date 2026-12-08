@@ -21,13 +21,15 @@ type Param struct {
 	Enum        []string
 }
 
+// Event 交给插件的事件。群、用户与消息的标识都是平台给出的不透明字符串(openid),
+// 不是 QQ 号, 只能原样回传给平台, 不能做数值运算。
 type Event struct {
 	Type       string
 	DetailType string
-	GroupID    int64
-	UserID     int64
-	SelfID     int64
-	MessageID  int64
+	GroupID    string
+	UserID     string
+	SelfID     string
+	MessageID  string
 	RawMessage string
 	Message    string
 	IsGroup    bool
@@ -38,28 +40,23 @@ type Handler func(ctx context.Context, ev *Event) (reply string, handled bool)
 
 // Sender 插件可用的发送能力
 type Sender interface {
-	SendGroupMsg(groupID int64, text string) error
-	SendPrivateMsg(userID int64, text string) error
+	SendGroupMsg(groupID string, text string) error
+	SendPrivateMsg(userID string, text string) error
 }
 
-// GroupAdmin 群管理能力(主程序桥接到 OneBot API)
+// GroupAdmin 群管理能力(主程序桥接到 QQ 官方平台接口)。
+// 平台未向机器人开放的能力(群名片、群名称、公告、设置群管理、退群、全体禁言)不在此列。
 type GroupAdmin interface {
-	SetGroupBan(groupID, userID int64, duration int) error
-	SetGroupWholeBan(groupID int64, enable bool) error
-	SetGroupKick(groupID, userID int64, rejectAddRequest bool) error
-	SetGroupAdmin(groupID, userID int64, enable bool) error
-	SetGroupCard(groupID, userID int64, card string) error
-	SetGroupName(groupID int64, name string) error
-	SetGroupLeave(groupID int64, isDismiss bool) error
-	SendGroupNotice(groupID int64, content string) error
-	GetGroupMemberList(groupID int64) ([]map[string]interface{}, error)
-	GetGroupMemberInfo(groupID, userID int64) (map[string]interface{}, error)
+	SetGroupBan(groupID, userID string, duration int) error
+	SetGroupKick(groupID, userID string) error
+	GetGroupMemberList(groupID string) ([]map[string]interface{}, error)
+	GetGroupMemberInfo(groupID, userID string) (map[string]interface{}, error)
 }
 
 // Perm 权限查询能力(供插件做授权判断)
 type Perm interface {
-	IsMaster(userID int64) bool
-	IsGroupAdmin(groupID, userID int64) bool
+	IsMaster(userID string) bool
+	IsGroupAdmin(groupID, userID string) bool
 }
 
 // Capabilities 插件在 Init 时可获取的完整能力集合

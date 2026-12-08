@@ -12,27 +12,27 @@ func TestLegacyAIFlagRequiresNewOwnerAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if _, err = s.db.Exec(`INSERT INTO groups(group_id,ai_enabled,bot_enabled) VALUES(10,1,1)`); err != nil {
+	if _, err = s.db.Exec(`INSERT INTO groups(group_id,ai_enabled,bot_enabled) VALUES('10',1,1)`); err != nil {
 		t.Fatal(err)
 	}
-	if s.GroupEnabled(10) {
+	if s.GroupEnabled("10") {
 		t.Fatal("legacy AI flag automatically trusted")
 	}
-	if !s.BotEnabled(10) {
+	if !s.BotEnabled("10") {
 		t.Fatal("bot setting changed")
 	}
 	on := true
-	if err = s.ConfigureGroupAI(10, 2, 1, GroupAIPatch{Enabled: &on}); err == nil {
+	if err = s.ConfigureGroupAI("10", "2", "1", GroupAIPatch{Enabled: &on}); err == nil {
 		t.Fatal("nonowner configured AI")
 	}
-	if s.GroupEnabled(10) {
+	if s.GroupEnabled("10") {
 		t.Fatal("unauthorized update committed")
 	}
-	if err = s.ConfigureGroupAI(10, 1, 1, GroupAIPatch{Enabled: &on}); err != nil {
+	if err = s.ConfigureGroupAI("10", "1", "1", GroupAIPatch{Enabled: &on}); err != nil {
 		t.Fatal(err)
 	}
-	g, err := s.GroupAI(10)
-	if err != nil || !g.Enabled || g.EnabledBy != 1 {
+	g, err := s.GroupAI("10")
+	if err != nil || !g.Enabled || g.EnabledBy != "1" {
 		t.Fatal(g, err)
 	}
 }
@@ -44,7 +44,7 @@ func TestGroupAISettingsPersistAndRemainIsolated(t *testing.T) {
 	}
 	on := true
 	p := 0.25
-	if err = s.ConfigureGroupAI(10, 1, 1, GroupAIPatch{Enabled: &on, MentionOnly: &on, ReplyProbability: &p}); err != nil {
+	if err = s.ConfigureGroupAI("10", "1", "1", GroupAIPatch{Enabled: &on, MentionOnly: &on, ReplyProbability: &p}); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
@@ -53,18 +53,18 @@ func TestGroupAISettingsPersistAndRemainIsolated(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	g, err := s.GroupAI(10)
+	g, err := s.GroupAI("10")
 	if err != nil || !g.Enabled || g.MentionOnly == nil || !*g.MentionOnly || g.ReplyProbability == nil || *g.ReplyProbability != p {
 		t.Fatal(g, err)
 	}
-	other, _ := s.GroupAI(20)
+	other, _ := s.GroupAI("20")
 	if other.Enabled || other.MentionOnly != nil || other.ReplyProbability != nil {
 		t.Fatal("cross-group settings leaked")
 	}
-	if err = s.ConfigureGroupAI(10, 1, 1, GroupAIPatch{ResetTriggers: true}); err != nil {
+	if err = s.ConfigureGroupAI("10", "1", "1", GroupAIPatch{ResetTriggers: true}); err != nil {
 		t.Fatal(err)
 	}
-	g, _ = s.GroupAI(10)
+	g, _ = s.GroupAI("10")
 	if !g.Enabled || g.MentionOnly != nil || g.ReplyProbability != nil {
 		t.Fatal("reset changed enable state", g)
 	}
@@ -80,7 +80,7 @@ func TestGroupAIProbabilityValidationAndConcurrentPatch(t *testing.T) {
 	}
 	defer s.Close()
 	for _, p := range []float64{-1, 1.1, math.NaN(), math.Inf(1)} {
-		if err = s.ConfigureGroupAI(10, 1, 1, GroupAIPatch{ReplyProbability: &p}); err == nil {
+		if err = s.ConfigureGroupAI("10", "1", "1", GroupAIPatch{ReplyProbability: &p}); err == nil {
 			t.Fatal("invalid probability accepted", p)
 		}
 	}
@@ -91,13 +91,13 @@ func TestGroupAIProbabilityValidationAndConcurrentPatch(t *testing.T) {
 		wg.Add(1)
 		go func(patch GroupAIPatch) {
 			defer wg.Done()
-			if err := s.ConfigureGroupAI(10, 1, 1, patch); err != nil {
+			if err := s.ConfigureGroupAI("10", "1", "1", patch); err != nil {
 				t.Error(err)
 			}
 		}(patch)
 	}
 	wg.Wait()
-	g, err := s.GroupAI(10)
+	g, err := s.GroupAI("10")
 	if err != nil || !g.Enabled || g.MentionOnly == nil || g.ReplyProbability == nil {
 		t.Fatal("concurrent patch lost state", g, err)
 	}

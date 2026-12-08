@@ -24,6 +24,7 @@ import (
 	"gobot/services/shell"
 	"gobot/services/skill"
 	"gobot/services/web"
+	"gobot/services/workspace"
 	"gobot/store/allow"
 	communitystore "gobot/store/community"
 	"gobot/store/group"
@@ -34,6 +35,7 @@ import (
 	"gobot/store/provider"
 	schedstore "gobot/store/sched"
 	"gobot/store/session"
+	workspacestore "gobot/store/workspace"
 )
 
 func main() {
@@ -64,25 +66,33 @@ func main() {
 	}
 	defer allowStore.Close()
 
-	// 核心 + 适配层
+	// 核心 + 适配层(QQ 官方机器人开放平台)
 	bot := core.NewBot(cfg)
-	ws := adapter.NewOneBot(cfg.OneBot.WSURL, cfg.OneBot.Token)
-	bot.SetSender(ws)
+	qq, err := adapter.New(adapter.Config{AppID: cfg.QQBot.AppID, Secret: cfg.QQBot.Secret, Sandbox: cfg.QQBot.Sandbox})
+	if err != nil {
+		log.Fatalf("QQ 机器人配置无效: %v", err)
+	}
+	if err := qq.Verify(); err != nil {
+		log.Fatalf("连接 QQ 官方平台失败: %v", err)
+	}
+	bot.SetSender(qq)
 
 	// 事件分发
-	ws.SetEventHandler(func(ev *core.Event) {
+	qq.SetEventHandler(func(ev *core.Event) {
 		if ev == nil {
-			log.Println("[adapter] WS 断开")
 			return
 		}
-		// Private commands may contain provider credentials; never log message bodies.
-		log.Printf("[event] type=%s detail=%s notice=%s user=%d group=%d message=%d", ev.Type, ev.DetailType, ev.NoticeType, ev.UserID, ev.GroupID, ev.MessageID)
+		// Private commands may contain provider credentials; never log message bodies
+		// or account identifiers.
+		log.Printf("[event] type=%s detail=%s notice=%s request=%s", ev.Type, ev.DetailType, ev.NoticeType, ev.RequestType)
 		bot.Dispatch(ev)
 	})
-
-	if err := ws.Connect(); err != nil {
-		log.Fatalf("连接 OneBot 失败: %v", err)
-	}
+	// 事件连接在后台维持, 中断后由适配层自动重连。
+	go func() {
+		if err := qq.Start(ctx); err != nil {
+			log.Printf("[adapter] 事件连接停止: %v", err)
+		}
+	}()
 
 	// 加载 Skills
 	skills, err := skill.LoadAll(cfg.Skills.Dir)
@@ -93,6 +103,23 @@ func main() {
 
 	// AI 服务
 	aiSvc := ai.New(cfg, permStore, sessStore, allowStore, bot)
+	var workspaces *workspacestore.Store
+	if core.FeatureOn(cfg.Workspace.Enabled) {
+		dir := cfg.Workspace.Dir
+		if dir == "" {
+			dir = filepath.Join(cfg.Data.Dir, "workspaces")
+		}
+		workspaces, err = workspacestore.New(dir)
+		if err != nil {
+			log.Fatalf("初始化工作区失败: %v", err)
+		}
+		defer workspaces.Close()
+		aiSvc.SetWorkspaces(workspaces)
+		for _, tool := range workspace.New(workspaces, cfg.Workspace.RGBinary, cfg.AI.ToolResultMax).Tools() {
+			aiSvc.AddTool(tool)
+		}
+		log.Printf("[workspace] 工作区已启用（每群独立、私聊按用户隔离）")
+	}
 	// Provider 持久化存储
 	provStore, err := provider.New(cfg.Data.Dir)
 	if err != nil {
@@ -136,11 +163,6 @@ func main() {
 			log.Printf("[mood] 初始化心情存储失败: %v", err)
 		} else {
 			moodMgr := ai.NewMoodManager(moodStore, bot, cfg.Mood.EveryN)
-			moodMgr.SetCooldown(
-				time.Duration(cfg.Mood.CooldownMin)*time.Minute,
-				time.Duration(cfg.Mood.CooldownMax)*time.Minute,
-				time.Duration(cfg.Mood.CareCooldown)*time.Minute,
-			)
 			moodMgr.SetPunish(
 				cfg.Mood.PunishEnabled,
 				cfg.Mood.PunishMoodThreshold,
@@ -171,19 +193,22 @@ func main() {
 		webSvc := web.New(web.Config{
 			Proxy:   cfg.Web.Proxy,
 			Timeout: 30,
+			Python:  cfg.Web.Python,
 		})
+		webSvc.SetImageHandler(aiSvc.SaveToolImage)
 		aiSvc.AddTool(webSvc.NewSearchTool())
 		aiSvc.AddTool(webSvc.NewFetchTool())
 		browserPath := cfg.Web.BrowserPath
 		if browserPath == "" {
 			browserPath = filepath.Join(cwd(), "scripts/browser.py")
 		}
-		if fileExists(browserPath) {
-			aiSvc.AddTool(webSvc.NewBrowserTool(browserPath))
-		} else {
-			log.Printf("[web] 未找到浏览器脚本 %s, 跳过 browser 工具", browserPath)
+		desktopPath := cfg.Web.DesktopPath
+		if desktopPath == "" {
+			desktopPath = filepath.Join(cwd(), "scripts/desktop.py")
 		}
-		log.Printf("[web] Web 能力已启用 (search/fetch/browser)")
+		aiSvc.AddTool(webSvc.NewBrowserTool(browserPath))
+		aiSvc.AddTool(webSvc.NewDesktopScreenshotTool(desktopPath))
+		log.Printf("[web] Web 与截图能力已启用 (search/fetch/browser/desktop_screenshot)")
 	}
 
 	// Community policy precedes file/plugin/AI services and their control paths.
@@ -259,7 +284,14 @@ func main() {
 	}()
 
 	// 文件管理服务 (自动保存收到的图片/文件, 提供上传能力)
-	fileMgr := file.New(cfg.Data.Dir, bot, ws, permStore, cfg.Data.FileRetentionDays)
+	fileMgr := file.New(cfg.Data.Dir, bot, qq, permStore, cfg.Data.FileRetentionDays)
+	if workspaces != nil {
+		count, err := fileMgr.SetWorkspaces(workspaces)
+		if err != nil {
+			log.Fatalf("归档现有文件到工作区失败: %v", err)
+		}
+		log.Printf("[workspace] 已归档 %d 个缓存文件", count)
+	}
 	aiSvc.SetFileSaver(fileMgr.SaveMedia)
 	bot.RegisterService(fileMgr)
 
@@ -284,8 +316,8 @@ func main() {
 	}
 	log.Printf("[file] 注册 %d 个文件工具", len(fileMgr.Tools()))
 
-	// 系统命令工具 (run_command, 需人工审批)
-	aiSvc.AddTool(shell.NewShellTool())
+	// 系统命令工具 (run_command, 按 ai.command_review 进行 AI 审核或人工审批)
+	aiSvc.AddTool(shell.NewShellToolWithWorkspace(workspaces))
 	log.Printf("[shell] 注册系统命令工具 run_command")
 
 	// 加载 .so 插件
@@ -294,7 +326,7 @@ func main() {
 	if err != nil {
 		log.Printf("[plugin] 警告: %v", err)
 	}
-	ps := plugin.NewService(plugs, aiSvc, bot, cfg, ws, permStore)
+	ps := plugin.NewService(plugs, aiSvc, bot, cfg, qq, permStore)
 	ps.SetLoader(pluginMgr, cfg.Plugin.Dir)
 	bot.RegisterService(ps)
 	// 插件目录热加载监听(.so 变动自动重载)
@@ -328,7 +360,6 @@ func main() {
 	if acpClient != nil {
 		acpClient.Close()
 	}
-	ws.Close()
 	cancel()
 }
 

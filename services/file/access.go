@@ -5,37 +5,28 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 
 	"gobot/core"
+	"gobot/store/workspace"
 )
 
 func (m *Manager) isOwner(ev *core.Event) bool {
-	return ev != nil && ev.UserID > 0 && m.bot.Cfg.Bot.MasterID == strconv.FormatInt(ev.UserID, 10)
+	return ev != nil && ev.UserID != "" && m.bot.Cfg.Bot.MasterID == ev.UserID
 }
 
-func validSource(source string) bool {
-	for _, prefix := range []string{"private_", "group_"} {
-		if strings.HasPrefix(source, prefix) {
-			n, err := strconv.ParseInt(strings.TrimPrefix(source, prefix), 10, 64)
-			return err == nil && n > 0
-		}
-	}
-	return false
-}
+func validSource(source string) bool { return workspace.ValidScope(source) }
 
 func (m *Manager) scopeRoot(ev *core.Event) (string, error) {
-	if ev == nil || ev.UserID <= 0 {
+	if ev == nil || ev.UserID == "" {
 		return "", fmt.Errorf("缺少文件访问身份")
 	}
 	return filepath.Abs(filepath.Join(m.dir, sourceOf(ev)))
 }
 
-// SaveMedia 保存生成的媒体并登记来源，返回可供 OneBot 发送的绝对路径。
+// SaveMedia 保存生成的媒体并登记来源, 返回可交给适配层上传的绝对路径。
 func (m *Manager) SaveMedia(ctx context.Context, name string, data []byte) (string, error) {
 	ev := core.EventFrom(ctx)
-	if ev == nil || ev.UserID <= 0 || !validSource(sourceOf(ev)) {
+	if ev == nil || sourceOf(ev) == "" {
 		return "", fmt.Errorf("缺少文件保存身份")
 	}
 	name, err := m.saveData(data, name, sourceOf(ev))
@@ -98,6 +89,11 @@ func (m *Manager) listFor(ev *core.Event) []FileItem {
 }
 
 func (m *Manager) resolveFor(ctx context.Context, ref string) (string, error) {
+	if m.workspaces != nil {
+		if path, err := m.workspaces.ResolveFile(ctx, ref); err == nil {
+			return path, nil
+		}
+	}
 	ev := core.EventFrom(ctx)
 	if m.isOwner(ev) {
 		return m.ResolvePath(ref)

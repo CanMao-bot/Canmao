@@ -4,112 +4,105 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"regexp"
-	"strconv"
-	"strings"
 	"time"
 
 	"gobot/core"
 )
 
-// cqAtRe 匹配消息文本中的 [CQ:at,qq=xxx]
-var cqAtRe = regexp.MustCompile(`\[CQ:at,qq=(\d+|all)\]`)
-
 // quoteTextMaxLen 注入上下文的引用文本最大长度
 const quoteTextMaxLen = 500
 
-// registerViewMessageTool 注册按消息ID查看消息内容的工具
+// registerViewMessageTool 注册按消息ID查看近期消息内容的工具。
+// 平台不提供按 ID 取消息的接口, 只能查看机器人收到或发送过且仍在缓存中的消息。
 func (s *Service) registerViewMessageTool() {
-	t := NewTool("view_message", "按消息ID查看一条消息(引用/历史消息)的详细内容, 返回发送者和文本(图片记为[图片])。当用户提到某条消息、需要查看引用或历史消息内容时使用。",
+	t := NewTool("view_message", "按消息ID查看一条近期消息(引用消息或聊天记录中的消息)的内容, 返回发送者和文本(图片记为[图片])。只能查看机器人收到或发送过、仍在缓存中的消息。",
 		map[string]*ToolParam{
-			"message_id": {Type: "integer", Description: "消息ID"},
+			"message_id": {Type: "string", Description: "消息ID"},
 		}, []string{"message_id"},
 		func(ctx context.Context, args map[string]interface{}) (string, error) {
-			id, _ := args["message_id"].(float64)
-			if id <= 0 {
+			id := strArg(args, "message_id")
+			if id == "" {
 				return "错误: 请提供有效的 message_id", nil
 			}
-			info, err := s.bot.GetMessage(int64(id))
+			info, err := s.bot.GetMessage(id)
 			if err != nil {
 				return "获取消息失败: " + err.Error(), nil
 			}
 			name := info.Nickname
 			if name == "" {
-				name = int64ToStr(info.UserID)
+				name = info.UserID
 			}
 			when := time.Unix(info.Time, 0).Format("2006-01-02 15:04:05")
-			return fmt.Sprintf("%s(%d) 于 %s: %s", name, info.UserID, when, segmentsText(info.Message)), nil
+			return fmt.Sprintf("%s(%s) 于 %s: %s", name, info.UserID, when, segmentsText(info.Message)), nil
 		})
 	t.Risk = RiskLow
 	s.tools = append(s.tools, t)
 }
 
-// segmentsText 提取消息段可读文本(text 拼接, 图片记为 [图片], 其它段忽略)
+// segmentsText 提取消息段可读文本(text 拼接, 媒体记为对应标记)
 func segmentsText(segs []core.Segment) string {
-	var b strings.Builder
+	out := ""
 	for _, seg := range segs {
 		switch seg.Type {
 		case "text":
-			if t, ok := seg.Data["text"].(string); ok {
-				b.WriteString(t)
+			out += segmentText(seg)
+		case "at":
+			if name, _ := seg.Data["name"].(string); name != "" {
+				out += "@" + name
 			}
 		case "image":
-			b.WriteString("[图片]")
+			out += "[图片]"
+		case "record":
+			out += "[语音]"
+		case "video":
+			out += "[视频]"
+		case "file":
+			name, _ := seg.Data["name"].(string)
+			out += "[文件:" + name + "]"
 		}
 	}
-	return b.String()
+	return out
 }
 
-// fetchQuote 拉取被引用消息，返回展示文本和图片 data URI，供当前模型直接识图。
-func (s *Service) fetchQuote(replyID int64) (string, []string) {
+func segmentText(seg core.Segment) string {
+	text, _ := seg.Data["text"].(string)
+	return text
+}
+
+// fetchQuote 返回被引用消息的展示文本和图片 data URI, 供当前模型直接识图。
+func (s *Service) fetchQuote(replyID string) (string, []string) {
 	info, err := s.bot.GetMessage(replyID)
 	if err != nil {
 		log.Printf("[ai] 获取引用消息失败: %v", err)
 		return "", nil
 	}
 	text := segmentsText(info.Message)
+	if info.RawMessage != "" {
+		text = info.RawMessage
+	}
 	if r := []rune(text); len(r) > quoteTextMaxLen {
 		text = string(r[:quoteTextMaxLen]) + "..."
 	}
 	name := info.Nickname
 	if name == "" {
-		name = int64ToStr(info.UserID)
+		name = info.UserID
 	}
 	imgs := extractImageDataURLs(&core.Event{Message: info.Message})
-	return fmt.Sprintf("[引用消息] %s(%d): %s", name, info.UserID, text), imgs
+	return fmt.Sprintf("[引用消息] %s(%s): %s", name, info.UserID, text), imgs
 }
 
-// resolveAtMentions 把群消息中的 [CQ:at,qq=xxx] 解析为可读的 [@昵称(xxx)]
-func (s *Service) resolveAtMentions(ev *core.Event, text string) string {
-	if !cqAtRe.MatchString(text) {
-		return text
-	}
-	return cqAtRe.ReplaceAllStringFunc(text, func(m string) string {
-		qq := cqAtRe.FindStringSubmatch(m)[1]
-		if qq == "all" {
-			return "[@全体成员]"
-		}
-		uid, _ := strconv.ParseInt(qq, 10, 64)
-		return fmt.Sprintf("[@%s(%d)]", s.memberName(ev.GroupID, uid), uid)
-	})
-}
-
-// memberName 获取群成员显示名(群名片优先, 其次昵称, 失败用 QQ 号)
-func (s *Service) memberName(groupID, userID int64) string {
-	fallback := strconv.FormatInt(userID, 10)
+// memberName 获取群成员显示名; 平台未提供时退化为成员标识。
+func (s *Service) memberName(groupID, userID string) string {
 	gac, ok := s.bot.Sender.(core.GroupAdminClient)
 	if !ok {
-		return fallback
+		return userID
 	}
 	info, err := gac.GetGroupMemberInfo(groupID, userID)
 	if err != nil {
-		return fallback
-	}
-	if card, _ := info["card"].(string); card != "" {
-		return card
+		return userID
 	}
 	if nick, _ := info["nickname"].(string); nick != "" {
 		return nick
 	}
-	return fallback
+	return userID
 }

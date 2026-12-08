@@ -2,7 +2,6 @@ package community
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
 	"gobot/core"
@@ -18,7 +17,7 @@ func (s *Service) privateManagement(ev *core.Event, cmd, arg string) bool {
 		return true
 	}
 	if cmd == "私聊转发状态" {
-		g, err := s.store.Settings(0)
+		g, err := s.store.Settings("")
 		s.respond(ev, fmt.Sprintf("私聊转发：%v（默认关闭，仅转发未被命令处理的文本）", g.PrivateRelay), err)
 		return true
 	}
@@ -29,7 +28,7 @@ func (s *Service) privateManagement(ev *core.Event, cmd, arg string) bool {
 			s.bot.Reply(ev, "用法：回复私聊 QQ 内容（1至1000字）")
 			return true
 		}
-		allowed, err := s.store.Listed(0, uid, "contact")
+		allowed, err := s.store.Listed("", uid, "contact")
 		if err != nil || !allowed {
 			s.bot.Reply(ev, "只能回复已转发给主人的私聊联系人")
 			return true
@@ -40,13 +39,13 @@ func (s *Service) privateManagement(ev *core.Event, cmd, arg string) bool {
 			s.bot.Reply(ev, "该联系人已被屏蔽")
 			return true
 		}
-		if err = s.store.Audit(0, ev.UserID, "private_reply_requested", id(uid)); err == nil {
+		if err = s.store.Audit("", ev.UserID, "private_reply_requested", uid); err == nil {
 			err = s.bot.Sender.SendPrivateMsg(uid, []core.Segment{core.TextSegment(body)})
 		}
 		s.respond(ev, "私聊回复已发送", err)
 		return true
 	}
-	err := s.store.ChangeSettings(0, ev.UserID, func(g *data.Settings) error { g.PrivateRelay = cmd == "开启私聊转发"; return nil })
+	err := s.store.ChangeSettings("", ev.UserID, func(g *data.Settings) error { g.PrivateRelay = cmd == "开启私聊转发"; return nil })
 	s.respond(ev, "已更新私聊转发开关", err)
 	return true
 }
@@ -54,7 +53,7 @@ func (s *Service) relayPrivate(ev *core.Event, text string) {
 	if !ev.IsPrivate() || s.master(ev.UserID) || text == "" || strings.HasPrefix(text, "/") {
 		return
 	}
-	g, err := s.store.Settings(0)
+	g, err := s.store.Settings("")
 	if err != nil || !g.PrivateRelay {
 		return
 	}
@@ -65,18 +64,18 @@ func (s *Service) relayPrivate(ev *core.Event, text string) {
 		}
 	}
 	// One forwarded message per user per minute; no attachment URLs or CQ execution.
-	ok, err := s.store.Claim(fmt.Sprintf("relay:%d:%d", ev.UserID, s.now().Unix()/60), s.now())
+	ok, err := s.store.Claim(fmt.Sprintf("relay:%s:%d", ev.UserID, s.now().Unix()/60), s.now())
 	if err != nil || !ok {
 		return
 	}
-	owner, err := strconv.ParseInt(s.bot.Cfg.Bot.MasterID, 10, 64)
-	if err != nil || owner <= 0 {
+	owner := s.bot.Cfg.Bot.MasterID
+	if owner == "" {
 		return
 	}
 	if len([]rune(text)) > 1000 {
 		text = string([]rune(text)[:1000]) + "…"
 	}
-	if err = s.bot.Sender.SendPrivateMsg(owner, []core.Segment{core.TextSegment("私聊转发 · 来自 " + id(ev.UserID) + "\n" + text + "\n回复：回复私聊 " + id(ev.UserID) + " 内容")}); err == nil {
-		_ = s.store.SetList(0, ev.UserID, "contact", true, ev.UserID)
+	if err = s.bot.Sender.SendPrivateMsg(owner, []core.Segment{core.TextSegment("私聊转发 · 来自 " + ev.UserID + "\n" + text + "\n回复：回复私聊 " + ev.UserID + " 内容")}); err == nil {
+		_ = s.store.SetList("", ev.UserID, "contact", true, ev.UserID)
 	}
 }

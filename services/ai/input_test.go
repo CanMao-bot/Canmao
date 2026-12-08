@@ -25,7 +25,7 @@ func TestSparseInputKeepsUserMeaningAndTextSegmentFallback(t *testing.T) {
 			requests <- req.Messages[len(req.Messages)-1].TextContent()
 			completeText(w, "ok")
 		})
-		ev := securityEvent(1, 0, text)
+		ev := securityEvent("1", "", text)
 		ev.RawMessage = "" // The adapter may provide message segments only.
 		if !s.Handle(context.Background(), s.bot, ev) {
 			t.Fatal("未处理符号消息")
@@ -47,7 +47,7 @@ func TestEmptyInputPromptsWithoutModel(t *testing.T) {
 	s := securityFixture(t)
 	var calls atomic.Int32
 	installTestModel(t, s, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); completeText(w, "unused") })
-	if !s.Handle(context.Background(), s.bot, securityEvent(1, 0, "  \n")) {
+	if !s.Handle(context.Background(), s.bot, securityEvent("1", "", "  \n")) {
 		t.Fatal("空消息未处理")
 	}
 	if calls.Load() != 0 {

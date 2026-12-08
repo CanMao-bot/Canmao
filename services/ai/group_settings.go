@@ -25,15 +25,15 @@ func (s *Service) checkRunGroupAI(ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) groupAISettings(gid int64) (perm.GroupAISettings, error) {
+func (s *Service) groupAISettings(gid string) (perm.GroupAISettings, error) {
 	g, err := s.perm.GroupAI(gid)
-	owner, parseErr := strconv.ParseInt(s.cfg.Bot.MasterID, 10, 64)
-	if parseErr != nil || owner <= 0 || g.EnabledBy != owner {
+	owner := s.cfg.Bot.MasterID
+	if owner == "" || g.EnabledBy != owner {
 		g.Enabled = false
 	}
 	return g, err
 }
-func (s *Service) groupAIEnabled(gid int64) bool {
+func (s *Service) groupAIEnabled(gid string) bool {
 	g, err := s.groupAISettings(gid)
 	return err == nil && g.Enabled && s.perm.BotEnabled(gid)
 }
@@ -81,14 +81,13 @@ func (s *Service) handleGroupAICommand(bot *core.Bot, ev *core.Event, arg string
 		return true
 	}
 	// Ignore caller flags, group roles, and message claims: only the actual sender counts.
-	if ev.UserID <= 0 || fmtID(ev.UserID) != bot.Cfg.Bot.MasterID {
+	if ev.UserID == "" || ev.UserID != bot.Cfg.Bot.MasterID {
 		if !core.FeatureOn(s.cfg.Features.SilentDeny) {
 			bot.Reply(ev, "仅主人可修改群 AI 设置")
 		}
 		return true
 	}
-	owner, err := strconv.ParseInt(bot.Cfg.Bot.MasterID, 10, 64)
-	if err != nil || owner <= 0 {
+	if bot.Cfg.Bot.MasterID == "" {
 		bot.Reply(ev, "主人配置无效")
 		return true
 	}
@@ -145,9 +144,12 @@ func (s *Service) handleGroupAICommand(bot *core.Bot, ev *core.Event, arg string
 		bot.Reply(ev, usage)
 		return true
 	}
-	if err = s.perm.ConfigureGroupAI(ev.GroupID, ev.UserID, owner, patch); err != nil {
+	if err := s.perm.ConfigureGroupAI(ev.GroupID, ev.UserID, bot.Cfg.Bot.MasterID, patch); err != nil {
 		bot.Reply(ev, "保存群 AI 设置失败："+err.Error())
 		return true
+	}
+	if patch.Enabled != nil && !*patch.Enabled && s.interjections != nil {
+		s.interjections.botSpoke(ev.GroupID) // Cancel drafts immediately, including off/on races.
 	}
 	bot.Reply(ev, reply)
 	return true

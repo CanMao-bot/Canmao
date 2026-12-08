@@ -12,35 +12,39 @@ import (
 	"gobot/core"
 )
 
-type qqMessageTarget struct{ groupID, userID int64 }
+type qqMessageTarget struct{ groupID, userID string }
 
-func isQQOutputTool(name string) bool {
-	return name == "qq_send_message" || name == "qq_send_forward_message"
-}
+func isQQOutputTool(name string) bool { return name == "qq_send_message" }
 
 func (t qqMessageTarget) isCurrent(ev *core.Event) bool {
 	return ev != nil && ((ev.IsGroup() && t.groupID == ev.GroupID) ||
-		(ev.IsPrivate() && t.groupID == 0 && t.userID == ev.UserID))
+		(ev.IsPrivate() && t.groupID == "" && t.userID == ev.UserID))
 }
 
+// qqMessageTargetFor 解析消息目标: group_id 指定群, user_id 指定私聊,
+// 两者只能提供一个有效标识, 均省略则发送到当前会话。
 func qqMessageTargetFor(ev *core.Event, args map[string]interface{}) (qqMessageTarget, error) {
-	if ev == nil || ev.UserID <= 0 {
+	if ev == nil || ev.UserID == "" {
 		return qqMessageTarget{}, errNoEvent
 	}
-	gid, uid := int64From(args["group_id"]), int64From(args["user_id"])
+	var target qqMessageTarget
+	if args != nil {
+		target.groupID = strArg(args, "group_id")
+		target.userID = strArg(args, "user_id")
+	}
 	_, hasGroup := args["group_id"]
 	_, hasUser := args["user_id"]
-	if (hasGroup && hasUser) || (hasGroup && gid <= 0) || (hasUser && uid <= 0) {
-		return qqMessageTarget{}, fmt.Errorf("group_id 与 user_id 只能提供一个有效正整数，均省略则发送到当前会话")
+	if (hasGroup && hasUser) || (hasGroup && target.groupID == "") || (hasUser && target.userID == "") {
+		return qqMessageTarget{}, fmt.Errorf("group_id 与 user_id 只能提供一个有效标识, 均省略则发送到当前会话")
 	}
 	if !hasGroup && !hasUser {
-		uid = ev.UserID
 		if ev.IsGroup() {
-			gid = ev.GroupID
-			uid = 0
+			target = qqMessageTarget{groupID: ev.GroupID}
+		} else {
+			target = qqMessageTarget{userID: ev.UserID}
 		}
 	}
-	return qqMessageTarget{gid, uid}, nil
+	return target, nil
 }
 
 func (s *Service) authorizeQQMessage(ctx context.Context, args map[string]interface{}) error {
@@ -49,11 +53,11 @@ func (s *Service) authorizeQQMessage(ctx context.Context, args map[string]interf
 	if err != nil {
 		return err
 	}
-	if !target.isCurrent(ev) && fmtID(ev.UserID) != s.cfg.Bot.MasterID && !isAdmin(s.bot, ev.UserID) {
+	if !target.isCurrent(ev) && s.cfg.Bot.MasterID != ev.UserID && !isAdmin(s.bot, ev.UserID) {
 		return errNoPermission("仅主人或配置管理员可向其他会话发消息")
 	}
 	// A notification is not an alternate way to re-enable a disabled group's AI.
-	if target.groupID > 0 && !s.groupAIEnabled(target.groupID) {
+	if target.groupID != "" && !s.groupAIEnabled(target.groupID) {
 		return fmt.Errorf("目标群 AI 未获主人开启或已关闭")
 	}
 	return nil
@@ -82,8 +86,8 @@ func (s *Service) newQQMessageTool() Tool {
 	t := NewTool("qq_send_message", "常驻 QQ 输出：立即发送公开进度、阶段结果或普通消息，无需搜索接口，可在任务每轮调用。默认当前会话，无需额外审批；group_id 指定群、user_id 指定私聊，两者只能选一个，跨会话限主人/配置管理员并需审批，群须已开启 AI。耗时工具前先通知，避免重复最终答复。只发送公开文字，不发送内部思考或凭据。",
 		map[string]*ToolParam{
 			"message":  {Type: "string", Description: "公开消息正文，1到4000字"},
-			"group_id": {Type: "integer", Description: "可选，目标群；与 user_id 互斥，省略目标为当前会话"},
-			"user_id":  {Type: "integer", Description: "可选，目标私聊 QQ；与 group_id 互斥"},
+			"group_id": {Type: "string", Description: "可选，目标群的标识；与 user_id 互斥，省略目标为当前会话"},
+			"user_id":  {Type: "string", Description: "可选，目标私聊用户的标识；与 group_id 互斥"},
 		}, []string{"message"}, func(ctx context.Context, args map[string]interface{}) (string, error) {
 			target, err := qqMessageTargetFor(core.EventFrom(ctx), args)
 			if err != nil {
@@ -99,9 +103,8 @@ func (s *Service) newQQMessageTool() Tool {
 
 type qqOutputKey struct{}
 type qqOutputState struct {
-	mu       sync.Mutex
-	sent     map[qqMessageTarget]map[string]bool
-	forwards map[qqMessageTarget]map[[32]byte]bool
+	mu   sync.Mutex
+	sent map[qqMessageTarget]map[string]bool
 }
 
 func qqAlreadySent(ctx context.Context, ev *core.Event, text string) bool {
@@ -129,7 +132,7 @@ func (s *Service) sendQQMessage(ctx context.Context, target qqMessageTarget, tex
 	if n := len([]rune(text)); n == 0 || n > 4000 {
 		return "", fmt.Errorf("消息正文须为1到4000字")
 	}
-	if target.groupID > 0 && !s.groupAIEnabled(target.groupID) {
+	if target.groupID != "" && !s.groupAIEnabled(target.groupID) {
 		return "", fmt.Errorf("目标群 AI 已关闭")
 	}
 	state, _ := ctx.Value(qqOutputKey{}).(*qqOutputState)
@@ -140,16 +143,16 @@ func (s *Service) sendQQMessage(ctx context.Context, target qqMessageTarget, tex
 			return `{"success":true,"duplicate":true,"note":"本轮已发送，未重复发送"}`, nil
 		}
 	}
-	segs := []core.Segment{core.TextSegment(text)} // Plain text, never raw CQ execution.
-	var id int64
+	segs := s.bot.MessageSegments(target.groupID, text)
+	var id string
 	var err error
 	if sender, ok := s.bot.Sender.(core.ReceiptSender); ok {
 		id, err = sender.SendMessageWithReceipt(ctx, target.groupID, target.userID, segs)
-		if err == nil && id == 0 {
+		if err == nil && id == "" {
 			err = fmt.Errorf("没有取得有效消息回执")
 		}
-	} else if target.groupID > 0 {
-		err = s.bot.Sender.SendGroupMsg(target.groupID, 0, segs)
+	} else if target.groupID != "" {
+		err = s.bot.Sender.SendGroupMsg(target.groupID, "", segs)
 	} else {
 		err = s.bot.Sender.SendPrivateMsg(target.userID, segs)
 	}
@@ -165,8 +168,8 @@ func (s *Service) sendQQMessage(ctx context.Context, target qqMessageTarget, tex
 		}
 		state.sent[target][text] = true
 	}
-	if target.groupID > 0 {
-		s.recordGroupMsg(target.groupID, "assistant", 0, text)
+	if target.groupID != "" {
+		s.recordGroupMsg(target.groupID, "assistant", "", text)
 	}
 	result, _ := json.Marshal(map[string]interface{}{"success": true, "message_id": id})
 	return string(result), nil

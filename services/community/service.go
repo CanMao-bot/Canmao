@@ -6,9 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 	_ "time/tzdata"
 
@@ -21,10 +19,6 @@ type Service struct {
 	bot             *core.Bot
 	store           *data.Store
 	perm            *perm.Store
-	friendMu        sync.Mutex
-	friendRequests  map[string]*friendConfirmation
-	friendTimeout   time.Duration
-	friendSlots     chan struct{}
 	loc             *time.Location
 	now             func() time.Time
 	moderationSlots chan struct{}
@@ -39,14 +33,13 @@ func New(bot *core.Bot, store *data.Store, permissions *perm.Store) (*Service, e
 	if err != nil {
 		return nil, fmt.Errorf("群娱时区: %w", err)
 	}
-	return &Service{bot: bot, store: store, perm: permissions, friendRequests: make(map[string]*friendConfirmation), friendTimeout: 120 * time.Second, friendSlots: make(chan struct{}, 8), loc: loc, now: time.Now, moderationSlots: make(chan struct{}, 8)}, nil
+	return &Service{bot: bot, store: store, perm: permissions, loc: loc, now: time.Now, moderationSlots: make(chan struct{}, 8)}, nil
 }
-func (s *Service) Name() string          { return "community" }
-func id(v int64) string                  { return strconv.FormatInt(v, 10) }
-func (s *Service) master(uid int64) bool { return uid > 0 && id(uid) == s.bot.Cfg.Bot.MasterID }
-func (s *Service) configuredAdmin(uid int64) bool {
+func (s *Service) Name() string           { return "community" }
+func (s *Service) master(uid string) bool { return uid != "" && uid == s.bot.Cfg.Bot.MasterID }
+func (s *Service) configuredAdmin(uid string) bool {
 	for _, v := range s.bot.Cfg.Bot.AdminIDs {
-		if v == id(uid) {
+		if v == uid {
 			return true
 		}
 	}
@@ -55,7 +48,7 @@ func (s *Service) configuredAdmin(uid int64) bool {
 
 // Level never derives identity from message text or a cached user supplied role.
 // QQ roles are fetched fresh for authority checks; API failure cannot grant a role.
-func (s *Service) level(gid, uid int64) int {
+func (s *Service) level(gid, uid string) int {
 	if s.master(uid) {
 		return 60
 	}
@@ -63,13 +56,13 @@ func (s *Service) level(gid, uid int64) int {
 	if s.configuredAdmin(uid) {
 		level = 50
 	}
-	if v, err := s.store.Role(0, uid); err == nil && v == 50 {
+	if v, err := s.store.Role("", uid); err == nil && v == 50 {
 		level = 50
 	}
 	if r, err := s.perm.GetUserRole(uid); err == nil && (r == perm.RoleOwner || r == perm.RoleAdmin) {
 		level = 50
 	}
-	if gid <= 0 {
+	if gid == "" {
 		return level
 	}
 	if v, err := s.store.Role(gid, uid); err == nil && v == 30 && level < 30 {
@@ -106,8 +99,8 @@ func (s *Service) AllowEvent(ev *core.Event) bool {
 	if r, err := s.perm.GetUserRole(ev.UserID); err != nil || r == perm.RoleBanned {
 		return false
 	}
-	scopes := []int64{0}
-	if ev.GroupID > 0 {
+	scopes := []string{""}
+	if ev.GroupID != "" {
 		scopes = append(scopes, ev.GroupID)
 	}
 	for _, scope := range scopes {
@@ -119,7 +112,7 @@ func (s *Service) AllowEvent(ev *core.Event) bool {
 		}
 	}
 	if ev.IsPrivate() {
-		v, err := s.store.Listed(0, ev.UserID, "private")
+		v, err := s.store.Listed("", ev.UserID, "private")
 		if err != nil || v {
 			return false
 		}
@@ -141,8 +134,8 @@ func featureKey(v string) string {
 	}
 	return ""
 }
-func (s *Service) enabled(gid int64, key string) bool {
-	global, err := s.store.Settings(0)
+func (s *Service) enabled(gid string, key string) bool {
+	global, err := s.store.Settings("")
 	if err != nil {
 		return false
 	}
@@ -150,7 +143,7 @@ func (s *Service) enabled(gid int64, key string) bool {
 	if v, ok := global.Features[key]; ok {
 		on = v
 	}
-	if gid > 0 {
+	if gid != "" {
 		g, err := s.store.Settings(gid)
 		if err != nil {
 			return false
@@ -163,11 +156,11 @@ func (s *Service) enabled(gid int64, key string) bool {
 }
 func (s *Service) scope(ev *core.Event) string {
 	if !ev.IsGroup() {
-		return "private:" + id(ev.UserID)
+		return "private:" + ev.UserID
 	}
 	g, err := s.store.Settings(ev.GroupID)
 	if err != nil {
-		return "group:" + id(ev.GroupID)
+		return "group:" + ev.GroupID
 	}
 	mode := g.Mode
 	if mode == "" {
@@ -176,25 +169,25 @@ func (s *Service) scope(ev *core.Event) string {
 	if mode == "global" {
 		return "global"
 	}
-	return "group:" + id(ev.GroupID)
+	return "group:" + ev.GroupID
 }
-func (s *Service) targetGroup(ev *core.Event) (int64, error) {
+func (s *Service) targetGroup(ev *core.Event) (string, error) {
 	if ev.IsGroup() {
 		return ev.GroupID, nil
 	}
 	gid, err := s.store.Selected(ev.UserID)
 	if err != nil {
-		return 0, err
+		return "", err
 	}
-	if gid <= 0 {
-		return 0, errors.New("先用「选择管理群 群号」选择目标群")
+	if gid == "" {
+		return "", errors.New("先用「选择管理群 群号」选择目标群")
 	}
-	if !s.member(gid, ev.UserID) && s.level(0, ev.UserID) < 50 {
-		return 0, errors.New("已失去目标群的成员资格，请重新选择管理群")
+	if !s.member(gid, ev.UserID) && s.level("", ev.UserID) < 50 {
+		return "", errors.New("已失去目标群的成员资格，请重新选择管理群")
 	}
 	return gid, nil
 }
-func (s *Service) member(gid, uid int64) bool {
+func (s *Service) member(gid, uid string) bool {
 	c, ok := s.bot.Sender.(core.GroupAdminClient)
 	if !ok {
 		return false
@@ -214,7 +207,7 @@ func (s *Service) respond(ev *core.Event, msg string, err error) {
 }
 func (s *Service) plain(ev *core.Event, msg string) {
 	if ev.IsGroup() {
-		_ = s.bot.Sender.SendGroupMsg(ev.GroupID, 0, []core.Segment{core.TextSegment(msg)})
+		_ = s.bot.Sender.SendGroupMsg(ev.GroupID, "", []core.Segment{core.TextSegment(msg)})
 	} else {
 		_ = s.bot.Sender.SendPrivateMsg(ev.UserID, []core.Segment{core.TextSegment(msg)})
 	}
@@ -232,16 +225,13 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 	if ev.Type == "notice" {
 		return s.notice(ev)
 	}
-	if ev.Type == "request" && ev.RequestType == "friend" {
-		return s.friendRequest(ctx, ev)
-	}
 	if ev.Type != "message" {
-		if ev.GroupID > 0 && !s.perm.BotEnabled(ev.GroupID) {
+		if ev.GroupID != "" && !s.perm.BotEnabled(ev.GroupID) {
 			return true
 		}
 		return false
 	}
-	if ev.UserID <= 0 || ev.UserID == ev.SelfID {
+	if ev.UserID == "" || ev.UserID == ev.SelfID {
 		return true
 	}
 	text := strings.TrimSpace(ev.Text())
@@ -251,8 +241,8 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 			return true
 		}
 	}
-	if ev.MessageID != 0 {
-		key := fmt.Sprintf("message:%d:%s:%d:%d:%d", ev.SelfID, ev.DetailType, ev.GroupID, ev.UserID, ev.MessageID)
+	if ev.MessageID != "" {
+		key := fmt.Sprintf("message:%s:%s:%s:%s:%s", ev.SelfID, ev.DetailType, ev.GroupID, ev.UserID, ev.MessageID)
 		ok, err := s.store.Claim(key, s.now())
 		if err != nil {
 			log.Printf("[community] dedup: %v", err)
@@ -292,7 +282,7 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 func (s *Service) speech(ev *core.Event) (string, error) {
 	now := s.now().In(s.loc)
 	day, month := now.Format("2006-01-02"), now.Format("2006-01")
-	return s.store.Change(s.scope(ev), []int64{ev.UserID}, ev.UserID, "speech", func(m map[int64]*data.Account) (string, error) {
+	return s.store.Change(s.scope(ev), []string{ev.UserID}, ev.UserID, "speech", func(m map[string]*data.Account) (string, error) {
 		a := m[ev.UserID]
 		if a.SpeechDay != day {
 			a.SpeechDay = day

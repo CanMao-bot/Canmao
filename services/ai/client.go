@@ -1,16 +1,12 @@
 package ai
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"log"
 	"net/http"
 	"strings"
-	"syscall"
+	"sync"
 	"time"
 
 	"gobot/core"
@@ -73,10 +69,11 @@ func NewTool(name, desc string, params map[string]*ToolParam, required []string,
 }
 
 type Message struct {
-	Role       string      `json:"role"`
-	Content    interface{} `json:"content,omitempty"`
-	ToolCallID string      `json:"tool_call_id,omitempty"`
-	ToolCalls  []ToolCall  `json:"tool_calls,omitempty"`
+	Role             string      `json:"role"`
+	Content          interface{} `json:"content,omitempty"`
+	ReasoningContent string      `json:"reasoning_content,omitempty"` // 仅在模型续答中回传，不展示或保存到聊天正文
+	ToolCallID       string      `json:"tool_call_id,omitempty"`
+	ToolCalls        []ToolCall  `json:"tool_calls,omitempty"`
 }
 
 // ContentPart 多模态消息内容片段
@@ -144,6 +141,10 @@ type ToolCall struct {
 	} `json:"function"`
 }
 
+type thinkingMode struct {
+	Type string `json:"type"`
+}
+
 // EndpointSource 提供当前连接参数(由 ModelRegistry 实现)
 type EndpointSource interface {
 	Endpoint() (baseURL, apiKey, model string, err error)
@@ -155,15 +156,17 @@ type EndpointSourceEx interface {
 }
 
 type Client struct {
-	cfg    *core.AIConfig
-	source EndpointSource
-	http   *http.Client
+	cfg          *core.AIConfig
+	source       EndpointSource
+	http         *http.Client
+	clientMu     sync.Mutex
+	proxyClients map[string]*http.Client
 }
 
 func NewClient(cfg *core.AIConfig) *Client {
 	return &Client{
 		cfg:  cfg,
-		http: &http.Client{Timeout: time.Duration(cfg.Timeout) * time.Second},
+		http: httpClientFor("", time.Duration(cfg.Timeout)*time.Second),
 	}
 }
 
@@ -229,19 +232,29 @@ func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool)
 		model = m
 	}
 	req := struct {
-		Model       string    `json:"model"`
-		Messages    []Message `json:"messages"`
-		Tools       []Tool    `json:"tools"`
-		MaxTokens   int       `json:"max_tokens"`
-		Temperature float64   `json:"temperature"`
-		Stream      bool      `json:"stream"`
+		Model           string        `json:"model"`
+		ReasoningEffort string        `json:"reasoning_effort,omitempty"`
+		Thinking        *thinkingMode `json:"thinking,omitempty"`
+		Messages        []Message     `json:"messages"`
+		Tools           []Tool        `json:"tools"`
+		MaxTokens       int           `json:"max_tokens"`
+		Temperature     float64       `json:"temperature"`
+		Stream          bool          `json:"stream"`
 	}{
-		Model:       model,
-		Messages:    messages,
-		Tools:       tools,
-		MaxTokens:   c.cfg.MaxTokens,
-		Temperature: c.cfg.Temperature,
-		Stream:      false,
+		Model:           model,
+		ReasoningEffort: c.cfg.ReasoningEffort,
+		Messages:        messages,
+		Tools:           tools,
+		MaxTokens:       c.cfg.MaxTokens,
+		Temperature:     c.cfg.Temperature,
+		Stream:          false,
+	}
+	if c.cfg.ThinkingEnabled != nil {
+		mode := "disabled"
+		if *c.cfg.ThinkingEnabled {
+			mode = "enabled"
+		}
+		req.Thinking = &thinkingMode{Type: mode}
 	}
 
 	body, err := json.Marshal(req)
@@ -249,10 +262,7 @@ func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool)
 		return nil, err
 	}
 
-	client := c.http
-	if proxy != "" {
-		client = httpClientFor(proxy, time.Duration(c.cfg.Timeout)*time.Second)
-	}
+	client := c.clientForProxy(proxy)
 	respBody, err := requestModel(ctx, client, baseURL+"/chat/completions", apiKey, body)
 	if err != nil {
 		return nil, err
@@ -278,50 +288,4 @@ func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool)
 		return nil, fmt.Errorf("模型未返回可显示的正文")
 	}
 	return &msg, nil
-}
-
-// Only incomplete transport responses are retried. No tools have executed at this
-// boundary; HTTP rejections, invalid model output and cancellation are not retried.
-func requestModel(ctx context.Context, client *http.Client, endpoint, apiKey string, body []byte) ([]byte, error) {
-	for attempt := 0; attempt < 2; attempt++ {
-		data, err := requestModelOnce(ctx, client, endpoint, apiKey, body)
-		interrupted := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED)
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if err == nil || attempt == 1 || !interrupted {
-			return data, err
-		}
-		log.Printf("[ai] model_retry attempt=2 reason=connection_interrupted")
-		timer := time.NewTimer(250 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
-		case <-timer.C:
-		}
-	}
-	return nil, fmt.Errorf("LLM 请求未完成")
-}
-
-func requestModelOnce(ctx context.Context, client *http.Client, endpoint, apiKey string, body []byte) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("调用 LLM API: %w", err)
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("LLM API 返回 %d: %s", resp.StatusCode, string(data))
-	}
-	if err != nil {
-		return nil, fmt.Errorf("读取 LLM 响应: %w", err)
-	}
-	return data, nil
 }

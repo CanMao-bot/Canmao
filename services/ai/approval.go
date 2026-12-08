@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,14 +45,14 @@ type ApprovalRequest struct {
 	ToolName  string
 	Args      map[string]interface{}
 	Risk      RiskLevel
-	Requester int64 // 发起人
-	GroupID   int64
+	Requester string // 发起人
+	GroupID   string
 	Messages  []approvalMessage
 	Channel   chan ApprovalResult
 	ExpireAt  time.Time
 }
 
-type approvalMessage struct{ ID, GroupID, UserID int64 }
+type approvalMessage struct{ ID, GroupID, UserID string }
 
 func (p *ApprovalRequest) matchesReply(ev *core.Event) bool {
 	for _, msg := range p.Messages {
@@ -63,7 +62,7 @@ func (p *ApprovalRequest) matchesReply(ev *core.Event) bool {
 		if ev.IsGroup() && msg.GroupID == ev.GroupID && p.GroupID == ev.GroupID {
 			return true
 		}
-		if ev.IsPrivate() && msg.GroupID == 0 && msg.UserID == ev.UserID && p.GroupID == 0 {
+		if ev.IsPrivate() && msg.GroupID == "" && msg.UserID == ev.UserID && p.GroupID == "" {
 			return true
 		}
 	}
@@ -104,14 +103,14 @@ func NewSingleUseApprovalManager(bot *core.Bot, timeout time.Duration) *Approval
 
 func approvalKey(ev *core.Event) string {
 	if ev.IsGroup() {
-		return "g" + int64ToStr(ev.GroupID) + "_u" + int64ToStr(ev.UserID)
+		return "g" + ev.GroupID + "_u" + ev.UserID
 	}
-	return "p" + int64ToStr(ev.UserID)
+	return "p" + ev.UserID
 }
 
 // Request 发起审批, 阻塞等待结果
 func (m *ApprovalManager) Request(ctx context.Context, ev *core.Event, toolName string, args map[string]interface{}, risk RiskLevel) (*ApprovalResult, error) {
-	if ev == nil || ev.UserID <= 0 {
+	if ev == nil || ev.UserID == "" {
 		return nil, errNoEvent
 	}
 	if err := ctx.Err(); err != nil {
@@ -153,8 +152,8 @@ func (m *ApprovalManager) Request(ctx context.Context, ev *core.Event, toolName 
 		"请求执行「" + toolName + "」(" + risk.String() + ")\n" +
 		"参数: `" + string(argsJSON) + "`\n" +
 		"需要 " + approver + " 确认。\n" +
-		"请引用本条申请回复「同意」继续，或「拒绝」取消。\n" +
-		"永久授权：引用本条申请回复「以后都允许」（授予发起人，仅限本会话范围）。"
+		"请引用本条申请并@我回复「同意」继续，或「拒绝」取消。\n" +
+		"永久授权：引用本条申请并@我回复「以后都允许」（授予发起人，仅限本会话范围）。"
 	if m.singleUse {
 		msg = strings.Split(msg, "永久授权：")[0] + "本操作每次均需引用申请确认，不接受永久授权。"
 	}
@@ -174,10 +173,9 @@ func (m *ApprovalManager) Request(ctx context.Context, ev *core.Event, toolName 
 		return nil, err
 	}
 	if !ev.IsGroup() {
-		if risk >= RiskHigh && m.bot.Cfg.Bot.MasterID != int64ToStr(ev.UserID) {
-			if owner, err := strconv.ParseInt(m.bot.Cfg.Bot.MasterID, 10, 64); err == nil && owner > 0 {
-				_ = send(&core.Event{DetailType: "private", UserID: owner}, "来自用户 "+int64ToStr(ev.UserID)+" 的审批请求:\n"+msg)
-			}
+		owner := m.bot.Cfg.Bot.MasterID
+		if risk >= RiskHigh && owner != "" && owner != ev.UserID {
+			_ = send(&core.Event{DetailType: "private", UserID: owner}, "来自用户 "+ev.UserID+" 的审批请求:\n"+msg)
 		}
 	}
 
@@ -194,7 +192,7 @@ func (m *ApprovalManager) Request(ctx context.Context, ev *core.Event, toolName 
 
 // Resolve 处理用户对审批请求的回复; 返回 true 表示消费了该消息
 func (m *ApprovalManager) Resolve(ev *core.Event) bool {
-	if ev == nil || ev.UserID <= 0 || ev.ReplyID() == 0 {
+	if ev == nil || ev.UserID == "" || ev.ReplyID() == "" {
 		return false
 	}
 	text := strings.TrimSpace(ev.Text())
@@ -234,7 +232,7 @@ func (m *ApprovalManager) Resolve(ev *core.Event) bool {
 		res.Reason = "已永久允许"
 		if m.allow != nil {
 			scope := "private"
-			if req.GroupID != 0 {
+			if req.GroupID != "" {
 				scope = "group"
 			}
 			if err := m.allow.Grant(scope, req.GroupID, req.Requester, req.ToolName, ev.UserID, int(req.Risk)); err != nil {
@@ -267,7 +265,7 @@ func (m *ApprovalManager) IsAllowedFor(ev *core.Event, toolName string, risk Ris
 	}
 	scope, gid := scopeOf(ev)
 	grant, err := m.allow.Lookup(scope, gid, ev.UserID, toolName)
-	if err != nil || grant.ApprovedBy == 0 || grant.Risk < int(risk) {
+	if err != nil || grant.ApprovedBy == "" || grant.Risk < int(risk) {
 		return false
 	}
 	approver := &core.Event{UserID: grant.ApprovedBy, GroupID: ev.GroupID, DetailType: ev.DetailType}
@@ -276,11 +274,11 @@ func (m *ApprovalManager) IsAllowedFor(ev *core.Event, toolName string, risk Ris
 }
 
 // scopeOf 返回作用域标识: 群内按群隔离, 私聊按用户隔离
-func scopeOf(ev *core.Event) (string, int64) {
+func scopeOf(ev *core.Event) (string, string) {
 	if ev.IsGroup() {
 		return "group", ev.GroupID
 	}
-	return "private", 0
+	return "private", ""
 }
 
 func isAlwaysAllow(s string) bool {
@@ -313,7 +311,7 @@ func (m *ApprovalManager) approverHint(req *ApprovalRequest, ev *core.Event) str
 
 // canApprove 判断当前回复者是否有权批准
 func (m *ApprovalManager) canApprove(req *ApprovalRequest, ev *core.Event) (string, error) {
-	isMaster := m.bot.Cfg.Bot.MasterID == int64ToStr(ev.UserID)
+	isMaster := m.bot.Cfg.Bot.MasterID == ev.UserID
 	// 极危: 仅主人
 	if req.Risk >= RiskCritical && !isMaster {
 		return "", errNoPermission("该操作仅主人可批准")
@@ -362,7 +360,7 @@ func isReject(s string) bool {
 func (m *ApprovalManager) notifyTimeout(ev *core.Event, tool string) {
 	msg := "⏰ 审批超时, 已取消「" + tool + "」操作"
 	if ev.IsGroup() {
-		m.bot.Sender.SendGroupMsg(ev.GroupID, 0, []core.Segment{core.TextSegment(msg)})
+		m.bot.Sender.SendGroupMsg(ev.GroupID, ev.UserID, []core.Segment{core.TextSegment(msg)})
 	} else {
 		m.bot.Sender.SendPrivateMsg(ev.UserID, []core.Segment{core.TextSegment(msg)})
 	}

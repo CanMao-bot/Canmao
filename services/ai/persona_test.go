@@ -79,12 +79,12 @@ func TestPersonaSelfImproveParse(t *testing.T) {
 	})
 
 	// 第1次不触发
-	pm.MaybeSelfImprove(ctxT(), 1, "对话1")
+	pm.MaybeSelfImprove(ctxT(), "1", "对话1")
 	if called {
 		t.Fatal("第1次不应触发")
 	}
 	// 第2次触发
-	pm.MaybeSelfImprove(ctxT(), 1, "对话2")
+	pm.MaybeSelfImprove(ctxT(), "1", "对话2")
 	if !called {
 		t.Fatal("第2次应触发")
 	}

@@ -17,14 +17,14 @@ type PersonaManager struct {
 	store    *persona.Store
 	bot      *core.Bot
 	cfg      *core.Config
-	msgCount map[int64]int
+	msgCount map[string]int
 	mu       sync.Mutex
 	// 由 Service 注入的 LLM 调用函数
 	llm func(ctx context.Context, prompt string) (string, error)
 }
 
 func NewPersonaManager(st *persona.Store, bot *core.Bot, cfg *core.Config) *PersonaManager {
-	return &PersonaManager{store: st, bot: bot, cfg: cfg, msgCount: map[int64]int{}}
+	return &PersonaManager{store: st, bot: bot, cfg: cfg, msgCount: map[string]int{}}
 }
 
 // SetLLM 注入 LLM 调用函数
@@ -77,7 +77,7 @@ func (m *PersonaManager) InjectPrompt(base string) string {
 }
 
 // MaybeSelfImprove 每隔N条消息反思一次对话, 自我优化人设
-func (m *PersonaManager) MaybeSelfImprove(ctx context.Context, groupID int64, recentConversation string) {
+func (m *PersonaManager) MaybeSelfImprove(ctx context.Context, groupID string, recentConversation string) {
 	if !m.cfg.Persona.SelfImprove {
 		return
 	}
