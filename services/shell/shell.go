@@ -40,7 +40,7 @@ func NewShellToolWithWorkspace(workspaces *workspace.Store) ai.Tool {
 				}
 				workdir = filepath.Join(dir, workdir)
 			}
-			timeout := 30
+			timeout, _ := commandLimits(ctx)
 			if t, ok := args["timeout"].(float64); ok && t > 0 {
 				timeout = int(t)
 			}
@@ -63,6 +63,15 @@ func NewShellToolWithWorkspace(workspaces *workspace.Store) ai.Tool {
 	return t
 }
 
+// commandLimits 返回默认超时与输出上限。代码模式放宽读取构建/测试日志的额度，
+// 但不改变风险等级、审批、store/allow 或 command_review。
+func commandLimits(ctx context.Context) (timeoutSeconds, outputLimit int) {
+	if ai.ModeFromContext(ctx) == ai.ModeCode {
+		return 120, 20000
+	}
+	return 30, 8000
+}
+
 func runShell(ctx context.Context, cmdStr, workdir string, timeout int) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
@@ -79,8 +88,8 @@ func runShell(ctx context.Context, cmdStr, workdir string, timeout int) (string,
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	// 截断输出, 避免 token 爆炸
-	maxLen := 8000
+	// 截断输出, 避免 token 爆炸；代码模式放宽到 20000 字符以容纳构建/测试日志。
+	_, maxLen := commandLimits(ctx)
 	err := cmd.Run()
 	out := stdout.String() + stderr.String()
 	if len([]rune(out)) > maxLen {

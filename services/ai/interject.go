@@ -104,6 +104,7 @@ func newInterjectionScheduler(s *Service, store *mood.Store) *interjectionSchedu
 
 func (q *interjectionScheduler) enabled(groupID string) bool {
 	return q.loaded && q.svc.cfg.Mood.Enabled && q.svc.cfg.Mood.Proactive &&
+		q.svc.proactiveChatAllowed(groupID) &&
 		q.svc.HasDefaultModel() && q.svc.groupAIEnabled(groupID) && q.svc.perm.GroupEnabled(groupID)
 }
 

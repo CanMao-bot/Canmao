@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"gobot/core"
+	"gobot/services/ai"
 	"gobot/store/workspace"
 	"path/filepath"
 	"runtime"
@@ -51,6 +52,22 @@ func TestRunShellTimeout(t *testing.T) {
 	_, err := runShell(context.Background(), command, "", 1)
 	if err == nil {
 		t.Fatal("应超时报错")
+	}
+}
+
+func TestCommandLimitsRelaxOnlyInCodeMode(t *testing.T) {
+	workTimeout, workLimit := commandLimits(context.Background())
+	if workTimeout != 30 || workLimit != 8000 {
+		t.Fatalf("work 模式限制 = (%d,%d), want (30,8000)", workTimeout, workLimit)
+	}
+	codeCtx := ai.WithSessionMode(context.Background(), ai.ModeCode)
+	codeTimeout, codeLimit := commandLimits(codeCtx)
+	if codeTimeout != 120 || codeLimit != 20000 {
+		t.Fatalf("code 模式限制 = (%d,%d), want (120,20000)", codeTimeout, codeLimit)
+	}
+	// 模式只放宽读取额度，不改变工具风险等级。
+	if riskFor := NewShellTool().Risk; riskFor != ai.RiskHigh {
+		t.Fatalf("run_command 风险必须保持 RiskHigh, got %v", riskFor)
 	}
 }
 
