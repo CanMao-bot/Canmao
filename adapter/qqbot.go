@@ -201,6 +201,13 @@ const (
 	codePassiveExhausted    = 40034128 // 被动回复时间或次数超限
 	codeMessageDeduplicated = 40054005 // 消息被去重
 	codeNoAppPrivilege      = 11253    // 应用无接口访问权限
+
+	codeInvalidRequest      = 40011000 // 请求数据异常(结构或参数错)
+	codeContentEmpty        = 40034030 // content 为空
+	codeNoMarkdownTemplate  = 40034127 // 无 markdown 模板权限
+	codeGroupActiveImage    = 40034105 // 群主动消息发送图片被拒
+	codeMediaDownloadFailed = 40093007 // 富媒体文件下载失败
+	codeDailyFileQuota      = 40093002 // 超过当日文件容量
 )
 
 // QQErrorInfo 描述一个平台错误码的语义。Retryable 只表示"把同一个请求原样再发一次"
@@ -218,6 +225,13 @@ var qqErrorTable = []QQErrorInfo{
 	{codeMsgIDInvalid, "请求参数msg_id无效或越权", false, "锚点无效: 降级为主动消息"},
 	{codePassiveExhausted, "被动回复时间或次数超限", false, "额度用尽: 降级为主动消息"},
 	{codeMessageDeduplicated, "消息被去重，请检查请求msgseq", false, "同一 msg_id 的 msg_seq 必须从 1 严格递增; 原样重试只会再次被拒"},
+	{codeInvalidRequest, "请求数据异常", false, "请求结构或参数不合法, 例如按钮写成 rows/buttons 而不是 row_btns/btns"},
+	{codeNoAppPrivilege, "接口需要内邀白名单或应用无访问权限", false, "换接口或向平台申请权限"},
+	{codeContentEmpty, "content 为空", false, "发送前补内容, 重试无意义"},
+	{codeNoMarkdownTemplate, "消息发送失败，无markdown模板权限", false, "当前 app 未获得 markdown 模板, 改用文本或申请权限"},
+	{codeGroupActiveImage, "群主动消息发送图片被拒", false, "主动消息不允许该媒体类型, 需在被动回复窗口内发送"},
+	{codeMediaDownloadFailed, "富媒体文件下载失败", false, "平台按 url 下载失败, 改用 file_data 直传或换可访问地址"},
+	{codeDailyFileQuota, "超过当日文件容量", false, "当日容量已用尽, 次日再试或改用更小的文件"},
 }
 
 var qqErrorIndex = func() map[int]QQErrorInfo {
