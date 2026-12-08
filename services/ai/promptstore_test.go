@@ -2,6 +2,7 @@ package ai
 
 import (
 	"bytes"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -188,4 +189,88 @@ func TestShippedPromptsAreLocalized(t *testing.T) {
 	if !strings.Contains(string(fragment), "长期记忆") {
 		t.Fatal("memory.md 缺少记忆纪律")
 	}
+}
+
+// markerOrderError reports the first marker that is missing or appears before
+// an earlier marker. The prompt contract is positional: persona first, then
+// mode, then fragments, then runtime, and only then injected memory.
+func markerOrderError(text string, markers []string) error {
+	last := -1
+	lastMarker := ""
+	for _, marker := range markers {
+		idx := strings.Index(text, marker)
+		if idx < 0 {
+			return fmt.Errorf("提示词缺少标记 %q", marker)
+		}
+		if idx <= last {
+			return fmt.Errorf("标记 %q 必须排在 %q 之后", marker, lastMarker)
+		}
+		last, lastMarker = idx, marker
+	}
+	return nil
+}
+
+func promptOrderFixture(t *testing.T, mode string) (*Service, *session.Session) {
+	t.Helper()
+	dir := t.TempDir()
+	writePromptFile(t, filepath.Join(dir, "work.md"), "MODE_WORK_LOCK_MARKER")
+	writePromptFile(t, filepath.Join(dir, "code.md"), "MODE_CODE_LOCK_MARKER")
+	writePromptFile(t, filepath.Join(dir, "fragments", "memory.md"), "FRAGMENT_LOCK_MARKER")
+	store := NewPromptStore(dir, promptFallbacks(), time.Hour)
+	t.Cleanup(store.Close)
+
+	cfg := &core.Config{
+		AI:     core.AIConfig{SystemPrompt: "PERSONA_LOCK_MARKER", ModeDefault: mode},
+		Memory: core.MemoryConfig{Enabled: true},
+	}
+	bot := core.NewBot(cfg)
+	t.Cleanup(bot.Shutdown)
+	svc := &Service{cfg: cfg, bot: bot, prompts: store}
+	return svc, &session.Session{Mode: mode}
+}
+
+// promptOrderMarkers is the locked contract, including the memory injection
+// that buildContextMessages places after the runtime-bearing system prompt.
+func promptOrderMarkers(modeMarker string) []string {
+	return []string{
+		"PERSONA_LOCK_MARKER",
+		modeMarker,
+		"FRAGMENT_LOCK_MARKER",
+		"你的身份:",
+		"MEMORY_INJECT_LOCK_MARKER",
+	}
+}
+
+func assertLockedPromptOrder(t *testing.T, mode, modeMarker string) {
+	t.Helper()
+	svc, ses := promptOrderFixture(t, mode)
+	msgs := svc.buildContextMessages(ses, "MEMORY_INJECT_LOCK_MARKER")
+	if len(msgs) < 2 || msgs[0].Role != "system" {
+		t.Fatalf("%s: 期望 system prompt + memory 注入两条消息, got %d", mode, len(msgs))
+	}
+	if !strings.Contains(msgs[1].TextContent(), "[长期记忆·背景参考]") {
+		t.Fatalf("%s: 第二条 system 消息不是记忆注入段: %q", mode, msgs[1].TextContent())
+	}
+	assembled := msgs[0].TextContent() + "\n" + msgs[1].TextContent()
+	if err := markerOrderError(assembled, promptOrderMarkers(modeMarker)); err != nil {
+		t.Fatalf("%s: %v", mode, err)
+	}
+
+	// The assertion must actually catch the regression it exists for: a prompt
+	// where the runtime segment (身份/安全规则) is spliced before the mode
+	// segment has to be rejected. This keeps the test honest without touching
+	// the production assembly order.
+	regressed := "PERSONA_LOCK_MARKER\n=== 安全规则 ===\n你的身份: x\n" +
+		modeMarker + "\nFRAGMENT_LOCK_MARKER\nMEMORY_INJECT_LOCK_MARKER"
+	if err := markerOrderError(regressed, promptOrderMarkers(modeMarker)); err == nil {
+		t.Fatalf("%s: 顺序断言未能发现 runtime 段被插到 mode 段之前的回归", mode)
+	}
+}
+
+func TestSystemPromptOrderLockedWork(t *testing.T) {
+	assertLockedPromptOrder(t, ModeWork, "MODE_WORK_LOCK_MARKER")
+}
+
+func TestSystemPromptOrderLockedCode(t *testing.T) {
+	assertLockedPromptOrder(t, ModeCode, "MODE_CODE_LOCK_MARKER")
 }
