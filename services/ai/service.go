@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"gobot/core"
+	"gobot/services/autonote"
 	"gobot/services/memory"
 	"gobot/store/allow"
 	"gobot/store/perm"
@@ -42,6 +43,7 @@ type Service struct {
 	asker             *Asker
 	models            *ModelRegistry
 	memory            *memory.Manager
+	notes             *autonote.Service
 	interjections     *interjectionScheduler
 	moodMgr           *MoodManager
 	personaMgr        *PersonaManager
@@ -691,6 +693,9 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 	// Auxiliary LLM calls start only after delivery so they cannot race the main
 	// request for the provider's connection or concurrency allowance.
 	s.scheduleMood(ctx, ev)
+
+	// 自动笔记：回复已经发出，这里只读一次会话并做非阻塞入队。
+	s.scheduleAutoNote(ctx, ev, ses)
 
 	// 记忆保存: 提取重要信息存入记忆库
 	if s.memory != nil {

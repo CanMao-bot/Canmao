@@ -133,6 +133,11 @@ type MemoryConfig struct {
 	VisionModel  string `yaml:"vision_model"` // ai.image_mode=caption 时使用的图片转述模型
 	// FilesDir 文件型记忆根目录（MEMORY.md/daily/digest/index）；空表示 <data.dir>/memory
 	FilesDir string `yaml:"files_dir"`
+	// 自动笔记：每 AutoInterval 轮对话在后台蒸馏一篇 daily 主题笔记。
+	// AutoEnabled nil 视为开启；AutoModel 留空时退回当前默认模型（建议填小模型）。
+	AutoEnabled  *bool  `yaml:"auto_enabled"`
+	AutoInterval int    `yaml:"auto_interval"`
+	AutoModel    string `yaml:"auto_model"`
 }
 
 type BotConfig struct {
@@ -351,6 +356,13 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Memory.EmbedModel == "" {
 		c.Memory.EmbedModel = "text-embedding-v4"
+	}
+	if c.Memory.AutoEnabled == nil {
+		on := true // 自动笔记默认开启；memory.enabled=false 时整体不生效
+		c.Memory.AutoEnabled = &on
+	}
+	if c.Memory.AutoInterval <= 0 {
+		c.Memory.AutoInterval = 5
 	}
 	if c.Media.BaseURL == "" {
 		c.Media.BaseURL = "https://dashscope.aliyuncs.com"

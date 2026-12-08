@@ -28,6 +28,8 @@ func (s *Service) handleCommands(ctx context.Context, bot *core.Bot, ev *core.Ev
 			return true, s.handleHelp(ctx, bot, ev, isMaster)
 		case "/compact", "/压缩":
 			return true, s.handleCompact(ctx, bot, ev)
+		case "/笔记", "/note":
+			return true, s.handleNoteCommand(ctx, bot, ev)
 		case "/new", "/新会话":
 			return true, s.handleNewSession(bot, ev)
 		case "/sessions", "/历史会话":
@@ -86,6 +88,8 @@ func (s *Service) handleCommands(ctx context.Context, bot *core.Bot, ev *core.Ev
 		return true, s.handleGroupAICommand(bot, ev, arg)
 	case "/compact", "/压缩":
 		return true, s.handleCompact(ctx, bot, ev)
+	case "/笔记", "/note":
+		return true, s.handleNoteCommand(ctx, bot, ev)
 	case "/new", "/新会话":
 		return true, s.handleNewSession(bot, ev)
 	case "/sessions", "/历史会话":

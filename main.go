@@ -13,6 +13,7 @@ import (
 	"gobot/core"
 	"gobot/services/acp"
 	"gobot/services/ai"
+	"gobot/services/autonote"
 	"gobot/services/community"
 	"gobot/services/dashscope"
 	"gobot/services/file"
@@ -31,6 +32,7 @@ import (
 	memfile "gobot/store/memfile"
 	memstore "gobot/store/memory"
 	moodstore "gobot/store/mood"
+	"gobot/store/notewm"
 	"gobot/store/perm"
 	personastore "gobot/store/persona"
 	"gobot/store/provider"
@@ -172,6 +174,32 @@ func main() {
 				}
 				memFS.SetSearcher(memfile.NewHybridSearcher(memFS, vectorizer))
 				log.Printf("[memory] 文件记忆层已就绪: %s", memFS.Root())
+
+				// 自动笔记：每个作用域一个独立 memfile 根，后台 worker 消费有界队列。
+				// 水位落在 data.dir，重启后从上次处理的位置继续。
+				noteSvc := autonote.New(autonote.Config{
+					Enabled:    cfg.Memory.AutoEnabled == nil || *cfg.Memory.AutoEnabled,
+					Interval:   cfg.Memory.AutoInterval,
+					Root:       filepath.Join(filesDir, "scopes"),
+					Vectorizer: vectorizer,
+				})
+				if wm, werr := notewm.New(cfg.Data.Dir); werr != nil {
+					log.Printf("[memory] 笔记水位存储初始化失败，本次运行使用进程内水位: %v", werr)
+				} else {
+					noteSvc.SetWatermarks(wm)
+				}
+				aiSvc.SetNotes(noteSvc)
+				if noteSvc.Enabled() {
+					label := cfg.Memory.AutoModel
+					if label == "" {
+						label = "默认模型"
+					}
+					if bot.GoBackground(noteSvc.Run) {
+						log.Printf("[memory] 自动笔记已启用 (interval=%d 轮, model=%s)", noteSvc.Interval(), label)
+					}
+				} else {
+					log.Printf("[memory] 自动笔记已关闭（/笔记 仍可手动触发）")
+				}
 			}
 		}
 	}

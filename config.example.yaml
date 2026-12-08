@@ -64,6 +64,9 @@ memory:
   recall_limit: 5                    # 当前用户与会话，最多20条/1800字；无向量服务时本地检索
   files_dir: ""                      # 文件型记忆根目录(MEMORY.md/daily/digest/index)；空=data.dir/memory
   vision_model: ""                   # 仅 ai.image_mode=caption 时填写可用的识图转述模型
+  auto_enabled: true                 # 每 N 轮在后台把对话蒸馏成 daily 主题笔记(不占用主回复链路)
+  auto_interval: 5                   # 自动蒸馏间隔(用户发言轮次)；/笔记 可随时手动触发
+  auto_model: ""                     # 蒸馏专用小模型；空=当前默认模型(建议填便宜的小模型/低推理档)
 
 mood:
   enabled: true

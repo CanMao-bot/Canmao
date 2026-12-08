@@ -216,6 +216,32 @@ func modelFromCtx(ctx context.Context) string {
 	return ""
 }
 
+type ctxReasoningKey struct{}
+type ctxNoThinkingKey struct{}
+
+// WithReasoningEffort 覆盖本次请求的 reasoning_effort；空串表示明确不发送该
+// 字段（后台任务不应该继承主对话的高推理档）。
+func WithReasoningEffort(ctx context.Context, effort string) context.Context {
+	return context.WithValue(ctx, ctxReasoningKey{}, effort)
+}
+
+// WithoutThinking 显式关闭 thinking，供后台蒸馏等低成本请求使用。
+func WithoutThinking(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ctxNoThinkingKey{}, true)
+}
+
+func reasoningEffortFromCtx(ctx context.Context, fallback string) string {
+	if v, ok := ctx.Value(ctxReasoningKey{}).(string); ok {
+		return v
+	}
+	return fallback
+}
+
+func thinkingDisabledFromCtx(ctx context.Context) bool {
+	v, _ := ctx.Value(ctxNoThinkingKey{}).(bool)
+	return v
+}
+
 // Complete 返回模型完整回复消息(可能含 ToolCalls)
 func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool) (*Message, error) {
 	// Retries share the original request deadline instead of doubling the timeout.
@@ -242,16 +268,21 @@ func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool)
 		Stream          bool          `json:"stream"`
 	}{
 		Model:           model,
-		ReasoningEffort: c.cfg.ReasoningEffort,
+		ReasoningEffort: reasoningEffortFromCtx(ctx, c.cfg.ReasoningEffort),
 		Messages:        messages,
 		Tools:           tools,
 		MaxTokens:       c.cfg.MaxTokens,
 		Temperature:     c.cfg.Temperature,
 		Stream:          false,
 	}
-	if c.cfg.ThinkingEnabled != nil {
+	thinking := c.cfg.ThinkingEnabled
+	if thinkingDisabledFromCtx(ctx) {
+		disabled := false
+		thinking = &disabled
+	}
+	if thinking != nil {
 		mode := "disabled"
-		if *c.cfg.ThinkingEnabled {
+		if *thinking {
 			mode = "enabled"
 		}
 		req.Thinking = &thinkingMode{Type: mode}
