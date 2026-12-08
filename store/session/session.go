@@ -29,6 +29,7 @@ type Session struct {
 	UserID    string
 	Title     string
 	Summary   string
+	Mode      string // work|code; 空串表示使用配置默认值
 	Messages  []Message
 	CreatedAt int64
 	UpdatedAt int64
@@ -49,6 +50,7 @@ var sessionTables = map[string]string{
 			user_id TEXT NOT NULL DEFAULT '',
 			title TEXT DEFAULT '',
 			summary TEXT DEFAULT '',
+			mode TEXT NOT NULL DEFAULT '',
 			messages TEXT DEFAULT '[]',
 			created_at INTEGER DEFAULT 0,
 			updated_at INTEGER DEFAULT 0,
@@ -91,6 +93,7 @@ func New(dataDir string) (*Store, error) {
 		return nil, err
 	}
 	hasRevision := false
+	hasMode := false
 	for rows.Next() {
 		var cid, notnull, pk int
 		var name, typ string
@@ -101,10 +104,17 @@ func New(dataDir string) (*Store, error) {
 			return nil, err
 		}
 		hasRevision = hasRevision || name == "revision"
+		hasMode = hasMode || name == "mode"
 	}
 	rows.Close()
 	if !hasRevision {
 		if _, err := db.Exec(`ALTER TABLE sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0`); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+	if !hasMode {
+		if _, err := db.Exec(`ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT ''`); err != nil {
 			db.Close()
 			return nil, err
 		}
@@ -295,6 +305,27 @@ func (s *Store) GetCurrent(scope string, groupID, userID string, defaultTitle st
 	return ses, nil
 }
 
+// Lookup 只读取当前会话；不存在时返回 nil，不创建任何记录。
+// 供只读检查（如群级模式判断）使用，避免为不存在的会话产生副作用。
+func (s *Store) Lookup(scope string, groupID, userID string) (*Session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var curID int64
+	err := s.db.QueryRow(`SELECT current_id FROM session_state WHERE scope=? AND group_id=? AND user_id=?`,
+		scope, groupID, userID).Scan(&curID)
+	if err == sql.ErrNoRows || curID == 0 {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	ses, err := s.getByIDLocked(curID)
+	if err != nil || ses == nil || !ses.BelongsTo(scope, groupID, userID) {
+		return nil, err
+	}
+	return ses, nil
+}
+
 // Create 新建一个会话并切换为当前
 func (s *Store) Create(scope string, groupID, userID string, title string) (*Session, error) {
 	s.mu.Lock()
@@ -322,7 +353,7 @@ func (s *Store) createLocked(scope string, groupID, userID string, title string)
 // List 列出该用户的所有会话(不含消息, 仅元数据)
 func (s *Store) List(scope string, groupID, userID string) ([]Session, error) {
 	rows, err := s.db.Query(
-		`SELECT id, scope, group_id, user_id, title, summary, created_at, updated_at FROM sessions
+		`SELECT id, scope, group_id, user_id, title, summary, mode, created_at, updated_at FROM sessions
 		 WHERE scope=? AND group_id=? AND user_id=? ORDER BY updated_at DESC`,
 		scope, groupID, userID)
 	if err != nil {
@@ -332,7 +363,7 @@ func (s *Store) List(scope string, groupID, userID string) ([]Session, error) {
 	var out []Session
 	for rows.Next() {
 		var se Session
-		if err := rows.Scan(&se.ID, &se.Scope, &se.GroupID, &se.UserID, &se.Title, &se.Summary, &se.CreatedAt, &se.UpdatedAt); err != nil {
+		if err := rows.Scan(&se.ID, &se.Scope, &se.GroupID, &se.UserID, &se.Title, &se.Summary, &se.Mode, &se.CreatedAt, &se.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, se)
@@ -351,8 +382,8 @@ func (s *Store) getByIDLocked(id int64) (*Session, error) {
 	var se Session
 	var raw string
 	err := s.db.QueryRow(
-		`SELECT id, scope, group_id, user_id, title, summary, messages, created_at, updated_at, revision FROM sessions WHERE id=?`,
-		id).Scan(&se.ID, &se.Scope, &se.GroupID, &se.UserID, &se.Title, &se.Summary, &raw, &se.CreatedAt, &se.UpdatedAt, &se.Revision)
+		`SELECT id, scope, group_id, user_id, title, summary, mode, messages, created_at, updated_at, revision FROM sessions WHERE id=?`,
+		id).Scan(&se.ID, &se.Scope, &se.GroupID, &se.UserID, &se.Title, &se.Summary, &se.Mode, &raw, &se.CreatedAt, &se.UpdatedAt, &se.Revision)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
@@ -428,6 +459,25 @@ func (s *Store) Rename(id int64, title string) error {
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`UPDATE sessions SET title=?, updated_at=? WHERE id=?`, title, time.Now().Unix(), id)
 	return err
+}
+
+// SetMode 持久化会话模式(work|code)。重启后由 GetCurrent/Get 读回。
+func (s *Store) SetMode(id int64, mode string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`UPDATE sessions SET mode=?, updated_at=?, revision=revision+1 WHERE id=?`,
+		mode, time.Now().Unix(), id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrNotOwned
+	}
+	return nil
 }
 
 // Delete 删除会话

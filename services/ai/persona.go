@@ -47,14 +47,13 @@ func (m *PersonaManager) SetBase(base string) error {
 	return m.store.Save(p)
 }
 
-// InjectPrompt 将人设注入 system prompt
-func (m *PersonaManager) InjectPrompt(base string) string {
+// Block 返回当前人设文本块；没有人设内容时返回空串。
+func (m *PersonaManager) Block() string {
 	p, err := m.store.Load()
 	if err != nil || p == nil {
-		return base
+		return ""
 	}
 	var b strings.Builder
-	b.WriteString("=== 你的设定(人设) ===\n")
 	if p.Base != "" {
 		b.WriteString(p.Base + "\n")
 	}
@@ -71,9 +70,21 @@ func (m *PersonaManager) InjectPrompt(base string) string {
 		}
 	}
 	if b.Len() == 0 {
+		return ""
+	}
+	return "=== 你的设定(人设) ===\n" + b.String()
+}
+
+// InjectPrompt 将人设注入 system prompt
+func (m *PersonaManager) InjectPrompt(base string) string {
+	block := m.Block()
+	if block == "" {
 		return base
 	}
-	return base + "\n\n" + b.String()
+	if base == "" {
+		return block
+	}
+	return base + "\n\n" + block
 }
 
 // MaybeSelfImprove 每隔N条消息反思一次对话, 自我优化人设

@@ -158,3 +158,54 @@ func TestRevisionMigratesExistingDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSessionModePersistsAcrossReopen(t *testing.T) {
+	dir := t.TempDir()
+	s, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ses, err := s.GetCurrent("group", "10", "", "会话")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ses.Mode != "" {
+		t.Fatalf("新会话 mode 应为空, got %q", ses.Mode)
+	}
+	if err := s.SetMode(ses.ID, "code"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	got, err := reopened.GetCurrent("group", "10", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Mode != "code" {
+		t.Fatalf("重启后 mode = %q, want code", got.Mode)
+	}
+	if err := reopened.SetMode(99999, "work"); !errors.Is(err, ErrNotOwned) {
+		t.Fatalf("不存在的会话应返回 ErrNotOwned, got %v", err)
+	}
+}
+
+func TestLookupDoesNotCreateSession(t *testing.T) {
+	s := newStore(t)
+	if ses, err := s.Lookup("group", "10", ""); err != nil || ses != nil {
+		t.Fatalf("Lookup 不应创建会话: %+v %v", ses, err)
+	}
+	list, err := s.List("group", "10", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 0 {
+		t.Fatalf("Lookup 产生了 %d 条会话", len(list))
+	}
+}

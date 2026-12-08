@@ -237,7 +237,7 @@ func (s *Service) fitContext(ctx context.Context, ses *session.Session, build fu
 // buildContextMessages 组装发给 LLM 的完整消息: 摘要作为前置上下文 + 窗口消息
 // memText 非空时, 长期记忆作为"背景参考"插入在 system prompt/摘要之后、历史消息之前
 func (s *Service) buildContextMessages(ses *session.Session, memText string) []Message {
-	msgs := []Message{{Role: "system", Content: s.systemPrompt()}}
+	msgs := []Message{{Role: "system", Content: s.systemPrompt(ses)}}
 	if ses.Summary != "" {
 		msgs = append(msgs, Message{Role: "system", Content: "[前情摘要]\n" + ses.Summary})
 	}

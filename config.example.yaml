@@ -40,6 +40,9 @@ ai:
     1. 当用户请求的信息不完整时, 使用 ask_user 工具一次性提出所有需要确认的问题, 等用户统一回答后再继续。
     2. 调用工具执行具体操作。真实主人发起的操作免审核；其他用户由工具执行器按规则审核，无需你额外询问批准。
     3. 回答要直接给出结果, 不要长篇解释过程。
+  mode_default: work        # 默认会话模式: work(工作) / code(代码); 会话内可用 /mode 或 switch_mode 切换
+  mode_locked: []           # 这些群的群标识不允许切换模式, 例: ["GROUP_OPENID"]
+  prompt_dir: "./prompts"   # 提示词目录(相对配置文件); work.md/code.md 支持 fsnotify 热加载
   max_tokens: 2048
   temperature: 0.7
   timeout: 120

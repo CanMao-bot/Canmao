@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -152,26 +153,67 @@ type DataConfig struct {
 }
 
 type AIConfig struct {
-	BaseURL          string   `yaml:"base_url"`
-	APIKey           string   `yaml:"api_key"`
-	Model            string   `yaml:"model"`
-	ReasoningEffort  string   `yaml:"reasoning_effort"` // 按提供商协议传递；空值不发送
-	ThinkingEnabled  *bool    `yaml:"thinking_enabled"` // nil省略；兼容thinking.type=enabled/disabled
-	CommandReview    string   `yaml:"command_review"`   // manual=人工审批 / ai=独立模型审核命令
-	ImageMode        string   `yaml:"image_mode"`       // native=原图交给当前模型 / caption=独立模型转述
-	SystemPrompt     string   `yaml:"system_prompt"`
-	MaxTokens        int      `yaml:"max_tokens"`
-	Temperature      float64  `yaml:"temperature"`
-	Timeout          int      `yaml:"timeout"`
-	DefaultOn        bool     `yaml:"default_on"`
-	MaxHistory       int      `yaml:"max_history"`
-	CompactToken     int      `yaml:"compact_token"`
-	SessionMode      string   `yaml:"session_mode"`      // group: merged=全群合并 / separate=按用户独立
-	MentionOnly      bool     `yaml:"mention_only"`      // 群内仅 @bot 时响应
-	ReplyProbability *float64 `yaml:"reply_probability"` // 群消息概率触发 AI(0~1, 0=禁用), nil=默认全触发
-	ContextWindow    int      `yaml:"context_window"`    // 模型上下文窗口 token 数
-	MaxIterations    int      `yaml:"max_iterations"`    // Agent 工具调用最大轮数
-	ToolResultMax    int      `yaml:"tool_result_max"`   // 工具结果最大字符数(超出截断)
+	BaseURL          string           `yaml:"base_url"`
+	APIKey           string           `yaml:"api_key"`
+	Model            string           `yaml:"model"`
+	ReasoningEffort  string           `yaml:"reasoning_effort"` // 按提供商协议传递；空值不发送
+	ThinkingEnabled  *bool            `yaml:"thinking_enabled"` // nil省略；兼容thinking.type=enabled/disabled
+	CommandReview    string           `yaml:"command_review"`   // manual=人工审批 / ai=独立模型审核命令
+	ImageMode        string           `yaml:"image_mode"`       // native=原图交给当前模型 / caption=独立模型转述
+	SystemPrompt     string           `yaml:"system_prompt"`
+	MaxTokens        int              `yaml:"max_tokens"`
+	Temperature      float64          `yaml:"temperature"`
+	Timeout          int              `yaml:"timeout"`
+	DefaultOn        bool             `yaml:"default_on"`
+	MaxHistory       int              `yaml:"max_history"`
+	CompactToken     int              `yaml:"compact_token"`
+	SessionMode      string           `yaml:"session_mode"`      // group: merged=全群合并 / separate=按用户独立
+	MentionOnly      bool             `yaml:"mention_only"`      // 群内仅 @bot 时响应
+	ReplyProbability *float64         `yaml:"reply_probability"` // 群消息概率触发 AI(0~1, 0=禁用), nil=默认全触发
+	ContextWindow    int              `yaml:"context_window"`    // 模型上下文窗口 token 数
+	MaxIterations    int              `yaml:"max_iterations"`    // Agent 工具调用最大轮数
+	ToolResultMax    int              `yaml:"tool_result_max"`   // 工具结果最大字符数(超出截断)
+	ModeDefault      string           `yaml:"mode_default"`      // 默认会话模式: work|code
+	ModeLocked       ModeLockedGroups `yaml:"mode_locked"`       // 这些群不许切换模式
+	PromptDir        string           `yaml:"prompt_dir"`        // 提示词目录, 空值用 prompts
+}
+
+// ModeLockedGroups 支持 YAML 列表或逗号/空格分隔的字符串。
+type ModeLockedGroups []string
+
+func (m *ModeLockedGroups) UnmarshalYAML(node *yaml.Node) error {
+	switch node.Kind {
+	case yaml.SequenceNode:
+		var list []string
+		if err := node.Decode(&list); err != nil {
+			return err
+		}
+		*m = normalizeGroupIDs(list)
+		return nil
+	case yaml.ScalarNode:
+		var raw string
+		if err := node.Decode(&raw); err != nil {
+			return err
+		}
+		*m = normalizeGroupIDs(strings.Fields(strings.NewReplacer(",", " ", ";", " ").Replace(raw)))
+		return nil
+	default:
+		return fmt.Errorf("ai.mode_locked 须为群标识列表或逗号分隔的字符串")
+	}
+}
+
+func normalizeGroupIDs(list []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(list))
+	for _, id := range list {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
 }
 
 type MCPConfig struct {
@@ -211,11 +253,15 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.AI.CommandReview != "manual" && cfg.AI.CommandReview != "ai" {
 		return nil, fmt.Errorf("ai.command_review 须为 manual 或 ai")
 	}
+	if cfg.AI.ModeDefault != "work" && cfg.AI.ModeDefault != "code" {
+		return nil, fmt.Errorf("ai.mode_default 须为 work 或 code")
+	}
 	abs, err := filepath.Abs(path)
 	if err == nil {
 		cfg.Data.Dir = absDir(filepath.Dir(abs), cfg.Data.Dir)
 		cfg.Skills.Dir = absDir(filepath.Dir(abs), cfg.Skills.Dir)
 		cfg.Plugin.Dir = absDir(filepath.Dir(abs), cfg.Plugin.Dir)
+		cfg.AI.PromptDir = absDir(filepath.Dir(abs), cfg.AI.PromptDir)
 		if cfg.Workspace.Dir != "" {
 			cfg.Workspace.Dir = absDir(filepath.Dir(abs), cfg.Workspace.Dir)
 		}
@@ -265,6 +311,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.AI.SessionMode == "" {
 		c.AI.SessionMode = "merged"
+	}
+	if c.AI.ModeDefault == "" {
+		c.AI.ModeDefault = "work"
+	}
+	if c.AI.PromptDir == "" {
+		c.AI.PromptDir = "prompts"
 	}
 	if c.AI.ReplyProbability == nil {
 		v := 1.0 // 默认全触发
