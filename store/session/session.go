@@ -427,47 +427,45 @@ func parseLegacyKey(key string) (scope string, groupID, userID string) {
 func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) create(scope string, groupID, userID string, title string) (*Session, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now().Unix()
-	res, err := s.db.Exec(
-		`INSERT INTO sessions(scope, group_id, user_id, title, messages, created_at, updated_at) VALUES(?,?,?,?,?,?,?)`,
-		scope, groupID, userID, title, "[]", now, now)
-	if err != nil {
-		return nil, err
-	}
-	id, _ := res.LastInsertId()
-	// 设为当前会话
-	_, err = s.db.Exec(`INSERT OR REPLACE INTO session_state(scope, group_id, user_id, current_id) VALUES(?,?,?,?)`,
-		scope, groupID, userID, id)
-	if err != nil {
-		return nil, err
-	}
-	return &Session{ID: id, Scope: scope, GroupID: groupID, UserID: userID, Title: title, Messages: []Message{}, CreatedAt: now, UpdatedAt: now}, nil
+	return s.Create(scope, groupID, userID, title)
 }
 
-// GetCurrent 获取当前会话, 不存在则创建
+// GetCurrent 获取当前会话, 不存在则创建。
+//
+// 读 current_id 与"不存在就创建"必须在同一个 BEGIN IMMEDIATE 事务里：
+// mu 只保护进程内，两个进程打开同一个 db 时，双方都可能读到空指针再各建
+// 一个会话，后写的覆盖指针，先写的变成孤儿。写锁在事务起点就拿到，第二个
+// 进程会等第一个提交，然后看到真实结果。
 func (s *Store) GetCurrent(scope string, groupID, userID string, defaultTitle string) (*Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var curID int64
-	err := s.db.QueryRow(`SELECT current_id FROM session_state WHERE scope=? AND group_id=? AND user_id=?`,
-		scope, groupID, userID).Scan(&curID)
-	if err != nil && err != sql.ErrNoRows {
-		return nil, err
-	}
-	if err == sql.ErrNoRows || curID == 0 {
-		return s.createLocked(scope, groupID, userID, defaultTitle)
-	}
-	ses, err := s.getByIDLocked(curID)
-	if err != nil {
-		return nil, err
-	}
-	if ses == nil || !ses.BelongsTo(scope, groupID, userID) {
-		return s.createLocked(scope, groupID, userID, defaultTitle)
-	}
-	return ses, nil
+	var out *Session
+	err := s.withImmediateTx(func(tx *txConn) error {
+		var curID int64
+		err := tx.QueryRow(`SELECT current_id FROM session_state WHERE scope=? AND group_id=? AND user_id=?`,
+			scope, groupID, userID).Scan(&curID)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if err == nil && curID != 0 {
+			ses, err := getByID(tx, curID)
+			if err != nil {
+				return err
+			}
+			if ses != nil && ses.BelongsTo(scope, groupID, userID) {
+				out = ses
+				return nil
+			}
+		}
+		ses, err := createInTx(tx, scope, groupID, userID, defaultTitle)
+		if err != nil {
+			return err
+		}
+		out = ses
+		return nil
+	})
+	return out, err
 }
 
 // Lookup 只读取当前会话；不存在时返回 nil，不创建任何记录。
@@ -495,21 +493,32 @@ func (s *Store) Lookup(scope string, groupID, userID string) (*Session, error) {
 func (s *Store) Create(scope string, groupID, userID string, title string) (*Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.createLocked(scope, groupID, userID, title)
+	var out *Session
+	err := s.withImmediateTx(func(tx *txConn) error {
+		var err error
+		out, err = createInTx(tx, scope, groupID, userID, title)
+		return err
+	})
+	return out, err
 }
 
-func (s *Store) createLocked(scope string, groupID, userID string, title string) (*Session, error) {
+// createInTx 在调用方的事务里插入会话并设置当前指针。
+// 两条语句必须同一事务：中间崩溃会留下 List 里能看到的孤儿会话；合并后
+// WAL 下也只提交一次（一次 fsync）。
+func createInTx(tx *txConn, scope string, groupID, userID string, title string) (*Session, error) {
 	now := time.Now().Unix()
-	res, err := s.db.Exec(
+	res, err := tx.Exec(
 		`INSERT INTO sessions(scope, group_id, user_id, title, messages, created_at, updated_at) VALUES(?,?,?,?,?,?,?)`,
 		scope, groupID, userID, title, "[]", now, now)
 	if err != nil {
 		return nil, err
 	}
-	id, _ := res.LastInsertId()
-	_, err = s.db.Exec(`INSERT OR REPLACE INTO session_state(scope, group_id, user_id, current_id) VALUES(?,?,?,?)`,
-		scope, groupID, userID, id)
+	id, err := res.LastInsertId()
 	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO session_state(scope, group_id, user_id, current_id) VALUES(?,?,?,?)`,
+		scope, groupID, userID, id); err != nil {
 		return nil, err
 	}
 	return &Session{ID: id, Scope: scope, GroupID: groupID, UserID: userID, Title: title, Messages: []Message{}, CreatedAt: now, UpdatedAt: now}, nil
@@ -544,9 +553,13 @@ func (s *Store) Get(id int64) (*Session, error) {
 }
 
 func (s *Store) getByIDLocked(id int64) (*Session, error) {
+	return getByID(s.db, id)
+}
+
+func getByID(q queryer, id int64) (*Session, error) {
 	var se Session
 	var raw string
-	err := s.db.QueryRow(
+	err := q.QueryRow(
 		`SELECT id, scope, group_id, user_id, title, summary, mode, messages, created_at, updated_at, revision FROM sessions WHERE id=?`,
 		id).Scan(&se.ID, &se.Scope, &se.GroupID, &se.UserID, &se.Title, &se.Summary, &se.Mode, &raw, &se.CreatedAt, &se.UpdatedAt, &se.Revision)
 	if err != nil {
@@ -561,20 +574,24 @@ func (s *Store) getByIDLocked(id int64) (*Session, error) {
 	return &se, nil
 }
 
-// Switch 切换当前会话
+// Switch 切换当前会话。归属校验与指针写入必须在同一事务内：
+// 校验通过后另一进程可能删掉会话或切走指针，分开写会把旧判断落成新状态
+// （lost update）。IMMEDIATE 事务保证校验时持有写锁。
 func (s *Store) Switch(scope string, groupID, userID string, id int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	se, err := s.getByIDLocked(id)
-	if err != nil {
+	return s.withImmediateTx(func(tx *txConn) error {
+		se, err := getByID(tx, id)
+		if err != nil {
+			return err
+		}
+		if se == nil || !se.BelongsTo(scope, groupID, userID) {
+			return ErrNotOwned
+		}
+		_, err = tx.Exec(`INSERT OR REPLACE INTO session_state(scope, group_id, user_id, current_id) VALUES(?,?,?,?)`,
+			scope, groupID, userID, id)
 		return err
-	}
-	if se == nil || !se.BelongsTo(scope, groupID, userID) {
-		return ErrNotOwned
-	}
-	_, err = s.db.Exec(`INSERT OR REPLACE INTO session_state(scope, group_id, user_id, current_id) VALUES(?,?,?,?)`,
-		scope, groupID, userID, id)
-	return err
+	})
 }
 
 // Append 追加消息到指定会话

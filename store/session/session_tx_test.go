@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -285,4 +286,122 @@ func TestMigrateLegacyRecoversFromHalfMigratedDatabase(t *testing.T) {
 	}
 	defer s.Close()
 	assertMigrated(t, s)
+}
+
+// ---- 事务原子性 ----
+
+// TestCreateIsAtomicWhenStateWriteFails 用触发器让第二条语句失败：
+// 第一条 INSERT 必须随事务回滚，不能留下孤儿会话。
+func TestCreateIsAtomicWhenStateWriteFails(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.db.Exec(`CREATE TRIGGER b7_fail_state BEFORE INSERT ON session_state
+		BEGIN SELECT RAISE(ABORT, 'b7 forced failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create("private", "", "9", "x"); err == nil {
+		t.Fatal("session_state 写入失败时 Create 必须返回错误")
+	}
+	var sessions, states int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&sessions); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM session_state`).Scan(&states); err != nil {
+		t.Fatal(err)
+	}
+	if sessions != 0 || states != 0 {
+		t.Fatalf("事务未回滚: sessions=%d session_state=%d", sessions, states)
+	}
+	if _, err := s.db.Exec(`DROP TRIGGER b7_fail_state`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create("private", "", "9", "x"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ---- 跨 Store 实例：同一 db 文件，各自一个连接池 ----
+
+func openTwoStores(t *testing.T, dir string) (*Store, *Store) {
+	t.Helper()
+	a, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close() })
+	b, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	return a, b
+}
+
+// TestGetCurrentHasSingleWinnerAcrossStores 把 B5 里"只有跨进程才炸"的
+// check-then-create 变成可复现用例：两个 Store 同时 GetCurrent，只能产生
+// 一个会话、一个当前指针，不能有孤儿行。
+func TestGetCurrentHasSingleWinnerAcrossStores(t *testing.T) {
+	dir := t.TempDir()
+	a, b := openTwoStores(t, dir)
+	for round := 0; round < 5; round++ {
+		gid := fmt.Sprintf("%d", 40+round)
+		const workers = 8
+		start := make(chan struct{})
+		ids := make([]int64, workers)
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				st := a
+				if i%2 == 1 {
+					st = b
+				}
+				ses, err := st.GetCurrent("group", gid, "", "并发会话")
+				if err != nil {
+					errs[i] = err
+					return
+				}
+				ids[i] = ses.ID
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("round %d worker %d: %v", round, i, err)
+			}
+		}
+		winner := ids[0]
+		for i, id := range ids {
+			if id != winner {
+				t.Fatalf("round %d: 出现了多个会话 id %v", round, ids)
+			}
+			if id == 0 {
+				t.Fatalf("round %d worker %d 未返回会话", round, i)
+			}
+		}
+		var sessions, orphans int
+		if err := a.db.QueryRow(`SELECT COUNT(*) FROM sessions WHERE scope='group' AND group_id=?`, gid).Scan(&sessions); err != nil {
+			t.Fatal(err)
+		}
+		if sessions != 1 {
+			t.Fatalf("round %d: 产生 %d 个会话", round, sessions)
+		}
+		if err := a.db.QueryRow(`SELECT COUNT(*) FROM sessions s LEFT JOIN session_state st
+			ON st.current_id=s.id WHERE s.scope='group' AND s.group_id=? AND st.current_id IS NULL`, gid).Scan(&orphans); err != nil {
+			t.Fatal(err)
+		}
+		if orphans != 0 {
+			t.Fatalf("round %d: 有 %d 个孤儿会话", round, orphans)
+		}
+		var current int64
+		if err := a.db.QueryRow(`SELECT current_id FROM session_state WHERE scope='group' AND group_id=?`, gid).Scan(&current); err != nil {
+			t.Fatal(err)
+		}
+		if current != winner {
+			t.Fatalf("round %d: current_id=%d, want %d", round, current, winner)
+		}
+	}
 }
