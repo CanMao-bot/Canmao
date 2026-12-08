@@ -8,21 +8,17 @@ import (
 	"sync"
 )
 
-// DefaultRRFK 是 RRF 的平滑常数，60 是检索界常用默认值。
-const DefaultRRFK = 60.0
-
-// HybridSearcher 做 BM25 + 向量双通道召回，再用 RRF 融合，
+// HybridSearcher 做 BM25 + 向量双通道召回，再用通道内归一化加权融合，
 // 最后对每条结果做“文件存在 / 行号有效”的二次校验。
 type HybridSearcher struct {
 	fs     *FS
 	vec    Vectorizer
 	logger *log.Logger
-	rrfK   float64
 	mu     sync.Mutex
 }
 
 func NewHybridSearcher(fs *FS, vec Vectorizer) *HybridSearcher {
-	return &HybridSearcher{fs: fs, vec: vec, logger: log.Default(), rrfK: DefaultRRFK}
+	return &HybridSearcher{fs: fs, vec: vec, logger: log.Default()}
 }
 
 // SetLogger 允许测试或上层注入日志器（WARN 会写到这里）。
@@ -84,7 +80,7 @@ func (h *HybridSearcher) Search(ctx context.Context, query string, opts SearchOp
 		return nil, err
 	}
 	stats := buildBM25Stats(idx)
-	terms := uniqueTokens(Tokenize(query))
+	terms := QueryTerms(query)
 	topK := opts.MaxResults * 4
 	if topK < 20 {
 		topK = 20
@@ -94,7 +90,7 @@ func (h *HybridSearcher) Search(ctx context.Context, query string, opts SearchOp
 	}
 	bm25Hits := rankBM25(idx, stats, terms, opts.Filter, topK)
 	vectorHits := h.rankVectors(ctx, idx, query, opts.Filter, topK)
-	fused := FuseRRF(h.rrfK, bm25Hits, vectorHits)
+	fused := FuseChannels(bm25Hits, vectorHits)
 	return h.materialize(fused, opts), nil
 }
 
@@ -108,7 +104,7 @@ func rankBM25(idx *IndexData, stats *bm25Stats, terms []string, filter Filter, l
 		if !filter.Match(fm) {
 			continue
 		}
-		score := stats.score(c.TF, c.Length, terms)
+		score := stats.score(c.TF, c.Meta, c.Length, terms)
 		if score <= 0 {
 			continue
 		}
@@ -271,12 +267,24 @@ func (h *HybridSearcher) rankVectors(ctx context.Context, idx *IndexData, query 
 	return hits
 }
 
-// FuseRRF 用 reciprocal rank fusion 合并多路排序结果。
-// 同一段（路径+行号区间）在多路出现会累加分数，并保留全部来源。
-func FuseRRF(k float64, lists ...[]Hit) []Hit {
-	if k <= 0 {
-		k = DefaultRRFK
-	}
+// FuseChannels 把多路候选按“通道内归一化 + 通道可信度加权”合并成一路。
+// 最终分数 = Σ_c weight_c × conf_c，其中：
+//
+//	conf_c   = 该通道内把分数 min-max 归一到 [0,1] 后的值，保持通道内名次不变，
+//	           但保留名次之间的相对差距；
+//	weight_c = 该通道分数的相对分散度 (s1-sN)/s1，一个分数几乎持平的通道
+//	           等于没在区分，票权自然接近 0。
+//
+// 为什么不再用 RRF（k=60 的倒数名次）：
+//   - k=60 时单通道第 1 名恒为 1/61≈0.0164，前 20 名全挤在 0.011~0.016 之间，
+//     BM25 内部“37 分 vs 16 分”的强弱差距被抹平成千分位噪声；
+//   - 两路等权求和，只要某条切块在另一路也出现过一次，1/(60+r1)+1/(60+r2)
+//     就能超过另一路的真正第 1 名。实测中“0.0287 的不相关切块置顶”正是这样来的：
+//     它在 BM25 排第 17、在退化向量通道排第 3，合并后反超 BM25 第 1。
+//
+// 归一化后融合保留了“两路都命中=双份票”的直觉，同时不会再让一个
+// 几乎不区分的通道投票表决。分数范围仍在 [0, 通道数) 内，min_score 语义不变。
+func FuseChannels(lists ...[]Hit) []Hit {
 	type agg struct {
 		hit     Hit
 		score   float64
@@ -285,7 +293,28 @@ func FuseRRF(k float64, lists ...[]Hit) []Hit {
 	merged := map[string]*agg{}
 	var order []string
 	for _, list := range lists {
-		for rank, hit := range list {
+		if len(list) == 0 {
+			continue
+		}
+		first := list[0].Score
+		last := list[len(list)-1].Score
+		if first <= 0 {
+			continue
+		}
+		// span=0 表示这一路内部完全不分高低：票权为 0（单条候选除外）。
+		span := first - last
+		weight := 0.0
+		if span > 0 {
+			weight = span / first
+		}
+		if len(list) == 1 {
+			weight = 1
+		}
+		for _, hit := range list {
+			conf := 1.0
+			if len(list) > 1 && span > 0 {
+				conf = (hit.Score - last) / span
+			}
 			key := chunkKey(hit.Path, hit.StartLine, hit.EndLine)
 			a, ok := merged[key]
 			if !ok {
@@ -293,7 +322,8 @@ func FuseRRF(k float64, lists ...[]Hit) []Hit {
 				merged[key] = a
 				order = append(order, key)
 			}
-			a.score += 1 / (k + float64(rank+1))
+			a.score += weight * conf
+			// 融合后分数已不是某一路的原始分，但保留“哪一路把它带进来”的痕迹。
 			for _, o := range hit.Origins {
 				a.origins[o] = true
 			}

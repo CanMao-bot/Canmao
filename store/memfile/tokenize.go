@@ -92,6 +92,38 @@ func splitAlphaDigits(s string) (letters, digits string) {
 	return l.String(), d.String()
 }
 
+// QueryTerms 是“贴到查询上”的分词策略：在 Tokenize 的结果里，
+// 只要有双字或拉丁词，就丢掉同一段汉字里的单字。
+//
+// 依据：索引端同时存单字与双字是为了召回（查“记忆”能命中“记忆层”附近的词），
+// 但查询端的单字会和双字重复计数同一处证据 —— 查询“记忆层 文件 设计优先级”
+// 会变成 17 个词项，其中 9 个是“文/件/设/计”这类到处都有的单字，它们的 IDF
+// 之和足以让一段只是“字都出现过”的无关长文盖过真正讨论该主题的短笔记。
+// 双字已经能精确表达“相邻”这一语义，单字只在查不到任何双字/拉丁词时兜底。
+func QueryTerms(text string) []string {
+	tokens := Tokenize(text)
+	hasStrong := false
+	for _, t := range tokens {
+		if !isSingleHan(t) {
+			hasStrong = true
+			break
+		}
+	}
+	out := make([]string, 0, len(tokens))
+	for _, t := range tokens {
+		if hasStrong && isSingleHan(t) {
+			continue
+		}
+		out = append(out, t)
+	}
+	return uniqueTokens(out)
+}
+
+func isSingleHan(tok string) bool {
+	r := []rune(tok)
+	return len(r) == 1 && unicode.Is(unicode.Han, r[0])
+}
+
 // uniqueTokens 去重，避免查询里重复的词把 BM25 分数叠加放大。
 func uniqueTokens(tokens []string) []string {
 	seen := make(map[string]bool, len(tokens))

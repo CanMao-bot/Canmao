@@ -11,6 +11,10 @@ var ErrNoSearcher = errors.New("memfile: 未配置检索器")
 
 // SearchOptions 是检索参数。MinScore 默认 0，表示不额外抬高门槛；
 // Status 为空只返回 active，传 "all" 或 "*" 可查全部（含 superseded/invalid）。
+//
+// score 是“通道内归一化后再按通道可信度加权”的融合分（见 FuseChannels）：
+// 单条候选的分数落在 [0, 通道数) 之间，同一查询内可比，跨查询不可比。
+// 它表达的是“相对置信度”，不是概率，也不是某一路的原始分。
 type SearchOptions struct {
 	Filter
 	MaxResults  int
