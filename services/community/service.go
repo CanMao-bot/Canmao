@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 	_ "time/tzdata"
 
@@ -22,6 +23,11 @@ type Service struct {
 	loc             *time.Location
 	now             func() time.Time
 	moderationSlots chan struct{}
+
+	// 菜单分页状态只活在本进程内: 用户手输「下一页」时需要知道当前页。
+	// key 是会话+用户, 存 category/page。不做持久化, 重启后从第一页开始。
+	menuMu    sync.Mutex
+	menuPages map[string]menuPageState
 }
 
 func New(bot *core.Bot, store *data.Store, permissions *perm.Store) (*Service, error) {
@@ -33,7 +39,7 @@ func New(bot *core.Bot, store *data.Store, permissions *perm.Store) (*Service, e
 	if err != nil {
 		return nil, fmt.Errorf("群娱时区: %w", err)
 	}
-	return &Service{bot: bot, store: store, perm: permissions, loc: loc, now: time.Now, moderationSlots: make(chan struct{}, 8)}, nil
+	return &Service{bot: bot, store: store, perm: permissions, loc: loc, now: time.Now, moderationSlots: make(chan struct{}, 8), menuPages: map[string]menuPageState{}}, nil
 }
 func (s *Service) Name() string           { return "community" }
 func (s *Service) master(uid string) bool { return uid != "" && uid == s.bot.Cfg.Bot.MasterID }

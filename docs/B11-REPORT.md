@@ -109,3 +109,105 @@ ok  	gobot/services/ai	46.627s
 
 改动文件：`services/ai/progress.go`、`progress_test.go`、`progress_leak_test.go`、
 `executor.go`、`service.go`、`report.go`。
+
+## 二、群娱菜单 markdown 分组 + 分页
+
+### 2.1 生成处
+
+群娱菜单在 `services/community/menu.go`：
+
+- 条目数据：`menuItems`（第 16 行起）；
+- 指令入口：`func (s *Service) menu`；
+- 渲染：B11 新增 `renderMenu`。
+
+原实现把 `【分类】用法` 逐行拼成纯文本，再 `bot.Reply`。B11 改成 markdown：
+
+```markdown
+# 罐头喵 · 功能菜单
+
+> 娱乐数据范围：group:10
+
+**娱乐**
+
+- 签到 / 查询
+- 今日人品 / 抽签
+...
+
+> 第 1/4 页 · 回复「下一页」继续，回复「菜单 N」跳页
+
+> 我的权限 / 运行状态；AI 帮助用 /help
+```
+
+- 标题：`#`；
+- 分组：`**粗体行**`，跨页续排时写 `**娱乐（续）**`；
+- 条目：`- ` 无序列表；
+- 说明/页码：`> ` 引用块；
+- 没有任何按钮或卡片回调（§11 已证实 keyboard 报文 200 但端上不渲染）。
+
+### 2.2 分页
+
+- 每页 `menuPageSize = 10` 条。
+- 翻页指令**全部是纯文本可手输**：
+  - `下一页` / `下页` / `菜单下一页` / `功能下一页`
+  - `上一页` / `上页` / `菜单上一页` / `功能上一页`
+  - `菜单 2` / `功能 2` / `第2页` / `娱乐功能 2`
+- 页码解析在 `parseMenuRequest`；越界统一夹到 `[1, total]`（0/负数→第 1 页，
+  超过末页→末页），并在状态里记录夹取后的页码，所以末页继续「下一页」不会跳到不存在的页。
+- 翻页状态只活在本进程：`Service.menuPages`，key 为 `g:<群>|u:<用户>` 或 `p:<用户>`。
+  没有打开过菜单时单独一句「下一页」不劫持（返回 false，交给后续服务）。
+- 自定义菜单模板仍保留：`$菜单$` 替换成当前页的 md 块。
+
+### 2.3 降级链复用（没有新造开关）
+
+菜单发送仍走原有两条路：
+
+- 无自定义模板：`s.bot.Reply` → adapter `sendChunk`；
+- 有自定义模板：`s.plain` → `SendGroupMsg`/`SendPrivateMsg` 的 `TextSegment` → 同样进入 `sendChunk`。
+
+`adapter.sendChunk` 已有逻辑（`adapter/qqbot.go:549`）：
+
+1. `markdownUsable() && hasMarkdownSyntax(chunk)` → `msg_type=2`；
+2. 平台返回 `markdownRejected` 错误码（`40034127` / `40034105` / `40011000`）→
+   `disableMarkdown(code)` 记住 `markdownOff`，并用 `plainText(chunk)` 同内容重发一次。
+
+B11 **没有改** `markdownOff` 记忆逻辑，也没有新增开关；只是让菜单正文带上 md 结构，
+因此自动进入 B8 的主路径/降级路径。
+
+### 2.4 测试
+
+`services/community/menu_md_test.go`（新）：
+
+- `TestMenuUsesMarkdownStructure`：断言 `#` 标题、`**娱乐**`、`- 签到 / 查询`、`> 引用`、
+  `> 第 1/N 页` 与可手输的「下一页」提示；第一页条目数等于 `menuPageSize`。
+- `TestMenuPagingByTypedText`：`菜单`→`下一页`→`上一页`→`菜单 N`→末页继续下一页→`菜单 0`→`第2页`
+  全部走文本指令，并断言页码。
+- `TestMenuSinglePageHasNoNextHint`：单页菜单页码 1/1，且不出现「下一页」提示。
+- `TestMenuDowngradeKeepsEveryItem`：逐页调用 **B8 真实降级函数** `adapter.PlainText`，
+  断言：
+  - 降级后列表条目数与 md 条目数一致；
+  - 每个条目文本都还在；
+  - 降级后不残留 `**` 或 `# `；
+  - 所有页条目合计等于群聊可见条目数（只少样式，不少内容）。
+- `TestMenuNextPageWithoutStateIsIgnored`：没有菜单状态时「下一页」不被消费。
+- `TestMenuCategoryPagingClamps`：分类菜单页码越界夹到末页，且保留 `**娱乐**` 分组标题。
+
+运行结果：
+
+```text
+$ go test ./services/community -run "TestMenu" -count=1 -v
+--- PASS: TestMenusFilterFeaturesAndPrivileges (0.08s)
+--- PASS: TestMenuUsesMarkdownStructure (0.08s)
+--- PASS: TestMenuPagingByTypedText (0.07s)
+--- PASS: TestMenuSinglePageHasNoNextHint (0.06s)
+--- PASS: TestMenuDowngradeKeepsEveryItem (0.06s)
+--- PASS: TestMenuNextPageWithoutStateIsIgnored (0.06s)
+--- PASS: TestMenuCategoryPagingClamps (0.06s)
+PASS
+ok  	gobot/services/community	0.487s
+
+$ go test ./services/community -count=1
+ok  	gobot/services/community	9.514s
+```
+
+改动文件：`services/community/menu.go`、`services/community/service.go`、
+`services/community/menu_md_test.go`。

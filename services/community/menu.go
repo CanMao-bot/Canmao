@@ -2,7 +2,9 @@ package community
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gobot/core"
@@ -56,31 +58,109 @@ func validMenu(key string) bool {
 	return false
 }
 
-func (s *Service) menu(ev *core.Event, text string) bool {
-	category := ""
+// menuPageSize 每页条目数。真机 msg_type=2 已确认列表/粗体/引用/标题可渲染
+// (docs/qq-realdevice-probe.md §12), 10 条一页在手机上正好一屏多, 又不至于翻太多页。
+const menuPageSize = 10
+
+type menuPageState struct {
+	category string
+	page     int
+}
+
+var (
+	menuNumberPage = regexp.MustCompile(`^(?:菜单|功能|/群娱|/community)\s*第?\s*(\d+)\s*页?$`)
+	menuPageOnly   = regexp.MustCompile(`^第\s*(\d+)\s*页$`)
+	menuCatPage    = regexp.MustCompile(`^(娱乐|农场|坐骑|钓鱼|排行|群管|管理|私聊|主人|超管)功能?\s*第?\s*(\d+)\s*页?$`)
+)
+
+func menuCategoryCommand(text string) (string, bool) {
 	switch text {
 	case "功能", "菜单", "功能菜单", "/群娱", "/community":
-		category = "all"
+		return "all", true
 	case "娱乐功能":
-		category = "娱乐"
+		return "娱乐", true
 	case "农场功能":
-		category = "农场"
+		return "农场", true
 	case "坐骑功能":
-		category = "坐骑"
+		return "坐骑", true
 	case "钓鱼系统":
-		category = "钓鱼"
+		return "钓鱼", true
 	case "排行功能":
-		category = "排行"
+		return "排行", true
 	case "群管功能":
-		category = "群管"
+		return "群管", true
 	case "管理功能", "后台管理功能":
-		category = "管理"
+		return "管理", true
 	case "主人功能":
-		category = "主人"
+		return "主人", true
 	case "超管功能":
-		category = "管理"
+		return "管理", true
 	case "私聊功能":
-		category = "私聊"
+		return "私聊", true
+	}
+	return "", false
+}
+
+// parseMenuRequest 解析菜单与翻页指令。翻页必须是纯文本可手输的:
+// 「下一页」「上一页」「菜单 2」「第2页」。delta!=0 表示相对当前页。
+func parseMenuRequest(text string) (category string, page, delta int, ok bool) {
+	switch text {
+	case "下一页", "下页", "菜单下一页", "功能下一页":
+		return "", 0, 1, true
+	case "上一页", "上页", "菜单上一页", "功能上一页":
+		return "", 0, -1, true
+	}
+	if category, ok := menuCategoryCommand(text); ok {
+		return category, 1, 0, true
+	}
+	if m := menuCatPage.FindStringSubmatch(text); m != nil {
+		category, _ := menuCategoryCommand(m[1] + "功能")
+		page, _ := strconv.Atoi(m[2])
+		return category, page, 0, true
+	}
+	if m := menuNumberPage.FindStringSubmatch(text); m != nil {
+		page, _ := strconv.Atoi(m[1])
+		return "", page, 0, true
+	}
+	if m := menuPageOnly.FindStringSubmatch(text); m != nil {
+		page, _ := strconv.Atoi(m[1])
+		return "", page, 0, true
+	}
+	return "", 0, 0, false
+}
+
+func menuStateKey(ev *core.Event) string {
+	if ev.IsGroup() {
+		return "g:" + ev.GroupID + "|u:" + ev.UserID
+	}
+	return "p:" + ev.UserID
+}
+
+func (s *Service) menuPage(key string) menuPageState {
+	s.menuMu.Lock()
+	defer s.menuMu.Unlock()
+	return s.menuPages[key]
+}
+
+func (s *Service) setMenuPage(key string, state menuPageState) {
+	s.menuMu.Lock()
+	defer s.menuMu.Unlock()
+	if len(s.menuPages) > 512 {
+		// 只是翻页便利状态, 不是业务数据; 容量到顶直接清空, 不做过期扫描。
+		s.menuPages = map[string]menuPageState{}
+	}
+	s.menuPages[key] = state
+}
+
+func menuTitle(category string) string {
+	if category == "" || category == "all" {
+		return "罐头喵 · 功能菜单"
+	}
+	return "罐头喵 · " + category + "功能"
+}
+
+func (s *Service) menu(ev *core.Event, text string) bool {
+	switch text {
 	case "我的权限":
 		s.bot.Reply(ev, fmt.Sprintf("你的权限：%d（成员0 / QQ管理20 / 后台30 / QQ群主40 / 超管50 / 主人60）", s.level(ev.GroupID, ev.UserID)))
 		return true
@@ -88,31 +168,29 @@ func (s *Service) menu(ev *core.Event, text string) bool {
 		n, err := s.store.Warn(ev.GroupID, ev.UserID, 0)
 		s.respond(ev, fmt.Sprintf("本群警告：%d 次", n), err)
 		return true
-	default:
+	}
+	category, page, delta, ok := parseMenuRequest(text)
+	if !ok {
 		return false
 	}
-	level := s.level(ev.GroupID, ev.UserID)
-	lines := []string{"罐头喵 · 功能菜单", "娱乐数据范围：" + s.scope(ev)}
-	for _, m := range menuItems {
-		if m.level > level || (m.group && !ev.IsGroup() && m.level == 0) {
-			continue
-		}
-		if category != "all" && m.category != category {
-			continue
-		}
-		if m.category == "私聊" && ev.IsGroup() {
-			continue
-		}
-		if m.feature != "" && !s.enabled(ev.GroupID, m.feature) {
-			continue
-		}
-		lines = append(lines, "【"+m.category+"】"+m.usage)
+	key := menuStateKey(ev)
+	state := s.menuPage(key)
+	if category == "" {
+		category = state.category
 	}
-	if len(lines) == 2 {
-		lines = append(lines, "当前场景或权限下没有已开启的项目")
+	if category == "" {
+		category = "all"
 	}
-	lines = append(lines, "我的权限 / 运行状态；AI 帮助用 /help")
-	body := strings.Join(lines, "\n")
+	if delta != 0 {
+		// 没有打开过菜单时, 单独一句「下一页」不劫持。
+		if state.category == "" {
+			return false
+		}
+		page = state.page + delta
+	}
+	body, page, _ := s.renderMenu(ev, category, page)
+	s.setMenuPage(key, menuPageState{category: category, page: page})
+
 	global, err := s.store.Settings("")
 	if err != nil {
 		return true
@@ -134,6 +212,67 @@ func (s *Service) menu(ev *core.Event, text string) bool {
 		s.bot.Reply(ev, body)
 	}
 	return true
+}
+
+// renderMenu 生成一页 markdown 菜单。标题用 #, 分组用粗体行, 条目用无序列表,
+// 说明与页码用引用块。翻页提示是纯文本可手输的, 不依赖按钮/卡片回调。
+func (s *Service) renderMenu(ev *core.Event, category string, page int) (string, int, int) {
+	level := s.level(ev.GroupID, ev.UserID)
+	items := make([]menuItem, 0, len(menuItems))
+	for _, m := range menuItems {
+		if m.level > level || (m.group && !ev.IsGroup() && m.level == 0) {
+			continue
+		}
+		if category != "all" && m.category != category {
+			continue
+		}
+		if m.category == "私聊" && ev.IsGroup() {
+			continue
+		}
+		if m.feature != "" && !s.enabled(ev.GroupID, m.feature) {
+			continue
+		}
+		items = append(items, m)
+	}
+	if len(items) == 0 {
+		body := fmt.Sprintf("# %s\n\n> 娱乐数据范围：%s\n\n> 当前场景或权限下没有已开启的项目\n", menuTitle(category), s.scope(ev))
+		return body, 1, 1
+	}
+	total := (len(items) + menuPageSize - 1) / menuPageSize
+	if page < 1 {
+		page = 1
+	}
+	if page > total {
+		page = total
+	}
+	start := (page - 1) * menuPageSize
+	end := start + menuPageSize
+	if end > len(items) {
+		end = len(items)
+	}
+	var b strings.Builder
+	b.WriteString("# " + menuTitle(category) + "\n\n")
+	b.WriteString("> 娱乐数据范围：" + s.scope(ev) + "\n")
+	last := ""
+	for i := start; i < end; i++ {
+		m := items[i]
+		if m.category != last {
+			b.WriteString("\n**" + m.category)
+			// 跨页续排时标出「续」, 读者知道上一页还有同类条目。
+			if page > 1 && i > 0 && items[i-1].category == m.category {
+				b.WriteString("（续）")
+			}
+			b.WriteString("**\n\n")
+			last = m.category
+		}
+		b.WriteString("- " + m.usage + "\n")
+	}
+	b.WriteString("\n> 第 " + strconv.Itoa(page) + "/" + strconv.Itoa(total) + " 页")
+	if total > 1 {
+		b.WriteString(" · 回复「下一页」继续，回复「菜单 N」跳页")
+	}
+	b.WriteString("\n\n> 我的权限 / 运行状态；AI 帮助用 /help\n")
+	return b.String(), page, total
 }
 
 // Templates are rendered as literal text segments. No CQ, file, network or action interpreter.
