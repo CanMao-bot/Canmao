@@ -54,6 +54,8 @@ ai:
   compact_token: 0        # 可降低自动压缩阈值；上限受实际请求预算约束，0=自动
   max_iterations: 200     # Agent 工具调用最大轮数
   tool_result_max: 3000   # 工具结果最大字符数(超出截断)
+  report_file_threshold: 500  # 最终回复超过该字符数(或20行)写成工作区 reports/*.md 附件; 0=默认500
+  report_file_ext: md     # 报告扩展名 md|txt, 默认 md(历史偏好曾是 txt, B9 起改回 md)
 
 progress:
   enabled: true           # 长任务中间播报(复用同一条入站消息的递增 msg_seq)

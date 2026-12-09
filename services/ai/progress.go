@@ -145,7 +145,8 @@ func (p *progressTracker) ToolStarted(ctx context.Context, name string, args map
 	p.mu.Lock()
 	p.tools++
 	tools := p.tools
-	p.activity = describeToolActivity(name, args)
+	activity := describeToolActivity(name, args)
+	p.activity = activity
 	countDue := !p.countNotified && tools > progressToolCountThreshold
 	if countDue {
 		p.countNotified = true
@@ -153,7 +154,7 @@ func (p *progressTracker) ToolStarted(ctx context.Context, name string, args map
 	p.mu.Unlock()
 
 	if isSlowTool(name, args) {
-		p.emit(ctx, "【进度】"+p.activity, false)
+		p.emit(ctx, "【进度】"+activity, false)
 	}
 	if countDue {
 		p.emit(ctx, fmt.Sprintf("【进度】本轮已完成 %d 次工具调用（预算 %d），继续执行中", tools, p.toolBudget), false)

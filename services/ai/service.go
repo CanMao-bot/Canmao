@@ -685,7 +685,10 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 			log.Printf("[ai] 保存失败任务: %v", saveErr)
 		}
 		if !ev.IsGroup() || s.groupAIEnabled(ev.GroupID) {
-			bot.Reply(ev, failure)
+			sent := s.deliverFinalReply(ctx, ev, failure)
+			if ev.IsGroup() && sent != "" {
+				s.recordGroupMsg(ev.GroupID, "assistant", "", sent)
+			}
 		}
 		return true
 	}
@@ -700,11 +703,8 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 
 	// Deliver the answer before any optional learning or embedding request.
 	sendStarted := time.Now()
-	if !qqAlreadySent(ctx, ev, reply) {
-		if ev.IsGroup() {
-			s.recordGroupMsg(ev.GroupID, "assistant", "", reply)
-		}
-		bot.Reply(ev, reply)
+	if sent := s.deliverFinalReply(ctx, ev, reply); sent != "" && ev.IsGroup() {
+		s.recordGroupMsg(ev.GroupID, "assistant", "", sent)
 	}
 	log.Printf("[ai] reply_timing prepare_ms=%d agent_ms=%d send_ms=%d", agentStarted.Sub(prepareStarted).Milliseconds(), agentElapsed.Milliseconds(), time.Since(sendStarted).Milliseconds())
 	// Auxiliary LLM calls start only after delivery so they cannot race the main

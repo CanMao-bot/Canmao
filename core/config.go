@@ -193,29 +193,31 @@ type DataConfig struct {
 }
 
 type AIConfig struct {
-	BaseURL          string           `yaml:"base_url"`
-	APIKey           string           `yaml:"api_key"`
-	Model            string           `yaml:"model"`
-	ReasoningEffort  string           `yaml:"reasoning_effort"` // 按提供商协议传递；空值不发送
-	ThinkingEnabled  *bool            `yaml:"thinking_enabled"` // nil省略；兼容thinking.type=enabled/disabled
-	CommandReview    string           `yaml:"command_review"`   // manual=人工审批 / ai=独立模型审核命令
-	ImageMode        string           `yaml:"image_mode"`       // native=原图交给当前模型 / caption=独立模型转述
-	SystemPrompt     string           `yaml:"system_prompt"`
-	MaxTokens        int              `yaml:"max_tokens"`
-	Temperature      float64          `yaml:"temperature"`
-	Timeout          int              `yaml:"timeout"`
-	DefaultOn        bool             `yaml:"default_on"`
-	MaxHistory       int              `yaml:"max_history"`
-	CompactToken     int              `yaml:"compact_token"`
-	SessionMode      string           `yaml:"session_mode"`      // group: merged=全群合并 / separate=按用户独立
-	MentionOnly      bool             `yaml:"mention_only"`      // 群内仅 @bot 时响应
-	ReplyProbability *float64         `yaml:"reply_probability"` // 群消息概率触发 AI(0~1, 0=禁用), nil=默认全触发
-	ContextWindow    int              `yaml:"context_window"`    // 模型上下文窗口 token 数
-	MaxIterations    int              `yaml:"max_iterations"`    // Agent 工具调用最大轮数
-	ToolResultMax    int              `yaml:"tool_result_max"`   // 工具结果最大字符数(超出截断)
-	ModeDefault      string           `yaml:"mode_default"`      // 默认会话模式: work|code
-	ModeLocked       ModeLockedGroups `yaml:"mode_locked"`       // 这些群不许切换模式
-	PromptDir        string           `yaml:"prompt_dir"`        // 提示词目录, 空值用 prompts
+	BaseURL             string           `yaml:"base_url"`
+	APIKey              string           `yaml:"api_key"`
+	Model               string           `yaml:"model"`
+	ReasoningEffort     string           `yaml:"reasoning_effort"` // 按提供商协议传递；空值不发送
+	ThinkingEnabled     *bool            `yaml:"thinking_enabled"` // nil省略；兼容thinking.type=enabled/disabled
+	CommandReview       string           `yaml:"command_review"`   // manual=人工审批 / ai=独立模型审核命令
+	ImageMode           string           `yaml:"image_mode"`       // native=原图交给当前模型 / caption=独立模型转述
+	SystemPrompt        string           `yaml:"system_prompt"`
+	MaxTokens           int              `yaml:"max_tokens"`
+	Temperature         float64          `yaml:"temperature"`
+	Timeout             int              `yaml:"timeout"`
+	DefaultOn           bool             `yaml:"default_on"`
+	MaxHistory          int              `yaml:"max_history"`
+	CompactToken        int              `yaml:"compact_token"`
+	SessionMode         string           `yaml:"session_mode"`          // group: merged=全群合并 / separate=按用户独立
+	MentionOnly         bool             `yaml:"mention_only"`          // 群内仅 @bot 时响应
+	ReplyProbability    *float64         `yaml:"reply_probability"`     // 群消息概率触发 AI(0~1, 0=禁用), nil=默认全触发
+	ContextWindow       int              `yaml:"context_window"`        // 模型上下文窗口 token 数
+	MaxIterations       int              `yaml:"max_iterations"`        // Agent 工具调用最大轮数
+	ToolResultMax       int              `yaml:"tool_result_max"`       // 工具结果最大字符数(超出截断)
+	ModeDefault         string           `yaml:"mode_default"`          // 默认会话模式: work|code
+	ModeLocked          ModeLockedGroups `yaml:"mode_locked"`           // 这些群不许切换模式
+	PromptDir           string           `yaml:"prompt_dir"`            // 提示词目录, 空值用 prompts
+	ReportFileThreshold int              `yaml:"report_file_threshold"` // 最终回复超过该字符数写成文件附件；0=默认 500
+	ReportFileExt       string           `yaml:"report_file_ext"`       // 报告扩展名 md|txt，默认 md
 }
 
 // ModeLockedGroups 支持 YAML 列表或逗号/空格分隔的字符串。
@@ -366,6 +368,13 @@ func (c *Config) applyDefaults() {
 	}
 	if c.AI.PromptDir == "" {
 		c.AI.PromptDir = "prompts"
+	}
+	if c.AI.ReportFileThreshold <= 0 {
+		c.AI.ReportFileThreshold = 500
+	}
+	c.AI.ReportFileExt = strings.ToLower(strings.TrimSpace(c.AI.ReportFileExt))
+	if c.AI.ReportFileExt != "txt" {
+		c.AI.ReportFileExt = "md"
 	}
 	if c.Progress.AfterSeconds <= 0 {
 		c.Progress.AfterSeconds = 8
