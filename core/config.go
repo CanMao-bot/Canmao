@@ -32,6 +32,17 @@ type Config struct {
 	Features  FeaturesConfig  `yaml:"features"`
 	Community CommunityConfig `yaml:"community"`
 	Workspace WorkspaceConfig `yaml:"workspace"`
+	Progress  ProgressConfig  `yaml:"progress"`
+}
+
+// ProgressConfig 控制长任务执行过程中的“正在干什么”播报。
+// 播报复用同一条入站消息的 msg_id 与递增 msg_seq, 不另起会话。
+type ProgressConfig struct {
+	Enabled         *bool `yaml:"enabled"`            // nil=开启；false 时进度工具也不发送
+	AfterSeconds    int   `yaml:"after_seconds"`      // 后台计时器兜底间隔(秒), 默认 8
+	ThrottleSeconds int   `yaml:"throttle_seconds"`   // 两条普通播报的最小间隔(秒), 默认 8
+	MaxPerTurn      int   `yaml:"max_per_turn"`       // 单 turn 播报硬上限, 默认 3
+	GroupMaxPerTurn int   `yaml:"group_max_per_turn"` // 群聊普通播报上限, 默认 1；失败播报不受此限
 }
 
 type WorkspaceConfig struct {
@@ -355,6 +366,21 @@ func (c *Config) applyDefaults() {
 	}
 	if c.AI.PromptDir == "" {
 		c.AI.PromptDir = "prompts"
+	}
+	if c.Progress.AfterSeconds <= 0 {
+		c.Progress.AfterSeconds = 8
+	}
+	if c.Progress.ThrottleSeconds <= 0 {
+		c.Progress.ThrottleSeconds = 8
+	}
+	if c.Progress.MaxPerTurn <= 0 {
+		c.Progress.MaxPerTurn = 3
+	}
+	if c.Progress.GroupMaxPerTurn <= 0 {
+		c.Progress.GroupMaxPerTurn = 1
+	}
+	if c.Progress.GroupMaxPerTurn > c.Progress.MaxPerTurn {
+		c.Progress.GroupMaxPerTurn = c.Progress.MaxPerTurn
 	}
 	if c.AI.ReplyProbability == nil {
 		v := 1.0 // 默认全触发

@@ -887,6 +887,11 @@ func (s *Service) runAgent(ctx context.Context, messages []Message, ev *core.Eve
 	if ctx.Value(qqOutputKey{}) == nil {
 		ctx = context.WithValue(ctx, qqOutputKey{}, &qqOutputState{sent: map[qqMessageTarget]map[string]bool{}})
 	}
+	// 本轮中间播报：复用同一个 msg_id 的递增 seq，后台计时器兜底。
+	ctx, progress := s.startProgress(ctx, ev)
+	if progress != nil {
+		defer progress.Stop()
+	}
 	if s.workspaces != nil {
 		dir, err := s.workspaces.Directory(ctx)
 		if err != nil {
@@ -957,7 +962,15 @@ func (s *Service) runAgent(ctx context.Context, messages []Message, ev *core.Eve
 				cur = append(cur, Message{Role: "tool", ToolCallID: tc.ID, Content: "错误: 该工具调用重复次数过多, 请停止并直接回答用户"})
 				continue
 			}
+			if progress != nil && tc.Function.Name != "progress_note" {
+				var callArgs map[string]interface{}
+				_ = json.Unmarshal([]byte(tc.Function.Arguments), &callArgs)
+				progress.ToolStarted(ctx, tc.Function.Name, callArgs)
+			}
 			result := s.executeTool(ctx, tc)
+			if progress != nil && tc.Function.Name != "progress_note" {
+				progress.ToolFinished(ctx, tc.Function.Name, result)
+			}
 			// 工具结果截断, 防止撑爆上下文
 			result = truncateRunes(result, s.cfg.AI.ToolResultMax)
 			cur = append(cur, Message{Role: "tool", ToolCallID: tc.ID, Content: result})

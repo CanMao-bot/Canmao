@@ -55,6 +55,13 @@ ai:
   max_iterations: 200     # Agent 工具调用最大轮数
   tool_result_max: 3000   # 工具结果最大字符数(超出截断)
 
+progress:
+  enabled: true           # 长任务中间播报(复用同一条入站消息的递增 msg_seq)
+  after_seconds: 8        # 后台计时器兜底: 超过该秒数仍未播报就自动播一次
+  throttle_seconds: 8     # 两条普通播报的最小间隔
+  max_per_turn: 3         # 单 turn 播报硬上限
+  group_max_per_turn: 1   # 群聊普通播报更严; 失败/超时/审批拒绝仍会播报
+
 memory:
   enabled: true                       # 记忆机制开关
   embed_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"  # 向量化 API
