@@ -1,8 +1,11 @@
 package adapter
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -481,6 +484,27 @@ func parseEventTime(value string) int64 {
 	return time.Now().Unix()
 }
 
+// inboundContentFingerprint 计算“同一条消息内容”的指纹: 会话 + 发送者 + 正文 +
+// 秒级时间。合并转发的副本通常共享原始时间戳, 指纹相同即可拦住;
+// 正常连发两条相同文本会落在不同秒(指纹不同), 因此不会被误杀。
+// 正文为空(纯附件)或时间戳缺失/不可解析时返回空串: 宁可漏拦, 也不误杀。
+func inboundContentFingerprint(kind, groupID, userID string, m inboundMessage) string {
+	content := strings.TrimSpace(m.Content)
+	if content == "" {
+		return ""
+	}
+	at, err := time.Parse(time.RFC3339, strings.TrimSpace(m.Timestamp))
+	if err != nil {
+		return ""
+	}
+	scope := "u:" + userID
+	if groupID != "" {
+		scope = "g:" + groupID
+	}
+	sum := sha256.Sum256([]byte(kind + "\x00" + scope + "\x00" + userID + "\x00" + content + "\x00" + strconv.FormatInt(at.Unix(), 10)))
+	return hex.EncodeToString(sum[:16])
+}
+
 // mentionInfo 是被 @ 成员的信息: user 是用户标识, name 是显示名,
 // self 表示这条 @ 指向机器人自己。
 type mentionInfo struct {
@@ -614,6 +638,13 @@ func (c *QQBot) onMessageEvent(kind string, raw []byte, outerID string) {
 		userID = firstNonEmpty(m.Author.UserOpenid, m.Author.ID)
 	}
 	if userID == "" {
+		return
+	}
+	// 平台为保证可达会重复推送; 合并转发的副本可能拿到不同消息 ID, 只按 ID 去重
+	// 拦不住。这里再用“会话 + 发送者 + 正文 + 秒级时间”的指纹兜一层。
+	// 指纹包含时间, 所以同一个人先后两次发相同文本(时间不同)仍是两条。
+	if fp := inboundContentFingerprint(kind, groupID, userID, m); fp != "" && !c.seen.add("fp:"+fp) {
+		logPrintf("[adapter] 丢弃内容重复的入站消息: id=%s", m.ID)
 		return
 	}
 	nickname := firstNonEmpty(m.Author.MemberNickname, m.Author.Username)
