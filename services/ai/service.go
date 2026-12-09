@@ -336,6 +336,7 @@ func (s *Service) registerBuiltinTools() {
 	)
 	multiTool.Risk = RiskLow
 	s.tools = append(s.tools, multiTool)
+	s.tools = append(s.tools, s.newProgressNoteTool())
 
 	// AI 主动记忆工具: AI 可自行决定保存某件事到记忆
 	if s.cfg.Memory.Enabled || s.cfg.Mood.RememberTool {
