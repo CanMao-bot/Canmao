@@ -68,6 +68,7 @@ func TestToolTimingFailureLogCarriesReasonWithoutSecrets(t *testing.T) {
 		t.Fatalf("工具失败应返回错误前缀: %q", out)
 	}
 	logged := buf.String()
+	t.Logf("captured: %s", strings.TrimSpace(logged))
 	if !strings.Contains(logged, "tool_timing name=boom") || !strings.Contains(logged, "status=failed") ||
 		!strings.Contains(logged, "reason=error") {
 		t.Fatalf("失败日志缺少固定原因: %s", logged)
@@ -99,6 +100,7 @@ func TestToolTimingFailureLogNamesMissingHistoryCapability(t *testing.T) {
 	tc.Function.Name = "history_probe"
 	tc.Function.Arguments = `{}`
 	s.executeTool(ctx, tc)
+	t.Logf("captured: %s", strings.TrimSpace(buf.String()))
 	if !strings.Contains(buf.String(), "reason=no_history_capability") {
 		t.Fatalf("能力缺失应打出可定位的分类: %s", buf.String())
 	}

@@ -65,6 +65,22 @@ func TestSendShapeLoggedOnceAndOnStateChange(t *testing.T) {
 	}
 }
 
+func TestDescribeSendShapeReportsMarkdownAndButtons(t *testing.T) {
+	bot, _ := newTestBot(t)
+	shape := bot.DescribeSendShape()
+	if !shape.MarkdownUsable || shape.MarkdownOff || shape.ButtonsRenderable {
+		t.Fatalf("初始发送形态错误: %+v", shape)
+	}
+	if !strings.Contains(shape.ButtonsNote, "§11") {
+		t.Fatalf("按钮结论必须引用真机实测: %+v", shape)
+	}
+	bot.disableMarkdown(codeNoMarkdownTemplate)
+	shape = bot.DescribeSendShape()
+	if shape.MarkdownUsable || !shape.MarkdownOff || shape.MarkdownOffCode != codeNoMarkdownTemplate {
+		t.Fatalf("降级后的发送形态错误: %+v", shape)
+	}
+}
+
 func TestSendShapeLogsMarkdownDowngradeOnce(t *testing.T) {
 	logs := captureLog(t)
 	bot, platform := newTestBot(t)

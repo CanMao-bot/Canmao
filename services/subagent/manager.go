@@ -339,7 +339,14 @@ func (m *Manager) Wait(ctx context.Context, id string, wait time.Duration) (Task
 		return snap, err == nil && snap.Status.Terminal()
 	case <-timer.C:
 		snap, _ := m.Check(id)
-		return snap, snap.Status.Terminal()
+		// 终态不等于“回投已完成”: done 在 deliver 之后才关闭。调用方拿到的
+		// snapshot 里如果还没有 Delivery, 就不能报告 ok=true。
+		select {
+		case <-done:
+			return snap, true
+		default:
+			return snap, false
+		}
 	}
 }
 

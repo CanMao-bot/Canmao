@@ -18,9 +18,11 @@ import (
 
 func awaitSignal(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
+	// 事件本身由 channel 同步; 这里只是防死锁的保护上限。全量并行时
+	// 其它测试包会抢占 CPU/磁盘, 2 秒会产生假阴性。
 	select {
 	case <-ch:
-	case <-time.After(2 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal(what)
 	}
 }

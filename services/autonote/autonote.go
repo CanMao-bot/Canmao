@@ -200,6 +200,10 @@ type Service struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 	done     chan struct{}
+	// stopWait 在 Stop 真正进入“等待在途任务”时关闭, 供测试做事件同步,
+	// 避免用 sleep/墙钟猜测 Stop 是否已经开始等待。
+	stopWait     chan struct{}
+	stopWaitOnce sync.Once
 
 	started  bool
 	stopping bool
@@ -215,13 +219,14 @@ type Service struct {
 func New(cfg Config) *Service {
 	cfg = cfg.withDefaults()
 	return &Service{
-		cfg:    cfg,
-		marks:  newMemoryWatermarks(),
-		scopes: map[string]*memfile.FS{},
-		sess:   map[string]*sync.Mutex{},
-		queue:  make(chan job, cfg.QueueSize),
-		stopCh: make(chan struct{}),
-		done:   make(chan struct{}),
+		cfg:      cfg,
+		marks:    newMemoryWatermarks(),
+		scopes:   map[string]*memfile.FS{},
+		sess:     map[string]*sync.Mutex{},
+		queue:    make(chan job, cfg.QueueSize),
+		stopCh:   make(chan struct{}),
+		done:     make(chan struct{}),
+		stopWait: make(chan struct{}),
 	}
 }
 
@@ -417,8 +422,10 @@ func (s *Service) Stop(ctx context.Context) error {
 	s.mu.Unlock()
 	s.stopOnce.Do(func() { close(s.stopCh) })
 	if !started {
+		s.stopWaitOnce.Do(func() { close(s.stopWait) })
 		return nil
 	}
+	s.stopWaitOnce.Do(func() { close(s.stopWait) })
 	select {
 	case <-s.done:
 		return nil

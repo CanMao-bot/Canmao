@@ -17,11 +17,14 @@ import (
 
 // ---- 测试夹具 ----
 
+const sampleDraftJSON = `{"skip":false,"title":"构建代理设置","slug":"build-proxy","description":"把 GOPROXY 指向国内代理",
+"tags":["构建","Go"],"project":"build","importance":2,"body":"## 结论\n使用 goproxy.cn。",
+"index_line":"确定构建代理为 goproxy.cn"}`
+
 type fakeModel struct {
 	mu     sync.Mutex
 	calls  int
 	inputs []string
-	delay  time.Duration
 	fn     func(ctx context.Context, system, user string) (string, error)
 }
 
@@ -29,21 +32,12 @@ func (f *fakeModel) Complete(ctx context.Context, system, user string) (string, 
 	f.mu.Lock()
 	f.calls++
 	f.inputs = append(f.inputs, user)
-	fn, delay := f.fn, f.delay
+	fn := f.fn
 	f.mu.Unlock()
-	if delay > 0 {
-		select {
-		case <-time.After(delay):
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
-	}
 	if fn != nil {
 		return fn(ctx, system, user)
 	}
-	return `{"skip":false,"title":"构建代理设置","slug":"build-proxy","description":"把 GOPROXY 指向国内代理",
-"tags":["构建","Go"],"project":"build","importance":2,"body":"## 结论\n使用 goproxy.cn。",
-"index_line":"确定构建代理为 goproxy.cn"}`, nil
+	return sampleDraftJSON, nil
 }
 
 func (f *fakeModel) Count() int {
@@ -145,30 +139,63 @@ func readFile(t *testing.T, path string) string {
 	return string(data)
 }
 
+// waitSignal 只做死锁保护: 正常路径由 channel 事件驱动, 不用墙钟判断快慢。
+// 超时说明被测代码没有发出预期事件, 直接失败而不是继续猜。
+func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("等待 %s 超时（事件未发生）", what)
+	}
+}
+
 // ---- 1. 主链路不被拖住 ----
 
 func TestObserveIsNonBlockingAndBackground(t *testing.T) {
 	svc, model, _ := newTestService(t, func(c *Config) { c.Interval = 5 })
-	model.delay = 300 * time.Millisecond
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	model.fn = func(ctx context.Context, system, user string) (string, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		return sampleDraftJSON, nil
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	svc.Start(ctx)
 
 	msgs := makeTurns(5)
-	start := time.Now()
-	for i := 1; i <= 5; i++ {
-		if !svc.Observe(Request{Scope: testScope(), SessionID: 1, Messages: msgs[:i*2]}) {
-			t.Fatalf("第 %d 次提交失败", i)
+	// 第一次就带满 5 轮, 让 worker 真正进入模型调用; 后续提交只验证不阻塞。
+	if !svc.Observe(Request{Scope: testScope(), SessionID: 1, Messages: msgs}) {
+		t.Fatal("第 1 次提交失败")
+	}
+	// 先确认 worker 已进入模型调用并停住; 此时后续 Observe 若能返回, 就证明
+	// 提交路径没有同步等待模型完成。
+	waitSignal(t, entered, "worker 进入模型调用")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 2; i <= 5; i++ {
+			if !svc.Observe(Request{Scope: testScope(), SessionID: 1, Messages: msgs[:i*2]}) {
+				t.Errorf("第 %d 次提交失败", i)
+			}
 		}
+	}()
+	waitSignal(t, done, "模型被阻塞时的后续提交")
+	if model.Count() != 1 {
+		t.Fatalf("单 worker 应只取走一个任务, calls=%d", model.Count())
 	}
-	elapsed := time.Since(start)
-	if model.Count() != 0 {
-		t.Fatalf("Observe 同步调用了模型: calls=%d", model.Count())
-	}
-	if elapsed > 100*time.Millisecond {
-		t.Fatalf("提交被阻塞: %v", elapsed)
-	}
+	close(release)
 	if err := svc.WaitIdle(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -184,11 +211,16 @@ func TestObserveIsNonBlockingAndBackground(t *testing.T) {
 
 func TestQueueOverflowDropsWithoutBlocking(t *testing.T) {
 	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
 	svc, model, logs := newTestService(t, func(c *Config) {
 		c.Interval = 1
 		c.QueueSize = 1
 	})
 	model.fn = func(ctx context.Context, system, user string) (string, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
 		select {
 		case <-release:
 		case <-ctx.Done():
@@ -202,24 +234,16 @@ func TestQueueOverflowDropsWithoutBlocking(t *testing.T) {
 
 	msgs := makeTurns(1)
 	svc.Observe(Request{Scope: testScope(), SessionID: 1, Messages: msgs})
-	deadline := time.Now().Add(time.Second)
-	for svc.inFlight.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if svc.inFlight.Load() == 0 {
-		t.Fatal("worker 没有取走第一个任务")
-	}
+	waitSignal(t, entered, "worker 取走第一个任务并停在模型调用")
 
-	start := time.Now()
-	for i := 2; i <= 5; i++ {
-		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
-			t.Fatalf("队列满时投递被阻塞: %v", elapsed)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 2; i <= 5; i++ {
+			svc.Observe(Request{Scope: testScope(), SessionID: int64(i), Messages: msgs})
 		}
-		svc.Observe(Request{Scope: testScope(), SessionID: int64(i), Messages: msgs})
-	}
-	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
-		t.Fatalf("队列满时投递被阻塞: %v", elapsed)
-	}
+	}()
+	waitSignal(t, done, "队列满时的投递")
 	if svc.Stats().Dropped == 0 {
 		t.Fatal("队列满时应丢弃任务")
 	}
@@ -409,18 +433,41 @@ func TestSecretNeverReachesModelOrFile(t *testing.T) {
 
 func TestGracefulStopWaitsForInFlight(t *testing.T) {
 	svc, model, _ := newTestService(t, func(c *Config) { c.Interval = 1 })
-	model.delay = 150 * time.Millisecond
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	finished := make(chan struct{})
+	model.fn = func(ctx context.Context, system, user string) (string, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release // 故意忽略 ctx 的卡住模型, 由测试显式放行
+		close(finished)
+		return sampleDraftJSON, nil
+	}
 	svc.Start(context.Background())
 
 	svc.Observe(Request{Scope: testScope(), SessionID: 1, Messages: makeTurns(1)})
-	deadline := time.Now().Add(time.Second)
-	for svc.inFlight.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	waitSignal(t, entered, "worker 进入在途模型调用")
+
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- svc.Stop(context.Background()) }()
+	waitSignal(t, svc.stopWait, "Stop 进入等待在途任务")
+	select {
+	case err := <-stopDone:
+		t.Fatalf("在途任务尚未完成, Stop 不应返回: %v", err)
+	default:
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if err := svc.Stop(ctx); err != nil {
-		t.Fatalf("在途任务完成前 Stop 不应超时: %v", err)
+
+	close(release)
+	waitSignal(t, finished, "在途模型调用完成")
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("在途任务完成前 Stop 不应超时: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("在途任务完成后 Stop 仍未返回")
 	}
 	if model.Count() != 1 {
 		t.Fatalf("在途蒸馏应完成, calls=%d", model.Count())
@@ -429,17 +476,24 @@ func TestGracefulStopWaitsForInFlight(t *testing.T) {
 
 func TestStopTimeoutIsLogged(t *testing.T) {
 	svc, model, logs := newTestService(t, func(c *Config) { c.Interval = 1 })
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	finished := make(chan struct{})
 	model.fn = func(ctx context.Context, system, user string) (string, error) {
-		time.Sleep(400 * time.Millisecond) // 故意忽略 ctx，模拟卡住的模型
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release // 故意忽略 ctx, 模拟卡住的模型
+		close(finished)
 		return `{"skip":true,"reason":"slow"}`, nil
 	}
 	svc.Start(context.Background())
 	svc.Observe(Request{Scope: testScope(), SessionID: 1, Messages: makeTurns(1)})
-	deadline := time.Now().Add(time.Second)
-	for svc.inFlight.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	waitSignal(t, entered, "worker 进入卡住的模型调用")
+
+	// 已过期的 deadline: 只验证 Stop 会遵守调用方的 ctx 并返回超时, 不靠等待。
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now())
 	defer cancel()
 	err := svc.Stop(ctx)
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -448,11 +502,9 @@ func TestStopTimeoutIsLogged(t *testing.T) {
 	if !logs.contains("stop_timeout") {
 		t.Fatalf("超时应记日志, logs=%s", logs.String())
 	}
-	// 等卡住的 goroutine 自然结束，避免影响其他用例的 goroutine 计数。
-	deadline = time.Now().Add(2 * time.Second)
-	for svc.pending.Load() > 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	close(release)
+	waitSignal(t, finished, "卡住的 goroutine 结束")
+	waitSignal(t, svc.done, "runLoop 退出")
 }
 
 func TestNoGoroutineLeakAfterStop(t *testing.T) {
@@ -462,19 +514,19 @@ func TestNoGoroutineLeakAfterStop(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		svc.Observe(Request{Scope: testScope(), SessionID: int64(i), Messages: makeTurns(1)})
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := svc.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if runtime.NumGoroutine() <= base+1 {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+	// Stop 返回时 runLoop 已退出(done 已关闭); 再给调度器几次让出机会,
+	// 不用 sleep 轮询墙钟。
+	for i := 0; i < 1000 && runtime.NumGoroutine() > base+1; i++ {
+		runtime.Gosched()
 	}
-	t.Fatalf("Stop 后 goroutine 泄漏: base=%d now=%d", base, runtime.NumGoroutine())
+	if now := runtime.NumGoroutine(); now > base+1 {
+		t.Fatalf("Stop 后 goroutine 泄漏: base=%d now=%d", base, now)
+	}
 }
 
 // ---- 7. 人工触发与自动路径共用 ----

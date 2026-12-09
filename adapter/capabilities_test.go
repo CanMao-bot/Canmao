@@ -12,6 +12,7 @@ var (
 	_ core.MessageHistory      = (*QQBot)(nil)
 	_ core.MessageGetter       = (*QQBot)(nil)
 	_ core.TransportDescriber  = (*QQBot)(nil)
+	_ core.SendShapeReporter   = (*QQBot)(nil)
 	_ core.ProactiveCapability = (*QQBot)(nil)
 	_ core.ReceiptSender       = (*QQBot)(nil)
 	_ core.FileUploader        = (*QQBot)(nil)
@@ -50,6 +51,7 @@ func TestQQBotSenderCapabilitiesUnderProductionShape(t *testing.T) {
 		{"core.MessageHistory", func(s core.Sender) bool { _, ok := s.(core.MessageHistory); return ok }},
 		{"core.MessageGetter", func(s core.Sender) bool { _, ok := s.(core.MessageGetter); return ok }},
 		{"core.TransportDescriber", func(s core.Sender) bool { _, ok := s.(core.TransportDescriber); return ok }},
+		{"core.SendShapeReporter", func(s core.Sender) bool { _, ok := s.(core.SendShapeReporter); return ok }},
 		{"core.ProactiveCapability", func(s core.Sender) bool { _, ok := s.(core.ProactiveCapability); return ok }},
 		{"core.ReceiptSender", func(s core.Sender) bool { _, ok := s.(core.ReceiptSender); return ok }},
 		{"core.FileUploader", func(s core.Sender) bool { _, ok := s.(core.FileUploader); return ok }},

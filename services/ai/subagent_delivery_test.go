@@ -108,7 +108,7 @@ func TestPushFailureFallsBackToScopedMemory(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			done, ok := mgr.Wait(context.Background(), task.ID, 2*time.Second)
+			done, ok := mgr.Wait(context.Background(), task.ID, 30*time.Second)
 			if !ok {
 				t.Fatal("任务未结束")
 			}
@@ -153,7 +153,7 @@ func TestPushSuccessDoesNotWriteFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done, ok := mgr.Wait(context.Background(), task.ID, 2*time.Second)
+	done, ok := mgr.Wait(context.Background(), task.ID, 30*time.Second)
 	if !ok || !done.Delivery.Pushed {
 		t.Fatalf("应推送成功: %+v", done)
 	}

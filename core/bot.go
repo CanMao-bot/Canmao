@@ -27,6 +27,21 @@ type TransportDescriber interface {
 	DescribeTransport() TransportInfo
 }
 
+// SendShape 是当前进程的发送能力事实: markdown 是否已降级、按钮是否真的能渲染。
+// 这些状态只能由适配层按实测/记忆汇报, 不能让模型从接口清单或进程列表推断。
+type SendShape struct {
+	MarkdownUsable    bool   // 本进程是否还可以尝试 markdown
+	MarkdownOff       bool   // 是否已因平台错误码永久降级
+	MarkdownOffCode   int    // 触发降级的平台错误码
+	ButtonsRenderable bool   // 按钮在客户端是否真的可见(不是 HTTP 200)
+	ButtonsNote       string // 实测说明, 例如“报文 200 但端上不渲染”
+}
+
+// SendShapeReporter 由适配层实现, 报告发送形态事实。
+type SendShapeReporter interface {
+	DescribeSendShape() SendShape
+}
+
 // ReceiptSender returns the real message ID for workflows resolved by quoting
 // a bot message. Implementations must not synthesize IDs or guess the recipient.
 type ReceiptSender interface {

@@ -35,6 +35,31 @@ func (s *Service) runtimeSelfDescription(ses *session.Session) string {
 	}
 	b.WriteString("- 接入方式: " + transport + "\n")
 
+	// 发送形态: markdown/按钮都是能力事实, 不能由接口清单或进程扫描推断。
+	shape := "未声明（不要猜测）"
+	if s.bot != nil {
+		if reporter, ok := s.bot.Sender.(core.SendShapeReporter); ok {
+			facts := reporter.DescribeSendShape()
+			switch {
+			case facts.MarkdownOff:
+				shape = fmt.Sprintf("markdown=不可用（已因错误码 %d 降级，本进程后续走纯文本）", facts.MarkdownOffCode)
+			case facts.MarkdownUsable:
+				shape = "markdown=可尝试（本进程未降级）"
+			default:
+				shape = "markdown=不可用（本进程未声明可用）"
+			}
+			if facts.ButtonsRenderable {
+				shape += "；按钮=可用"
+			} else {
+				shape += "；按钮=不可用"
+				if note := strings.TrimSpace(facts.ButtonsNote); note != "" {
+					shape += "（" + note + "）"
+				}
+			}
+		}
+	}
+	b.WriteString("- 发送形态: " + shape + "\n")
+
 	// 模型: provider 名称与各组生效模型都是存储里的事实。
 	providerName, defaultModel := "config", s.cfg.AI.Model
 	models := map[string]string{}
@@ -102,7 +127,9 @@ func (s *Service) runtimeSelfDescription(ses *session.Session) string {
 		b.WriteString("- 当前会话: 私聊\n")
 	}
 
-	b.WriteString("\n涉及“我自己跑在什么上面 / 怎么连的 / 用什么模型”的问题，只能依据本段回答。" +
+	b.WriteString("\n涉及“我自己跑在什么上面 / 怎么连的 / 用什么模型 / 能不能发 markdown / 按钮是否可用”的问题，只能依据本段回答。" +
+		"平台能力与自身链路的结论只能来自实测证据或本段自述，不得由接口列表缺失或进程扫描推断：" +
+		"qq_list_actions 里没有某个动作，不等于平台不支持；实测端上不渲染的按钮，不能因为 HTTP 200 就宣称可用。" +
 		"不要用 run_command 的进程列表（ps、tasklist 等）或机器上残留的 napcat/node 进程推断自身接入方式与架构；" +
 		"那些进程与本 bot 的接入无关。")
 	return b.String()

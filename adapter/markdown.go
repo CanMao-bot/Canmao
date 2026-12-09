@@ -3,6 +3,8 @@ package adapter
 import (
 	"regexp"
 	"strings"
+
+	"gobot/core"
 )
 
 // markdownRejected 判断平台错误码是否表示“这条消息不能按 markdown 发”。
@@ -174,6 +176,20 @@ func (c *QQBot) markdownState() (off bool, code int) {
 	c.markdownMu.Lock()
 	defer c.markdownMu.Unlock()
 	return c.markdownOff, c.markdownOffCode
+}
+
+// DescribeSendShape 报告发送形态事实。按钮状态不是“接口存在所以可用”:
+// 真机实测 keyboard 报文返回 200, 但客户端完全不渲染(docs/qq-realdevice-probe.md §11),
+// 所以这里明确报告不可渲染, 避免模型把 HTTP 200 当成功能可用。
+func (c *QQBot) DescribeSendShape() core.SendShape {
+	off, code := c.markdownState()
+	return core.SendShape{
+		MarkdownUsable:    !off,
+		MarkdownOff:       off,
+		MarkdownOffCode:   code,
+		ButtonsRenderable: false,
+		ButtonsNote:       "keyboard 报文平台返回 200，但客户端不渲染（docs/qq-realdevice-probe.md §11）",
+	}
 }
 
 // logSendShape 记录实际发送形态。key 描述持续状态(msg_type/markdown/
