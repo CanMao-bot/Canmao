@@ -19,6 +19,8 @@ type PersonaManager struct {
 	cfg      *core.Config
 	msgCount map[string]int
 	mu       sync.Mutex
+	// 历史 persona.rules 不再注入, 只提示一次, 避免每条请求刷日志。
+	rulesWarn sync.Once
 	// 由 Service 注入的 LLM 调用函数
 	llm func(ctx context.Context, prompt string) (string, error)
 }
@@ -48,10 +50,21 @@ func (m *PersonaManager) SetBase(base string) error {
 }
 
 // Block 返回当前人设文本块；没有人设内容时返回空串。
+// 只输出身份、称呼、性格、语气。persona.rules(行为准则)属于纪律层, 不再注入;
+// 历史数据保留在 persona.json, 首次遇到时 WARN 提示迁移到 prompts/*.md。
 func (m *PersonaManager) Block() string {
 	p, err := m.store.Load()
 	if err != nil || p == nil {
 		return ""
+	}
+	if len(p.Rules) > 0 {
+		m.rulesWarn.Do(func() {
+			preview := strings.Join(p.Rules, " | ")
+			if r := []rune(preview); len(r) > 160 {
+				preview = string(r[:160]) + "…"
+			}
+			log.Printf("[persona] WARN persona.rules 有 %d 条行为准则不再注入（纪律只在 prompts/work.md、prompts/code.md；数据仍保留在 persona.json）: %s", len(p.Rules), preview)
+		})
 	}
 	var b strings.Builder
 	if p.Base != "" {
@@ -62,12 +75,6 @@ func (m *PersonaManager) Block() string {
 	}
 	if len(p.Traits) > 0 {
 		b.WriteString("性格特质: " + strings.Join(p.Traits, ", ") + "\n")
-	}
-	if len(p.Rules) > 0 {
-		b.WriteString("行为准则:\n")
-		for _, r := range p.Rules {
-			b.WriteString("- " + r + "\n")
-		}
 	}
 	if b.Len() == 0 {
 		return ""

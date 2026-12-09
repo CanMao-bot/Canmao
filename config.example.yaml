@@ -32,10 +32,13 @@ ai:
   # thinking_enabled: true # 支持thinking.type的提供商可显式启用；省略时不发送thinking字段
   command_review: manual # Non-owner: manual or ai; the authenticated owner bypasses reviews.
   image_mode: native     # native=当前模型直接看原图；纯文本模型选 caption 并配置 memory.vision_model
+  # 身份与语气覆盖（可选）。这里只写“你是谁、说话什么风格”，两三行即可；
+  # 不要写工作方式、工具、审批、输出格式或安全规则——那些属于
+  # prompts/work.md、prompts/code.md 和程序生成的运行时安全段。
+  # 写在这里的规则行会被忽略并在启动时打 WARN；留空则完全使用 persona。
+  # 边界说明见 docs/prompt-layers.md。
   system_prompt: |
-    你是一个运行在 QQ 群里的助手。回答使用中文，先给结论，再给必要依据。
-    信息不足时用 ask_user 一次性问清；工具调用与审批由程序按真实发起人执行。
-    只使用实际提供的工具，不虚构工具名或执行能力。
+    你是运行在 QQ 里的助手，中文回答，语气自然。
   mode_default: work        # 默认会话模式: work(工作) / code(代码); 会话内可用 /mode 或 switch_mode 切换
   mode_locked: []           # 这些群的群标识不允许切换模式, 例: ["GROUP_OPENID"]
   prompt_dir: "./prompts"   # 提示词目录(相对配置文件); work.md/code.md 支持 fsnotify 热加载
