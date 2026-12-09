@@ -634,6 +634,28 @@ func readMedia(ref string) ([]byte, error) {
 	return os.ReadFile(ref)
 }
 
+// validateImageData 是图片通道的本地格式闸。官方文档明确图片 file_type=1
+// 只支持 png/jpg(docs/qq-realdevice-probe.md 引用的富媒体上传文档); 其他格式
+// 在发请求前就明确报错, 避免平台返回一个模糊错误码后没人知道原因。
+// 注意: 这个校验只用于 file_type=1。send_file 走 file_type=4, 行为不变。
+func imageFormat(data []byte) string {
+	if len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+		return "jpg"
+	}
+	if len(data) >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' &&
+		data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A {
+		return "png"
+	}
+	return ""
+}
+
+func validateImageData(data []byte) error {
+	if imageFormat(data) == "" {
+		return fmt.Errorf("图片格式不支持: 仅支持 JPG/PNG")
+	}
+	return nil
+}
+
 func (c *QQBot) uploadMedia(ctx context.Context, target sendTarget, fileType int, ref, name string) (string, error) {
 	lower := strings.ToLower(ref)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
@@ -646,8 +668,19 @@ func (c *QQBot) uploadMedia(ctx context.Context, target sendTarget, fileType int
 	if err != nil {
 		return "", err
 	}
+	if fileType == 1 {
+		if err := validateImageData(data); err != nil {
+			return "", err
+		}
+	}
+	generatedName := name == ""
 	if name == "" {
 		name = mediaFileName(fileType, ref)
+	}
+	// mediaFileName(1, ...) 的兜底名固定是 image.png; 如果实际是 JPEG,
+	// 名字与字节格式不一致, 平台可能按扩展名判格式。这里按魔数校正兜底名。
+	if fileType == 1 && generatedName {
+		name = "image." + imageFormat(data)
 	}
 	if len(data) <= maxDirectUploadBytes {
 		var out uploadResponse

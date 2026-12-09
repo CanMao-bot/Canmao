@@ -211,3 +211,167 @@ ok  	gobot/services/community	9.514s
 
 改动文件：`services/community/menu.go`、`services/community/service.go`、
 `services/community/menu_md_test.go`。
+
+## 三、富媒体两条路为什么结果不一致
+
+> 本节只做代码/协议分析，没有连接 QQ、没有发送真实消息。
+> 结论按证据类型标注：**[代码读出]**、**[文档推断]**、**[真机既有证据]**。
+> 唯一新增的代码是图片格式本地闸（见 3.4），没有改 `send_file` 的现有行为。
+
+### 3.1 两条调用链逐项对照
+
+| 项 | `send_file`（实测可用） | 手动 `msg_type=7`（实测报错） | 依据 |
+|---|---|---|---|
+| 入口 | `services/file/file.go` 的 `send_file` 回调 → `core.FileUploader.UploadGroupFile` → `adapter.QQBot.UploadGroupFile` → `uploadAndSend` | `services/ai/qq_tools.go` 的 `qq_call_api` → `adapter.CallQQAPI` → `upload_group_file` / `send_group_message` 通用分发 | [代码读出] |
+| 上传 endpoint | `POST /v2/groups/{group_openid}/files`（私聊 `/v2/users/{user_openid}/files`） | 同上 | [代码读出] `adapter/qqbot.go:637`、`actions.go` |
+| `file_type` | **固定 4（文件）**，JPG 也走文件类型，不是 1（图片） | 调用方自己传；图片场景通常传 1 | [代码读出] `qqbot.go:786-800` |
+| 二进制直传字段 | `file_type`、`file_name`、`srv_send_msg:false`、`file_data` | 只转发调用方给的 `params`；`file_name` 在接口清单里是**可选**，`srv_send_msg` 根本不在清单里 | [代码读出] `qqbot.go:655`、`core/qq_actions.go:48-55`、`adapter/actions.go:fillPath` |
+| 分片上传 | >5MB 自动走 `upload_prepare` → 逐片 PUT → `upload_part_finish` → `files(upload_id)`；每步都带 `file_name` | 只有调用方手动依次调三个接口才走分片；`qq_call_api` 不编排 | [代码读出] `qqbot.go:713-770` |
+| 发送 endpoint | `POST /v2/groups/{group_openid}/messages` | 同上 | [代码读出] |
+| 发送 body | `{"msg_type":7,"media":{"file_info":"..."}}`，被动回复时再带 `msg_id`/`msg_seq` | `sendPayload` 只取 `content`/`markdown`/`media`；`media` 原样转发 | [代码读出] `qqbot.go:794-810`、`actions.go:sendPayload` |
+| `file_info` 用法 | 上传响应里的 `file_info` 直接放进 `media.file_info`，不解析 | 调用方自己放；放错层级（整个上传响应、裸字符串、`file_uuid`）就会是结构错误 | [代码读出] + [文档推断] |
+| 实测结果 | 204KB JPG 正常渲染 | PNG `40034002`、JPG `40011000` | [真机既有证据] `docs/qq-realdevice-probe.md` §12 |
+
+**关键点（代码读出）**：`send_file` 不是“图片富媒体通道”。它把 JPG 当
+`file_type=4` 的文件上传，再以 `msg_type=7` 发文件消息；QQ 客户端把它显示成图片，
+所以看起来像“图片发送成功”。这不能证明 `file_type=1` 的图片通道也通。
+B9 的 `.md` 附件同样走 `file_type=4`，所以附件通道和图片通道要分开判断。
+
+### 3.2 `40011000`（请求数据异常）最可能缺哪个字段
+
+**结论：最可能是二进制直传时缺 `file_name`。**
+
+判断依据：
+
+1. [文档推断] 官方富媒体上传文档写明：`file_name` 在“分片上传或二进制上传时必填”。
+   见本机检索到的官方文档摘录（`https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/rich-media.html`
+   及其镜像）：`file_name | string | 否 | 文件名，分片上传或二进制上传时必填`。
+2. [代码读出] 本仓库的接口清单把 `file_name` 标成 `Required: false`
+   （`core/qq_actions.go:53`），`qq_call_api` 又原样转发调用方参数
+   （`adapter/actions.go:fillPath`），所以模型完全可以只传
+   `{"file_type":1,"file_data":"..."}` 而不传文件名。
+3. [代码读出] 实测可用的 `send_file` 路径**始终**带 `file_name`
+   （`adapter/qqbot.go:655`），即使没有显式名字也会用 `mediaFileName` 兜底。
+4. [文档推断] `srv_send_msg` 在当前文档里是可选字段：`true` 直接发送并占用主动消息频次，
+   `false` 只返回 `file_info`。缺它不会让请求体非法，最多改变“上传后是否自动发”。
+   所以它是**次要嫌疑**，不是 `40011000` 的首选解释；但为了与可用路径一致，
+   复测时应当显式带 `srv_send_msg:false`。
+5. [文档推断] `file_enum` 与 `file_type` 混用也会导致 `40011000`：平台只认
+   `file_type`，`file_enum` 是未知字段，同时 `file_type` 缺失。这是第二可能的原因。
+6. [文档推断] `media` 必须是对象且含 `file_info`
+   （`{"media":{"file_info":"..."}}`）。把上传响应整体
+   （`{"file_uuid":...,"file_info":...,"ttl":...}`）塞进 `media` 可能被忽略多余字段；
+   把 `file_info` 直接当字符串传给 `media` 则一定是结构错误。
+
+**可验证的复测方法**（仍未执行，留给真机）：
+分别只改一个变量，记录两次响应：
+
+- A：`file_type=1`、`file_data`、**带** `file_name`、`srv_send_msg=false` → 上传；
+- B：同上但**不带** `file_name`；
+- C：上传成功后用返回的 `file_info` 发 `msg_type=7`，body 只放
+  `{"msg_type":7,"media":{"file_info":"<原样透传>"}}`，不要带 `content`。
+
+如果 B 报 `40011000` 而 A 不报，结论即坐实。
+
+### 3.3 `40034002`（格式不支持）是否等于“PNG 不在白名单”
+
+**结论：现有证据不支持“PNG 不在富媒体白名单”。**
+
+- [文档推断] 官方文档明确 `file_type=1` 图片支持 `png/jpg`；上传接口的
+  “不支持的文件格式”错误码是 `850019`，不是 `40034002`。
+- [真机既有证据] `docs/qq-realdevice-probe.md` §5：48×48 PNG + `file_type=1` →
+  **200**，返回 `file_uuid` + `file_info`；§8：64×64 PNG + `file_type=1` → **200**。
+  同一群、同一 bot，PNG 上传本身是通的。
+- [推断] `40034002` 更可能出现在**发送阶段**或**file_info 与媒体类型不匹配**：
+  - 上传用的 `file_type` 与发送时平台推断的媒体类型不一致；
+  - `file_info` 已过期（`ttl` 到期）或来自另一条上传路径；
+  - PNG 是某种平台图片管线不接受的变体（隔行/APNG/异常色彩配置），
+    普通 PNG 能过、这个文件不能过。
+
+ 这些都只是推断，**不能写成结论**。需要一次受控复测：上传 PNG（`file_type=1`、
+  带 `file_name`、`srv_send_msg=false`）拿到 `file_info` 后**立即**发
+  `msg_type=7`，分别记录上传响应与发送响应。若上传 200、发送 40034002，
+  问题在发送/media；若上传就失败，问题在上传/格式。
+
+### 3.4 本地格式闸（新增代码，且不碰 `send_file`）
+
+因为结论**没有**指向“PNG 不在白名单”，所以**没有**做 PNG→JPG 自动转码——
+那会把一个未证实的假设写进发送链路。只补了纯本地的显式校验：
+
+- `adapter/qqbot.go` 新增 `imageFormat` / `validateImageData`：
+  - `file_type=1` 时按魔数只接受 JPEG（`FF D8 FF`）与 PNG（`89 50 4E 47 0D 0A 1A 0A`）；
+  - 其他格式在发请求前返回 `图片格式不支持: 仅支持 JPG/PNG`，不会静默失败；
+  - `file_type=1` 且没有显式文件名时，兜底名按真实魔数生成
+    （`image.jpg` / `image.png`），避免 JPEG 被命名成 `image.png` 导致平台按扩展名判格式。
+- `send_file` 走 `file_type=4`，**完全不经过这个图片闸**；现有
+  `adapter.TestReportFileIsSentAsAttachmentNotContent` 仍断言上传 `file_type=4`，行为未变。
+- 测试：`adapter/media_format_test.go`
+  - `TestValidateImageDataAcceptsPNGAndJPEG`：真实 1×1 PNG/JPEG 通过，且魔数识别正确；
+  - `TestValidateImageDataRejectsUnsupportedFormat`：GIF/WebP/空数据都返回明确错误。
+
+运行结果：
+
+```text
+$ go test ./adapter -count=1
+ok  	gobot/adapter	1.189s
+```
+
+## 四、markdown 边界探测脚本（只准备，不发送）
+
+脚本：`tools/b11mdprobe/main.go`；测试：`tools/b11mdprobe/main_test.go`。
+
+### 4.1 行为
+
+- 探测正文包含四种**仍未实测**的语法：表格、围栏代码块、删除线、有序列表。
+- 默认**零网络**：没有 `-confirm` 时打印
+  `拒绝执行: 缺少 -confirm。本次未发起任何网络请求。` 并返回退出码 **2**。
+- 有 `-confirm` 但缺 `-url`/`-token`（或 `QQ_BOT_TOKEN`）时同样退出码 2，仍不发请求。
+- 只有三者齐全才构造 `POST`，body 为
+  `{"msg_type":2,"markdown":{"content":"..."}}`，可选透传 `msg_id`/`msg_seq`。
+- 脚本**不断言**四种语法是否渲染；只打印 HTTP 状态与响应，提醒人工看端上结果。
+  这是为了不重犯“把推断当结论”的毛病。
+
+### 4.2 零网络证据
+
+- 单元测试 `TestProbeWithoutConfirmExitsTwoAndNeverCallsNetwork`：
+  用记录型 `RoundTripper` 注入，分别跑：
+  - 无参数；
+  - 有 `-url`/`-token` 但无 `-confirm`；
+  - 有 `-confirm` 但缺 `url`/`token`。
+  三种情况都断言退出码 2、`calls == 0`、stderr 含“未发起任何网络请求”。
+- `TestProbeConfirmedSendsMarkdownProbe`：只有 `-confirm` 齐全时才发生 1 次请求，
+  并断言请求体含 `"msg_type":2`、表格行、``` ```go ```、`~~`、`1. 第一项`。
+- 实际二进制验证（本机，未连 QQ）：
+
+```text
+$ go build -o "%TEMP%\b11mdprobe-verify.exe" ./tools/b11mdprobe
+$ "%TEMP%\b11mdprobe-verify.exe"
+拒绝执行: 缺少 -confirm。本次未发起任何网络请求。
+用法: b11mdprobe -confirm -url <消息接口URL> -token <access_token> ...
+（exit 2）
+```
+
+运行测试：
+
+```text
+$ go test ./tools/b11mdprobe -count=1 -v
+--- PASS: TestProbeWithoutConfirmExitsTwoAndNeverCallsNetwork (0.00s)
+--- PASS: TestProbeConfirmedSendsMarkdownProbe (0.00s)
+--- PASS: TestProbeUsesEnvTokenAndPassiveSequence (0.00s)
+PASS
+ok  	gobot/tools/b11mdprobe	0.014s
+```
+
+### 4.3 小炎真机复测时的用法
+
+```text
+go run ./tools/b11mdprobe -confirm ^
+  -url "https://api.sgroup.qq.com/v2/groups/<group_openid>/messages" ^
+  -token "<access_token>" -msg-id "<被动回复的 msg_id>" -msg-seq 1
+```
+
+拿到端上截图后，把“表格/围栏/删除线/有序列表”四行的真实表现回填
+`docs/qq-realdevice-probe.md` §12；**在回填之前，代码里不要新增这四种语法的渲染断言**。
+
+改动文件：`adapter/qqbot.go`、`adapter/media_format_test.go`、
+`tools/b11mdprobe/main.go`、`tools/b11mdprobe/main_test.go`。
