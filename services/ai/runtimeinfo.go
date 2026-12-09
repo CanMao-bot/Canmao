@@ -1,0 +1,116 @@
+package ai
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"gobot/core"
+	"gobot/store/session"
+)
+
+// runtimeSelfDescription 用程序事实回答“我自己跑在什么上面”:
+// 接入方式来自适配层声明, 模型来自 provider 存储, 目录/工作区来自配置,
+// 群聊/私聊来自当前会话。模型不允许用进程扫描推断自身架构。
+func (s *Service) runtimeSelfDescription(ses *session.Session) string {
+	var b strings.Builder
+	b.WriteString("\n\n=== 运行时自述（程序事实，不是推断）===\n")
+
+	// 接入方式: 只认适配层实现的事实接口; 没有声明就明说不知道。
+	transport := "未声明（不要猜测）"
+	if s.bot != nil {
+		if describer, ok := s.bot.Sender.(core.TransportDescriber); ok {
+			info := describer.DescribeTransport()
+			transport = strings.TrimSpace(info.Kind)
+			if transport == "" {
+				transport = "未声明（不要猜测）"
+			}
+			env := "正式环境"
+			if info.Sandbox {
+				env = "沙箱环境"
+			}
+			transport += "；" + env
+		}
+	}
+	b.WriteString("- 接入方式: " + transport + "\n")
+
+	// 模型: provider 名称与各组生效模型都是存储里的事实。
+	providerName, defaultModel := "config", s.cfg.AI.Model
+	models := map[string]string{}
+	if s.models != nil {
+		if p, err := s.models.CurrentProvider(); err == nil {
+			providerName = p.Name
+			if p.Model != "" {
+				defaultModel = p.Model
+			}
+			models = s.models.EffectiveModels()
+		}
+	}
+	if providerName == "" {
+		providerName = "config"
+	}
+	if defaultModel == "" {
+		defaultModel = "未配置"
+	}
+	b.WriteString(fmt.Sprintf("- 模型: provider=%s, 默认模型=%s", providerName, defaultModel))
+	if len(models) > 0 {
+		b.WriteString(fmt.Sprintf("（主人=%s, 管理员=%s, 普通成员=%s）",
+			modelOr(models["master"], defaultModel),
+			modelOr(models["admin"], defaultModel),
+			modelOr(models["member"], defaultModel)))
+	}
+	b.WriteString("\n")
+
+	// 目录与工作区
+	if cwd, err := os.Getwd(); err == nil {
+		b.WriteString("- 工作目录: " + cwd + "\n")
+	}
+	dataDir := strings.TrimSpace(s.cfg.Data.Dir)
+	if dataDir != "" {
+		if abs, err := filepath.Abs(dataDir); err == nil {
+			dataDir = abs
+		}
+		b.WriteString("- 数据目录: " + dataDir + "\n")
+	} else {
+		b.WriteString("- 数据目录: 未配置 data.dir（相对进程工作目录）\n")
+	}
+	if core.FeatureOn(s.cfg.Workspace.Enabled) {
+		root := strings.TrimSpace(s.cfg.Workspace.Dir)
+		if root == "" {
+			if dataDir != "" {
+				root = filepath.Join(dataDir, "workspaces")
+			} else {
+				root = "data/workspaces"
+			}
+		}
+		if abs, err := filepath.Abs(root); err == nil {
+			root = abs
+		}
+		b.WriteString("- 工作区: 已启用（每群独立、私聊按用户隔离；根目录 " + root + "）\n")
+	} else {
+		b.WriteString("- 工作区: 未启用\n")
+	}
+
+	// 当前会话类型
+	switch {
+	case ses == nil:
+		b.WriteString("- 当前会话: 未知\n")
+	case ses.GroupID != "":
+		b.WriteString("- 当前会话: 群聊\n")
+	default:
+		b.WriteString("- 当前会话: 私聊\n")
+	}
+
+	b.WriteString("\n涉及“我自己跑在什么上面 / 怎么连的 / 用什么模型”的问题，只能依据本段回答。" +
+		"不要用 run_command 的进程列表（ps、tasklist 等）或机器上残留的 napcat/node 进程推断自身接入方式与架构；" +
+		"那些进程与本 bot 的接入无关。")
+	return b.String()
+}
+
+func modelOr(model, fallback string) string {
+	if strings.TrimSpace(model) == "" {
+		return fallback
+	}
+	return model
+}

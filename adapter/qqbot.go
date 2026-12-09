@@ -147,6 +147,12 @@ func New(cfg Config) (*QQBot, error) {
 
 func (c *QQBot) SetEventHandler(fn func(ev *core.Event)) { c.onEvent = fn }
 
+// DescribeTransport 报告真实接入方式: 官方 SDK + 平台环境。运行时自述只认这个,
+// 不允许模型用机器上残留的 napcat/node 进程推断自己的接入层。
+func (c *QQBot) DescribeTransport() core.TransportInfo {
+	return core.TransportInfo{Kind: "QQ 官方机器人开放平台 SDK (botgo)", Sandbox: c.sandbox}
+}
+
 // resetAuth 新建令牌源与请求客户端。平台提前使令牌失效时需要丢弃缓存的令牌。
 func (c *QQBot) resetAuth() {
 	src := token.NewQQBotTokenSource(&token.QQBotCredentials{AppID: c.appID, AppSecret: c.secret})

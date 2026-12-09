@@ -266,6 +266,26 @@ func (r *ModelRegistry) CurrentProvider() (*provider.Provider, error) {
 	return nil, fmt.Errorf("当前 provider 不存在")
 }
 
+// EffectiveModels 返回主人/管理员/普通成员各自实际使用的模型。
+// 未做用户组覆盖时等于当前 provider 的默认模型; 供运行时自述使用。
+func (r *ModelRegistry) EffectiveModels() map[string]string {
+	out := map[string]string{}
+	p, err := r.CurrentProvider()
+	if err != nil {
+		return out
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, key := range []string{"master", "admin", "member"} {
+		model := r.groupModels[key]
+		if model == "" {
+			model = p.Model
+		}
+		out[key] = model
+	}
+	return out
+}
+
 // AddProvider 添加提供商; replace=true 覆盖已有
 func (r *ModelRegistry) AddProvider(p provider.Provider, replace bool) error {
 	if r.store == nil {

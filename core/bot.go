@@ -15,6 +15,18 @@ type Sender interface {
 	SendPrivateMsg(userID string, msg []Segment) error
 }
 
+// TransportInfo 描述当前连接“是怎么接进来的”。由适配层按真实配置填写,
+// 供运行时自述使用——不要让模型靠进程扫描猜自己的接入方式。
+type TransportInfo struct {
+	Kind    string // 例如 "QQ 官方机器人开放平台 SDK (botgo)"
+	Sandbox bool   // 是否连接平台沙箱环境
+}
+
+// TransportDescriber 由适配层实现, 报告自己的接入事实。
+type TransportDescriber interface {
+	DescribeTransport() TransportInfo
+}
+
 // ReceiptSender returns the real message ID for workflows resolved by quoting
 // a bot message. Implementations must not synthesize IDs or guess the recipient.
 type ReceiptSender interface {

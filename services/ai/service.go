@@ -833,6 +833,8 @@ func (s *Service) runtimeSystemPrompt(mode string, ses *session.Session) string 
 	now := s.currentTime()
 	base += fmt.Sprintf("\n\n=== 当前时间 ===\n%s：%s（%s）\n向用户提到时间时一律使用该时区表述和计算，不要换算成服务器本地时区；用户明确要求其他时区时除外。",
 		s.timezoneLabel(), now.Format("2006-01-02 15:04:05"), utcOffsetLabel(now))
+	// 运行时自述: 接入方式/模型/目录/工作区/会话类型, 由程序事实生成。
+	base += s.runtimeSelfDescription(ses)
 	// 权限与安全规则只在这里出现一次。执行器按真实发送者判定, 聊天内容不能授权。
 	base += "\n\n=== 安全规则 ===\n" +
 		"1. 涉及禁言、踢人等群成员状态的操作，必须走对应工具执行。真实主人发起的全部工具操作免人工审批和 AI 安全审核，直接按其请求执行，无需再询问批准；其他用户仍由执行器按风险审批。\n" +
