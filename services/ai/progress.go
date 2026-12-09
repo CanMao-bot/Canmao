@@ -10,10 +10,15 @@ import (
 	"time"
 
 	"gobot/core"
+	"gobot/store/session"
 )
 
 // progressKey 在 runAgent 的 context 中携带本轮播报器。
 type progressKey struct{}
+
+// progressHistoryMark 是写回会话历史的播报前缀。模型下一轮据此知道这是
+// 自己已经播给用户看过的进度(用户已经看到什么), 不是用户发言, 也不是最终结论。
+const progressHistoryMark = "[已播报给用户] "
 
 const (
 	// 单 turn 工具调用数超过该值时播一次“已完成 n 次”的进度。
@@ -49,6 +54,9 @@ type progressTracker struct {
 	stopOnce      sync.Once
 	stopCh        chan struct{}
 	stopped       bool
+
+	// record 把“真正发出去”的播报写回本轮会话历史; nil 表示不落历史。
+	record func(string) error
 }
 
 func progressFrom(ctx context.Context) *progressTracker {
@@ -82,6 +90,19 @@ func (s *Service) startProgress(ctx context.Context, ev *core.Event) (context.Co
 		now:        time.Now,
 		toolBudget: maxInt(1, s.cfg.AI.MaxIterations) * 16,
 		stopCh:     make(chan struct{}),
+	}
+	// 本轮会话 id 从 run 取: 播报要写回模型下一轮真正读到的那份历史。
+	if s.session != nil {
+		if run, ok := ctx.Value(runContextKey{}).(*session.Run); ok && run != nil && run.SessionID > 0 {
+			sessionID := run.SessionID
+			tracker.record = func(text string) error {
+				return s.session.Append(sessionID, []session.Message{{
+					Role:    "assistant",
+					Content: progressHistoryMark + text,
+					Time:    time.Now().Unix(),
+				}}, 0)
+			}
+		}
 	}
 	tracker.start()
 	return context.WithValue(ctx, progressKey{}, tracker), tracker
@@ -118,6 +139,10 @@ func (p *progressTracker) Stop() {
 		p.stopped = true
 		p.mu.Unlock()
 		close(p.stopCh)
+		// 与正在发送的那条同步: Stop 返回后不会再有播报落历史, 否则它可能
+		// 在 FinishRun 读完会话之后才写入, 导致历史缺条或排在最终结论之后。
+		p.sendMu.Lock()
+		p.sendMu.Unlock()
 	})
 }
 
@@ -199,7 +224,6 @@ func (p *progressTracker) emit(ctx context.Context, text string, critical bool) 
 	// 最后一道闸: 模板或模型补话一旦把工具名/状态串带进来, 宁可这条不播,
 	// 也不把内部执行日志发到群里。
 	if progressTextLeaks(text) {
-		log.Printf("[ai] progress_suppressed reason=tool_log_leak")
 		return false
 	}
 	p.mu.Lock()
@@ -230,7 +254,21 @@ func (p *progressTracker) emit(ctx context.Context, text string, critical bool) 
 		log.Printf("[ai] progress_delivery_failed: %v", err)
 		return false
 	}
+	// 发送成功才落历史: 被上面四道闸拦掉的正文绝不进模型上下文。
+	// 发送与写入同处 sendMu 临界区, 历史顺序与真实发送顺序一致, 也不会重复。
+	p.remember(text)
 	return true
+}
+
+// remember 把已发出的播报写回本轮会话历史。record 为 nil(没有会话或没有
+// run) 时什么也不做。
+func (p *progressTracker) remember(text string) {
+	if p.record == nil {
+		return
+	}
+	if err := p.record(text); err != nil {
+		log.Printf("[ai] progress_history_write_failed: %v", err)
+	}
 }
 
 func isSlowTool(name string, args map[string]interface{}) bool {

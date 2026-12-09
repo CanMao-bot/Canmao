@@ -2,10 +2,13 @@ package ai
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"gobot/core"
 )
 
 type progressClock struct {
@@ -197,5 +200,198 @@ func TestOnlyOutputToolProducesNoBroadcast(t *testing.T) {
 	}
 	if len(texts) != 0 {
 		t.Fatalf("只调了 qq_send_message, 却发出了 %d 条播报: %+v", len(texts), texts)
+	}
+}
+
+// ---- ② 播报写回本轮会话历史 ----
+
+// 发出去的播报必须落进模型下一轮真正读到的历史里, 并且带明确标记。
+func TestSentProgressIsWrittenIntoSessionHistory(t *testing.T) {
+	s := securityFixture(t)
+	s.cfg.Progress = core.ProgressConfig{AfterSeconds: 3600, ThrottleSeconds: 0, MaxPerTurn: 3, GroupMaxPerTurn: 3}
+	ev := securityEvent("3", "", "跑测试")
+	ses, err := s.session.GetCurrent("private", "", "3", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, duplicate, err := s.session.BeginRun(ses.ID, "", "跑测试")
+	if err != nil || duplicate {
+		t.Fatalf("准备本轮 run 失败: duplicate=%v err=%v", duplicate, err)
+	}
+	ctx := core.WithEvent(context.Background(), ev)
+	ctx = context.WithValue(ctx, runContextKey{}, run)
+	ctx, tracker := s.startProgress(ctx, ev)
+	if tracker == nil {
+		t.Fatal("播报器没有启动, 断言会空跑")
+	}
+	if ok, note := tracker.Note(ctx, "已跑完 12 个包"); !ok {
+		t.Fatalf("正常播报应发送: %s", note)
+	}
+	tracker.Stop() // 等“发送成功→落历史”完成后再读会话
+
+	stored, err := s.session.Get(ses.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored.Messages) == 0 {
+		t.Fatal("会话历史为空")
+	}
+	last := stored.Messages[len(stored.Messages)-1]
+	if last.Role != "assistant" || !strings.Contains(last.Content, progressHistoryMark) {
+		t.Fatalf("播报没有以带标记的 assistant 消息落历史: %+v", last)
+	}
+	if !strings.Contains(last.Content, "已跑完 12 个包") {
+		t.Fatalf("历史里的播报正文不对: %q", last.Content)
+	}
+
+	found := false
+	for _, m := range s.buildContextMessages(stored, "") {
+		if strings.Contains(m.TextContent(), "已跑完 12 个包") && strings.Contains(m.TextContent(), progressHistoryMark) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("下一轮 messages 里看不到自己播过的进度")
+	}
+}
+
+// 四条抑制分支都不许把正文写进历史, 发送条数与历史条数必须一致。
+func TestSuppressedProgressNeverEntersHistory(t *testing.T) {
+	clock := &progressClock{t: time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)}
+	var sent, history []string
+	tracker := newTrackerForTest(func(_ context.Context, text string) error {
+		sent = append(sent, text)
+		return nil
+	}, false, clock)
+	tracker.record = func(text string) error {
+		history = append(history, text)
+		return nil
+	}
+	tracker.throttle = time.Hour
+	tracker.max = 2
+	tracker.groupMax = 2
+
+	if tracker.emit(context.Background(), "run_command [succeeded]: 消息已发送", false) {
+		t.Fatal("命中黑名单的正文不应发送")
+	}
+	if len(history) != 0 {
+		t.Fatalf("被黑名单拦掉的播报进了历史: %+v", history)
+	}
+
+	if !tracker.emit(context.Background(), "【进度】已完成第一步", false) {
+		t.Fatal("第一条正常播报应发送")
+	}
+	if len(history) != 1 {
+		t.Fatalf("发送成功的播报没有落历史: %+v", history)
+	}
+
+	if tracker.emit(context.Background(), "【进度】第二步", false) {
+		t.Fatal("节流窗口内不应发送")
+	}
+	if len(history) != 1 {
+		t.Fatalf("被节流拦掉的播报进了历史: %+v", history)
+	}
+
+	clock.Add(time.Hour)
+	if !tracker.emit(context.Background(), "【进度】执行失败", true) {
+		t.Fatal("失败播报应绕过节流")
+	}
+	if len(history) != 2 {
+		t.Fatalf("失败播报没有落历史: %+v", history)
+	}
+	if tracker.emit(context.Background(), "【进度】再来一次", true) {
+		t.Fatal("配额用完不应发送")
+	}
+	if len(history) != 2 {
+		t.Fatalf("被配额拦掉的播报进了历史: %+v", history)
+	}
+
+	tracker.Stop()
+	if tracker.emit(context.Background(), "【进度】停止之后", true) {
+		t.Fatal("Stop 之后不应发送")
+	}
+	if len(history) != 2 {
+		t.Fatalf("Stop 之后的播报进了历史: %+v", history)
+	}
+	if len(sent) != len(history) {
+		t.Fatalf("发送条数与历史条数不一致: sent=%d history=%d", len(sent), len(history))
+	}
+}
+
+// 群聊配额用完时既不发也不落历史(普通播报受 group_max_per_turn 限制)。
+func TestGroupQuotaSuppressesBothSendAndHistory(t *testing.T) {
+	clock := &progressClock{t: time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)}
+	var sent, history []string
+	tracker := newTrackerForTest(func(_ context.Context, text string) error {
+		sent = append(sent, text)
+		return nil
+	}, true, clock)
+	tracker.record = func(text string) error {
+		history = append(history, text)
+		return nil
+	}
+	tracker.throttle = 0
+	tracker.max = 3
+	tracker.groupMax = 1
+
+	if !tracker.emit(context.Background(), "【进度】群里的第一条", false) {
+		t.Fatal("第一条群播报应发送")
+	}
+	if tracker.emit(context.Background(), "【进度】群里的第二条", false) {
+		t.Fatal("群配额用完不应发送")
+	}
+	if len(sent) != 1 || len(history) != 1 {
+		t.Fatalf("群配额用完应既不发送也不写历史: sent=%d history=%d", len(sent), len(history))
+	}
+}
+
+// ticker goroutine 与工具线程并发 emit: 历史条数正确、顺序与发送顺序一致、无重复。
+func TestConcurrentProgressHistoryKeepsSendOrder(t *testing.T) {
+	clock := &progressClock{t: time.Now()}
+	var mu sync.Mutex
+	var sent, history []string
+	tracker := newTrackerForTest(func(_ context.Context, text string) error {
+		time.Sleep(200 * time.Microsecond) // 放大“正在发送”的窗口
+		mu.Lock()
+		sent = append(sent, text)
+		mu.Unlock()
+		return nil
+	}, false, clock)
+	tracker.record = func(text string) error {
+		mu.Lock()
+		history = append(history, text)
+		mu.Unlock()
+		return nil
+	}
+	tracker.throttle = 0
+	tracker.max = 64
+	tracker.groupMax = 64
+
+	const n = 16
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if !tracker.emit(context.Background(), fmt.Sprintf("【进度】并发任务 %02d", i), false) {
+				t.Errorf("第 %d 条并发播报被误拦", i)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if len(sent) != n || len(history) != n {
+		t.Fatalf("并发播报条数不对: sent=%d history=%d want=%d", len(sent), len(history), n)
+	}
+	seen := map[string]bool{}
+	for i := range sent {
+		if sent[i] != history[i] {
+			t.Fatalf("历史顺序与发送顺序不一致: #%d sent=%q history=%q", i, sent[i], history[i])
+		}
+		if seen[history[i]] {
+			t.Fatalf("历史重复写入: %q", history[i])
+		}
+		seen[history[i]] = true
 	}
 }
