@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"gobot/adapter"
 	"gobot/core"
 	"gobot/store/perm"
 )
@@ -72,6 +73,29 @@ func TestChatHistoryFiltersLocalRecordsAndPagesByTime(t *testing.T) {
 	}
 	if len(s.approvals.pendings) != 0 {
 		t.Fatal("history reading must not request approval")
+	}
+}
+
+// 回归: 之前测试替身自己实现 RecentMessages, 掩盖了生产适配器没有提升该方法
+// 的断链。这里用真实适配器类型 SetSender, 走与 main.go 相同的类型断言。
+func TestChatHistoryUsesProductionAdapterCapability(t *testing.T) {
+	s, _ := qqFixture(t)
+	qq, err := adapter.New(adapter.Config{AppID: "test-app", Secret: "test-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.bot.SetSender(qq)
+	if _, ok := s.bot.Sender.(core.MessageHistory); !ok {
+		t.Fatal("真实适配器未实现 core.MessageHistory, get_chat_history 在生产会恒失败")
+	}
+	ctx := core.WithEvent(context.Background(), securityEvent("3", "", ""))
+	result := s.executeTool(ctx, callFor("get_chat_history", `{}`, "real-adapter"))
+	if strings.Contains(result, "当前连接不提供聊天记录") {
+		t.Fatal(result)
+	}
+	var out map[string]interface{}
+	if err := json.Unmarshal([]byte(result), &out); err != nil || out["result_id"] == "" || out["result_id"] == nil {
+		t.Fatalf("真实适配器路径应正常返回结果: %q", result)
 	}
 }
 

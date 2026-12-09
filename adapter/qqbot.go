@@ -828,6 +828,13 @@ func (c *QQBot) GetMessage(messageID string) (*core.MessageInfo, error) {
 	return nil, errors.New("该消息不在近期记录中: 官方平台不支持按消息 ID 获取历史消息")
 }
 
+// RecentMessages 返回指定会话中机器人收到和发送过的近期消息, 按时间升序。
+// history 是 QQBot 的命名字段而不是匿名嵌入, 所以必须显式转发; 少这一层,
+// 生产环境的 Sender 就无法通过 core.MessageHistory 断言(get_chat_history 恒失败)。
+func (c *QQBot) RecentMessages(scope string, limit int, before int64) []core.MessageInfo {
+	return c.history.RecentMessages(scope, limit, before)
+}
+
 // ---- 自身标识 ----
 
 func (c *QQBot) SelfID() string {
