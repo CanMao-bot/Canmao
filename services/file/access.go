@@ -96,7 +96,13 @@ func (m *Manager) resolveFor(ctx context.Context, ref string) (string, error) {
 	}
 	ev := core.EventFrom(ctx)
 	if m.isOwner(ev) {
-		return m.ResolvePath(ref)
+		// 主人的裸文件名也要能落到当前会话范围目录: 与下面非主人分支的
+		// filepath.Join(root, path) 对齐, 而不是只按进程 cwd 和文件根找。
+		scopeRoot := ""
+		if root, err := m.scopeRoot(ev); err == nil {
+			scopeRoot = root
+		}
+		return m.resolveOwner(ref, scopeRoot)
 	}
 	root, err := m.scopeRoot(ev)
 	if err != nil {

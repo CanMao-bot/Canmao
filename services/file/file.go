@@ -31,17 +31,21 @@ type FileItem struct {
 }
 
 type Manager struct {
-	dir           string
-	bot           *core.Bot
-	files         core.FileUploader
-	perm          *perm.Store
-	retentionDays int
-	mu            sync.Mutex
-	index         []FileItem
-	http          *http.Client
-	cleanupTicker *time.Ticker
-	stopCh        chan struct{}
-	workspaces    *workspace.Store
+	dir            string
+	bot            *core.Bot
+	files          core.FileUploader
+	perm           *perm.Store
+	retentionDays  int
+	mu             sync.Mutex
+	index          []FileItem
+	indexScans     int                  // loadIndex 执行次数(测试用来证明不是每次都全量扫)
+	indexScannedAt time.Time            // 最近一次全量扫描完成时间
+	missUntil      map[string]time.Time // 名字 => 该名字在此之前不必再触发重扫
+	refreshMu      sync.Mutex           // 串行化 miss 触发的重扫
+	http           *http.Client
+	cleanupTicker  *time.Ticker
+	stopCh         chan struct{}
+	workspaces     *workspace.Store
 }
 
 func New(dir string, bot *core.Bot, fu core.FileUploader, permStore *perm.Store, retentionDays int) *Manager {
@@ -53,6 +57,7 @@ func New(dir string, bot *core.Bot, fu core.FileUploader, permStore *perm.Store,
 		retentionDays: retentionDays,
 		http:          &http.Client{Timeout: 120 * time.Second},
 		stopCh:        make(chan struct{}),
+		missUntil:     make(map[string]time.Time),
 	}
 	os.MkdirAll(m.dir, 0o755)
 	m.loadIndex()
@@ -376,26 +381,111 @@ func (m *Manager) List() []FileItem {
 	return out
 }
 
-// ResolvePath 按名称或路径解析本地文件
+// ResolvePath 按名称或路径解析本地文件(主人视角: 可以访问整个文件根)。
 func (m *Manager) ResolvePath(ref string) (string, error) {
-	// 先尝试直接路径
-	if fileExists(ref) {
-		return ref, nil
+	return m.resolveOwner(ref, "")
+}
+
+// resolveOwner 解析主人给出的文件引用, 顺序:
+//  1. 原样尝试(保留历史行为: 相对 ref 按进程 cwd 解析);
+//  2. 相对且是本地路径时, 依次按文件根 m.dir、当前会话范围目录 join 再试
+//     (与 access.go 给非主人做的 filepath.Join(root, path) 对齐);
+//  3. 查索引; 索引是启动时快照, 本轮外部工具新写进 data/files 的文件不在里面,
+//     所以未命中时做一次 miss 触发的重扫再查。
+//
+// 索引刷新选"miss 触发"而不是 TTL / 目录 mtime: 命中路径零额外 IO; TTL 会有固定
+// 陈旧窗口(刚生成的文件仍取不到), 而 m.dir 的 mtime 不会因 private_<id>/ 里新增
+// 文件而变化, 按目录 mtime 判定还得逐个 stat 子目录。同一个名字连续 miss 用
+// 2 秒负缓存挡住重扫风暴, 避免"每次调用都全量 WalkDir"。
+func (m *Manager) resolveOwner(ref, scopeRoot string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", fmt.Errorf("文件名为空")
 	}
-	// 在索引中查找
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, it := range m.index {
-		if it.Name == ref {
-			return it.Path, nil
+	var tried []string
+	seen := make(map[string]bool)
+	try := func(candidate string) (string, bool) {
+		if candidate == "" || seen[candidate] {
+			return "", false
+		}
+		seen[candidate] = true
+		tried = append(tried, candidate)
+		if fileExists(candidate) {
+			return candidate, true
+		}
+		return "", false
+	}
+
+	if path, ok := try(ref); ok {
+		return path, nil
+	}
+	// 只对本地相对路径做 join; ref 含 ".." 时不拼进文件根, 避免绕出 data/files。
+	if !filepath.IsAbs(ref) && filepath.IsLocal(ref) {
+		if path, ok := try(filepath.Join(m.dir, ref)); ok {
+			return path, nil
+		}
+		if scopeRoot != "" {
+			if path, ok := try(filepath.Join(scopeRoot, ref)); ok {
+				return path, nil
+			}
 		}
 	}
-	return "", fmt.Errorf("未找到文件: %s", ref)
+	if path, ok := m.lookupIndex(ref); ok {
+		return path, nil
+	}
+	if m.shouldRefresh(ref) {
+		m.loadIndex()
+		if path, ok := m.lookupIndex(ref); ok {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("未找到文件: %s（已尝试路径: %s；文件索引里也没有该名字）",
+		ref, strings.Join(tried, ", "))
+}
+
+// lookupIndex 按文件名或相对文件根的路径在索引里查。
+func (m *Manager) lookupIndex(ref string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	wantPath := filepath.ToSlash(ref)
+	for _, it := range m.index {
+		if it.Name == ref {
+			return it.Path, true
+		}
+		if rel, err := filepath.Rel(m.dir, it.Path); err == nil && filepath.ToSlash(rel) == wantPath {
+			return it.Path, true
+		}
+	}
+	return "", false
+}
+
+// shouldRefresh 决定这次 miss 是否要重扫索引: 同名 miss 在 2 秒内只扫一次。
+func (m *Manager) shouldRefresh(ref string) bool {
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+	m.mu.Lock()
+	until, cached := m.missUntil[ref]
+	m.mu.Unlock()
+	if cached && time.Now().Before(until) {
+		return false
+	}
+	m.mu.Lock()
+	m.missUntil[ref] = time.Now().Add(2 * time.Second)
+	m.mu.Unlock()
+	return true
+}
+
+// indexScanCount 返回全量扫描次数(测试证据: 证明不是每次调用都 WalkDir)。
+func (m *Manager) indexScanCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.indexScans
 }
 
 func (m *Manager) loadIndex() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.indexScans++
 	m.index = nil
 	_ = filepath.WalkDir(m.dir, func(path string, e os.DirEntry, err error) error {
 		if err != nil {
@@ -423,6 +513,7 @@ func (m *Manager) loadIndex() {
 		m.index = append(m.index, FileItem{Name: e.Name(), Path: path, Source: source, Size: info.Size(), CreatedAt: info.ModTime().Unix()})
 		return nil
 	})
+	m.indexScannedAt = time.Now()
 }
 
 func (m *Manager) saveIndex() {
