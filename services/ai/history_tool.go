@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +15,10 @@ import (
 
 	"gobot/core"
 )
+
+// errHistoryUnavailable 表示当前 Sender 没有实现 core.MessageHistory。
+// 用哨兵错误而不是临时拼字符串, 失败日志才能打出固定分类而不是错误正文。
+var errHistoryUnavailable = errors.New("当前连接不提供聊天记录")
 
 type qqHistoryScope struct {
 	GroupID string `json:"group_id"`
@@ -100,7 +105,7 @@ func (s *Service) getChatHistory(ctx context.Context, args map[string]interface{
 	}
 	history, ok := s.bot.Sender.(core.MessageHistory)
 	if !ok {
-		return "", fmt.Errorf("当前连接不提供聊天记录")
+		return "", errHistoryUnavailable
 	}
 	count := qqPageInt(args, "count", 30, 100)
 	if count < 1 {

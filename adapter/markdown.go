@@ -169,6 +169,27 @@ func (c *QQBot) disableMarkdown(code int) {
 	}
 }
 
+// markdownState 返回当前进程的 markdown 记忆状态。
+func (c *QQBot) markdownState() (off bool, code int) {
+	c.markdownMu.Lock()
+	defer c.markdownMu.Unlock()
+	return c.markdownOff, c.markdownOffCode
+}
+
+// logSendShape 记录实际发送形态。key 描述持续状态(msg_type/markdown/
+// markdownOff), force 用于“本次发生了降级”这种一次性事件: 降级必须留痕,
+// 但降级后的后续纯文本不再重复刷屏。
+func (c *QQBot) logSendShape(key, detail string, force bool) {
+	c.shapeMu.Lock()
+	if !force && key == c.shapeLast {
+		c.shapeMu.Unlock()
+		return
+	}
+	c.shapeLast = key
+	c.shapeMu.Unlock()
+	logPrintf("[adapter] send_shape %s", detail)
+}
+
 // textPayload 组装一条文本消息。markdown 与 content 互斥:
 // msg_type=2 只带 markdown 对象, 纯文本只带 content。
 func textPayload(markdown bool, text, reference string) map[string]interface{} {

@@ -108,6 +108,11 @@ type QQBot struct {
 	markdownOff     bool
 	markdownOffCode int
 
+	// send_shape 日志去重: 只在首次发送或形态变化(降级/恢复)时打一条,
+	// 避免每条消息刷屏。
+	shapeMu   sync.Mutex
+	shapeLast string
+
 	// apiBaseURL 在创建时确定: 后续请求不再读取全局配置, 测试或运行期修改
 	// SDK 的地址变量不会影响已创建的客户端。
 	apiBaseURL string
@@ -544,11 +549,13 @@ func (c *QQBot) sendText(ctx context.Context, target sendTarget, text, reference
 func (c *QQBot) sendChunk(ctx context.Context, target sendTarget, chunk, reference string) (messageResponse, string, error) {
 	useMarkdown := c.markdownUsable() && hasMarkdownSyntax(chunk)
 	text := chunk
+	downgraded := false
 	out, err := c.postMessage(ctx, target, textPayload(useMarkdown, text, reference))
 	downgrade := func(ref string) (messageResponse, error) {
 		code := APIErrorCode(err)
 		c.disableMarkdown(code)
 		useMarkdown = false
+		downgraded = true
 		text = plainText(chunk)
 		logPrintf("[adapter] markdown 发送被拒(code=%d), 同一内容降级为纯文本重发", code)
 		return c.postMessage(ctx, target, textPayload(false, text, ref))
@@ -563,6 +570,14 @@ func (c *QQBot) sendChunk(ctx context.Context, target sendTarget, chunk, referen
 			out, err = downgrade("")
 		}
 	}
+	off, offCode := c.markdownState()
+	msgType := 0
+	if useMarkdown {
+		msgType = 2
+	}
+	shape := fmt.Sprintf("msg_type=%d markdown=%v markdownOff=%v markdownOffCode=%d", msgType, useMarkdown, off, offCode)
+	detail := fmt.Sprintf("%s downgraded=%v", shape, downgraded)
+	c.logSendShape(shape, detail, downgraded)
 	return out, text, err
 }
 
@@ -593,6 +608,8 @@ func (c *QQBot) sendMedia(ctx context.Context, target sendTarget, seg core.Segme
 		"msg_type": 7,
 		"media":    map[string]interface{}{"file_info": fileInfo},
 	})
+	shape := "msg_type=7 media=" + seg.Type
+	c.logSendShape(shape, shape, false)
 	if err != nil {
 		return "", err
 	}

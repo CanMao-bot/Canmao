@@ -299,10 +299,13 @@ func (s *Service) executeTool(ctx context.Context, tc ToolCall) (result string) 
 	toolCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	started := time.Now()
+	var toolErr error
 	defer func() {
-		log.Printf("[ai] tool_timing name=%s elapsed_ms=%d status=%s", t.Function.Name, time.Since(started).Milliseconds(), status)
+		reason := toolFailureReason(toolErr)
+		log.Print(toolTimingLine(t.Function.Name, time.Since(started).Milliseconds(), status, reason))
 	}()
 	result, err = t.Callback(toolCtx, args)
+	toolErr = err
 	if err != nil {
 		if result != "" {
 			return "工具执行失败: " + err.Error() + "\n已返回的部分结果:\n" + result
@@ -310,6 +313,7 @@ func (s *Service) executeTool(ctx context.Context, tc ToolCall) (result string) 
 		return "工具执行失败: " + err.Error()
 	}
 	if toolCtx.Err() != nil {
+		toolErr = toolCtx.Err()
 		return "工具执行中断，结果可能已产生，请勿自动重试: " + toolCtx.Err().Error()
 	}
 	status = "succeeded"
