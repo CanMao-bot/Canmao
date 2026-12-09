@@ -224,11 +224,13 @@ func (p *progressTracker) emit(ctx context.Context, text string, critical bool) 
 	// 最后一道闸: 模板或模型补话一旦把工具名/状态串带进来, 宁可这条不播,
 	// 也不把内部执行日志发到群里。
 	if progressTextLeaks(text) {
+		log.Printf("[ai] progress_suppressed reason=leak")
 		return false
 	}
 	p.mu.Lock()
 	if p.stopped {
 		p.mu.Unlock()
+		log.Printf("[ai] progress_suppressed reason=stopped")
 		return false
 	}
 	now := p.now()
@@ -238,10 +240,12 @@ func (p *progressTracker) emit(ctx context.Context, text string, critical bool) 
 	}
 	if p.count >= limit {
 		p.mu.Unlock()
+		log.Printf("[ai] progress_suppressed reason=quota")
 		return false
 	}
 	if !critical && !p.lastAt.IsZero() && now.Sub(p.lastAt) < p.throttle {
 		p.mu.Unlock()
+		log.Printf("[ai] progress_suppressed reason=throttle")
 		return false
 	}
 	p.count++
