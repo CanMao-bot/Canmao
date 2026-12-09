@@ -17,7 +17,7 @@ qq_send_message [succeeded]: 消息已发送到当前会话。
 
 这不是 `progress_note` 的返回值，也不是 `services/ai/progress*.go` 里直接拼的模板。来源链如下：
 
-1. `services/ai/executor.go:31` `func (s *Service) runTrace(id int64) string`
+1. `services/ai/executor.go:30` `func (s *Service) runTrace(id int64) string`
    - `services/ai/executor.go:39`：`trace := "[本轮工具执行记录]\n"`
    - `services/ai/executor.go:41`：`fmt.Sprintf("%s [%s]: %s\n", step.Name, step.Status, truncateRunes(step.Result, 500))`
    → 实录的标题行、`qq_send_message`、`[succeeded]`、`消息已发送到当前会话。` 全部由这一处逐字拼出。
@@ -27,9 +27,11 @@ qq_send_message [succeeded]: 消息已发送到当前会话。
 3. `store/session/run.go:187-190`：`FinishRun` 还会把同一条 trace 作为
    `Role: "assistant"` 的消息写进会话历史。它不是直接发送，但会让模型在下一轮把工具日志当成
    “自己说过的话”再抄出来。属于同一泄漏面的次要入口。
+   B11 **保留**这条历史（它同时承担跨轮工具结果记忆，删掉会让模型下一轮看不到上一轮执行过什么），
+   但在 `deliverFinalReply` 发送前用 `stripToolLogLines` 清洗，用户侧不可见。
 
 `progress_note` 的实际返回值是 `tracker.Note(...)` 的 `message`
-（成功为“已播报进度”，失败为配额/空内容说明），见 `services/ai/progress_note.go:23`，
+（成功为“已播报进度”，失败为配额/空内容说明），见 `services/ai/progress_note.go:25`，
 不包含 trace。问题不在 `progress_note`，在上面的中断说明拼接。
 
 ### 1.2 修复
@@ -116,7 +118,7 @@ ok  	gobot/services/ai	46.627s
 
 群娱菜单在 `services/community/menu.go`：
 
-- 条目数据：`menuItems`（第 16 行起）；
+- 条目数据：`menuItems`（第 20 行起）；
 - 指令入口：`func (s *Service) menu`；
 - 渲染：B11 新增 `renderMenu`。
 
@@ -133,7 +135,7 @@ ok  	gobot/services/ai	46.627s
 - 今日人品 / 抽签
 ...
 
-> 第 1/4 页 · 回复「下一页」继续，回复「菜单 N」跳页
+> 第 1/3 页 · 回复「下一页」继续，回复「菜单 N」跳页
 
 > 我的权限 / 运行状态；AI 帮助用 /help
 ```
@@ -151,8 +153,9 @@ ok  	gobot/services/ai	46.627s
   - `下一页` / `下页` / `菜单下一页` / `功能下一页`
   - `上一页` / `上页` / `菜单上一页` / `功能上一页`
   - `菜单 2` / `功能 2` / `第2页` / `娱乐功能 2`
-- 页码解析在 `parseMenuRequest`；越界统一夹到 `[1, total]`（0/负数→第 1 页，
-  超过末页→末页），并在状态里记录夹取后的页码，所以末页继续「下一页」不会跳到不存在的页。
+- 页码解析在 `parseMenuRequest`；`0` 与超过末页的页码都夹到 `[1,total]`
+  （0→第 1 页，超过→末页）；负数不识别为菜单指令，不会误触发翻页。
+  状态里记录夹取后的页码，所以末页继续「下一页」不会跳到不存在的页。
 - 翻页状态只活在本进程：`Service.menuPages`，key 为 `g:<群>|u:<用户>` 或 `p:<用户>`。
   没有打开过菜单时单独一句「下一页」不劫持（返回 false，交给后续服务）。
 - 自定义菜单模板仍保留：`$菜单$` 替换成当前页的 md 块。
@@ -223,12 +226,12 @@ ok  	gobot/services/community	9.514s
 | 项 | `send_file`（实测可用） | 手动 `msg_type=7`（实测报错） | 依据 |
 |---|---|---|---|
 | 入口 | `services/file/file.go` 的 `send_file` 回调 → `core.FileUploader.UploadGroupFile` → `adapter.QQBot.UploadGroupFile` → `uploadAndSend` | `services/ai/qq_tools.go` 的 `qq_call_api` → `adapter.CallQQAPI` → `upload_group_file` / `send_group_message` 通用分发 | [代码读出] |
-| 上传 endpoint | `POST /v2/groups/{group_openid}/files`（私聊 `/v2/users/{user_openid}/files`） | 同上 | [代码读出] `adapter/qqbot.go:637`、`actions.go` |
-| `file_type` | **固定 4（文件）**，JPG 也走文件类型，不是 1（图片） | 调用方自己传；图片场景通常传 1 | [代码读出] `qqbot.go:786-800` |
-| 二进制直传字段 | `file_type`、`file_name`、`srv_send_msg:false`、`file_data` | 只转发调用方给的 `params`；`file_name` 在接口清单里是**可选**，`srv_send_msg` 根本不在清单里 | [代码读出] `qqbot.go:655`、`core/qq_actions.go:48-55`、`adapter/actions.go:fillPath` |
-| 分片上传 | >5MB 自动走 `upload_prepare` → 逐片 PUT → `upload_part_finish` → `files(upload_id)`；每步都带 `file_name` | 只有调用方手动依次调三个接口才走分片；`qq_call_api` 不编排 | [代码读出] `qqbot.go:713-770` |
+| 上传 endpoint | `POST /v2/groups/{group_openid}/files`（私聊 `/v2/users/{user_openid}/files`） | 同上 | [代码读出] `adapter/qqbot.go:659`、`actions.go` |
+| `file_type` | **固定 4（文件）**，JPG 也走文件类型，不是 1（图片） | 调用方自己传；图片场景通常传 1 | [代码读出] `qqbot.go:819-824` |
+| 二进制直传字段 | `file_type`、`file_name`、`srv_send_msg:false`、`file_data` | 只转发调用方给的 `params`；`file_name` 在接口清单里是**可选**，`srv_send_msg` 根本不在清单里 | [代码读出] `qqbot.go:688`、`core/qq_actions.go:47-53`、`adapter/actions.go:fillPath` |
+| 分片上传 | >5MB 自动走 `upload_prepare` → 逐片 PUT → `upload_part_finish` → `files(upload_id)`；每步都带 `file_name` | 只有调用方手动依次调三个接口才走分片；`qq_call_api` 不编排 | [代码读出] `qqbot.go:755-808` |
 | 发送 endpoint | `POST /v2/groups/{group_openid}/messages` | 同上 | [代码读出] |
-| 发送 body | `{"msg_type":7,"media":{"file_info":"..."}}`，被动回复时再带 `msg_id`/`msg_seq` | `sendPayload` 只取 `content`/`markdown`/`media`；`media` 原样转发 | [代码读出] `qqbot.go:794-810`、`actions.go:sendPayload` |
+| 发送 body | `{"msg_type":7,"media":{"file_info":"..."}}`，被动回复时再带 `msg_id`/`msg_seq` | `sendPayload` 只取 `content`/`markdown`/`media`；`media` 原样转发 | [代码读出] `qqbot.go:827-840`、`actions.go:sendPayload` |
 | `file_info` 用法 | 上传响应里的 `file_info` 直接放进 `media.file_info`，不解析 | 调用方自己放；放错层级（整个上传响应、裸字符串、`file_uuid`）就会是结构错误 | [代码读出] + [文档推断] |
 | 实测结果 | 204KB JPG 正常渲染 | PNG `40034002`、JPG `40011000` | [真机既有证据] `docs/qq-realdevice-probe.md` §12 |
 
@@ -247,11 +250,11 @@ B9 的 `.md` 附件同样走 `file_type=4`，所以附件通道和图片通道�
    见本机检索到的官方文档摘录（`https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/rich-media.html`
    及其镜像）：`file_name | string | 否 | 文件名，分片上传或二进制上传时必填`。
 2. [代码读出] 本仓库的接口清单把 `file_name` 标成 `Required: false`
-   （`core/qq_actions.go:53`），`qq_call_api` 又原样转发调用方参数
+   （`core/qq_actions.go:52`），`qq_call_api` 又原样转发调用方参数
    （`adapter/actions.go:fillPath`），所以模型完全可以只传
    `{"file_type":1,"file_data":"..."}` 而不传文件名。
 3. [代码读出] 实测可用的 `send_file` 路径**始终**带 `file_name`
-   （`adapter/qqbot.go:655`），即使没有显式名字也会用 `mediaFileName` 兜底。
+   （`adapter/qqbot.go:688`），即使没有显式名字也会用 `mediaFileName` 兜底。
 4. [文档推断] `srv_send_msg` 在当前文档里是可选字段：`true` 直接发送并占用主动消息频次，
    `false` 只返回 `file_info`。缺它不会让请求体非法，最多改变“上传后是否自动发”。
    所以它是**次要嫌疑**，不是 `40011000` 的首选解释；但为了与可用路径一致，
@@ -340,7 +343,7 @@ ok  	gobot/adapter	1.189s
   - 有 `-confirm` 但缺 `url`/`token`。
   三种情况都断言退出码 2、`calls == 0`、stderr 含“未发起任何网络请求”。
 - `TestProbeConfirmedSendsMarkdownProbe`：只有 `-confirm` 齐全时才发生 1 次请求，
-  并断言请求体含 `"msg_type":2`、表格行、``` ```go ```、`~~`、`1. 第一项`。
+  并断言请求体含 `"msg_type":2`、表格行、围栏标记、`~~`、`1. 第一项`。
 - 实际二进制验证（本机，未连 QQ）：
 
 ```text
@@ -375,3 +378,75 @@ go run ./tools/b11mdprobe -confirm ^
 
 改动文件：`adapter/qqbot.go`、`adapter/media_format_test.go`、
 `tools/b11mdprobe/main.go`、`tools/b11mdprobe/main_test.go`。
+
+## 五、验收复跑（本机实测，非自报）
+
+### 5.1 环境与命令
+
+- 机器：Windows 10 AMD64；仓库根目录 `E:\Canmao`。
+- Go：`go version go1.27.1 windows/amd64`。
+- 命令：`go test ./... -count=1`。
+- 负载：全仓所有 Go 包，默认包级并行度（未加 `-p`，未加 `-race`，未加 `-short`）。
+- 每次运行输出重定向到 `%TEMP%\b11-run-<n>.log`，再用 `Select-String` 统计
+  `^FAIL`、`panic:`、`--- SKIP`、`^ok\s`、`no test files`。
+
+### 5.2 连跑 5 次
+
+| # | exit | 秒 | ok 包 | FAIL | panic | SKIP | no test files |
+|---|---|---|---|---|---|---|---|
+| 1 | 0 | 69.2 | 25 | 0 | 0 | 0 | 12 |
+| 2 | 0 | 69.3 | 25 | 0 | 0 | 0 | 12 |
+| 3 | 0 | 64.1 | 25 | 0 | 0 | 0 | 12 |
+| 4 | 0 | 89.5 | 25 | 0 | 0 | 0 | 12 |
+| 5 | 0 | 63.6 | 25 | 0 | 0 | 0 | 12 |
+
+**5/5 全绿；0 FAIL、0 panic、0 SKIP。**
+25 个 `ok` 包比 B10 的 24 个多一个，新增的是 `gobot/tools/b11mdprobe`。
+
+### 5.3 构建与静态检查
+
+```text
+$ go vet ./...
+（exit 0，无输出）
+
+$ go build ./...
+（exit 0，无输出）
+```
+
+### 5.4 本次新增/修改的关键测试
+
+- `services/ai`：
+  - `TestProgressFactsDescribeActionWithoutToolIdentifier`
+  - `TestProgressBroadcastTextNeverContainsToolLogs`
+  - `TestOnlyOutputToolProducesNoBroadcast`
+  - `TestFinalReplySuppressesRecordedToolTrace`
+  - `TestFinalReplyKeepsHumanTextWhenTraceMixedIn`
+  - `TestStripToolLogLines`
+- `services/community`：
+  - `TestMenuUsesMarkdownStructure`
+  - `TestMenuPagingByTypedText`
+  - `TestMenuSinglePageHasNoNextHint`
+  - `TestMenuDowngradeKeepsEveryItem`
+  - `TestMenuNextPageWithoutStateIsIgnored`
+  - `TestMenuCategoryPagingClamps`
+- `adapter`：
+  - `TestValidateImageDataAcceptsPNGAndJPEG`
+  - `TestValidateImageDataRejectsUnsupportedFormat`
+- `tools/b11mdprobe`：
+  - `TestProbeWithoutConfirmExitsTwoAndNeverCallsNetwork`
+  - `TestProbeConfirmedSendsMarkdownProbe`
+  - `TestProbeUsesEnvTokenAndPassiveSequence`
+
+没有任何 `t.Skip`；没有删/弱化既有断言。唯一改动既有断言的是
+`services/ai/progress_test.go`：旧测试要求播报里出现 `run_command`，
+B11 按新要求反向改为“必须不出现工具名”，这是加强，不是弱化。
+
+### 5.5 纪律核对
+
+- 三个代码 commit：`e880207`（① 播报去噪）、`5dd0b3e`（② 菜单 md+分页）、
+  `42753ee`（③ 富媒体链路 + 探测脚本）；另有本节所在的 docs-only 收尾 commit，
+  只追加复跑证据，不改代码。
+- 每次只 `git add` 本节列出的文件，没有 `git add -A`，没有 `git push`。
+- 未改 `config.yaml`、未改 `E:\canmao-rehearsal\`、未改 B7 事务语义、
+  未改 B8 `markdownOff` 降级开关、未重写 B9 的 `msg_id`/`msg_seq` 复用。
+- 未真连 QQ、未发送真实消息；所有 adapter/community 测试走本地 mock 或 `httptest`。
