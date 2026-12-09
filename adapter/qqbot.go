@@ -103,6 +103,11 @@ type QQBot struct {
 	people  *identityCache
 	seen    *recentSet
 
+	// markdown 能力记忆: 平台没有模板权限时只失败一次, 之后直接走纯文本。
+	markdownMu      sync.Mutex
+	markdownOff     bool
+	markdownOffCode int
+
 	// apiBaseURL 在创建时确定: 后续请求不再读取全局配置, 测试或运行期修改
 	// SDK 的地址变量不会影响已创建的客户端。
 	apiBaseURL string
@@ -513,28 +518,46 @@ func (c *QQBot) SendMessageWithReceipt(ctx context.Context, groupID, userID stri
 func (c *QQBot) sendText(ctx context.Context, target sendTarget, text, reference string) (string, error) {
 	last := ""
 	for _, chunk := range core.SplitMessageChunks(text, 2000) {
-		payload := map[string]interface{}{"msg_type": 0, "content": chunk}
-		if reference != "" {
-			payload["message_reference"] = map[string]interface{}{
-				"message_id": reference, "ignore_get_message_error": true,
-			}
-		}
-		out, err := c.postMessage(ctx, target, payload)
-		if err != nil && reference != "" {
-			// 引用只影响展示, 引用目标无效不应导致整条消息发送失败。
-			delete(payload, "message_reference")
-			if retried, retryErr := c.postMessage(ctx, target, payload); retryErr == nil {
-				out, err = retried, nil
-			}
-		}
+		out, sent, err := c.sendChunk(ctx, target, chunk, reference)
 		if err != nil {
 			return last, err
 		}
 		reference = ""
-		c.history.recordSent(target, out.ID, out.refIdx(), "assistant", c.selfID, c.botName(), chunk)
+		c.history.recordSent(target, out.ID, out.refIdx(), "assistant", c.selfID, c.botName(), sent)
 		last = out.ID
 	}
 	return last, nil
+}
+
+// sendChunk 发送一个文本分片。带 markdown 结构时优先按 msg_type=2 发;
+// 平台以权限/结构错误拒绝时, 用清理后的纯文本重发一次。
+//
+// 重发的序号语义: 每次尝试都重新走 postMessage, 由 anchors 按 msg_id 取下一个
+// msg_seq, 所以降级重发沿用同一 msg_id 且 seq 严格递增(真机实测 seq 回退会被
+// 40054005 拒绝)。被拒的请求不会产生可见消息, 因此重发不会让用户看到两条。
+func (c *QQBot) sendChunk(ctx context.Context, target sendTarget, chunk, reference string) (messageResponse, string, error) {
+	useMarkdown := c.markdownUsable() && hasMarkdownSyntax(chunk)
+	text := chunk
+	out, err := c.postMessage(ctx, target, textPayload(useMarkdown, text, reference))
+	downgrade := func(ref string) (messageResponse, error) {
+		code := APIErrorCode(err)
+		c.disableMarkdown(code)
+		useMarkdown = false
+		text = plainText(chunk)
+		logPrintf("[adapter] markdown 发送被拒(code=%d), 同一内容降级为纯文本重发", code)
+		return c.postMessage(ctx, target, textPayload(false, text, ref))
+	}
+	if err != nil && useMarkdown && markdownRejected(APIErrorCode(err)) {
+		out, err = downgrade(reference)
+	}
+	if err != nil && reference != "" {
+		// 引用只影响展示, 引用目标无效不应导致整条消息发送失败。
+		out, err = c.postMessage(ctx, target, textPayload(useMarkdown, text, ""))
+		if err != nil && useMarkdown && markdownRejected(APIErrorCode(err)) {
+			out, err = downgrade("")
+		}
+	}
+	return out, text, err
 }
 
 func (r messageResponse) refIdx() string {

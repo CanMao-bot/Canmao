@@ -35,6 +35,8 @@ type fakePlatform struct {
 	tokenErr int // 非 0 时令牌接口返回该业务错误码
 	// messageErrcode 非 0 时, 带 msg_id 的消息请求返回该错误码, 用于模拟被动回复额度用尽。
 	messageErrcode int
+	// markdownErrcode 非 0 时, msg_type=2 的请求返回该错误码, 用于模拟无 markdown 模板权限。
+	markdownErrcode int
 	sent           int
 	handler        http.Handler
 }
@@ -70,6 +72,11 @@ func (p *fakePlatform) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.Contains(req.Path, "/messages/") && r.Method == http.MethodDelete:
 		_, _ = w.Write([]byte(`{}`))
 	case strings.HasSuffix(req.Path, "/messages"):
+		if p.markdownErrcode != 0 && intValue(req.Body["msg_type"]) == 2 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(qqTestJSON(map[string]interface{}{"err_code": p.markdownErrcode, "message": "消息发送失败，无markdown模板权限", "trace_id": "trace-md"})))
+			return
+		}
 		if _, hasMsgID := req.Body["msg_id"]; hasMsgID && p.messageErrcode != 0 {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(qqTestJSON(map[string]interface{}{"err_code": p.messageErrcode, "message": "被动回复时间或次数超限", "trace_id": "trace-1"})))
