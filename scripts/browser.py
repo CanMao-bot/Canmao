@@ -1,11 +1,33 @@
 #!/usr/bin/env python3
-"""Playwright browser worker. Receive JSON options on stdin with --json."""
+"""Playwright browser worker. Receive JSON options on stdin with --json.
+
+Launch policy: reuse the system Chrome/Edge first (channel=chrome -> msedge ->
+bundled chromium). `.local-browsers` is not needed when either browser is
+installed, so a fresh box does not have to download ~120MB. Only when all three
+fail does `playwright install chromium` become necessary. The success payload
+carries `kernel` so callers can tell which one was used.
+"""
 import json
 import sys
 from urllib.parse import urlparse, unquote
 
 def extract_text(page):
     return f"标题: {page.title()}\nURL: {page.url}\n\n{page.locator('body').inner_text()[:8000]}"
+
+
+def _launch_local(p, launch):
+    """优先复用系统已装的 Chrome/Edge，避免下载 ~120MB chromium。
+    三者都起不来才抛错，错误里带上各自的失败原因首行。"""
+    attempts = []
+    for label, kwargs in (("chrome", {"channel": "chrome"}),
+                          ("msedge", {"channel": "msedge"}),
+                          ("chromium", {})):
+        try:
+            return p.chromium.launch(**{**launch, **kwargs}), label
+        except Exception as exc:
+            attempts.append("%s: %s" % (label, str(exc).splitlines()[0][:160]))
+    raise RuntimeError("no usable chromium kernel -> " + " | ".join(attempts))
+
 
 def run(options):
     from playwright.sync_api import sync_playwright
@@ -33,7 +55,7 @@ def run(options):
         if parsed_proxy.username:
             launch["proxy"].update(username=unquote(parsed_proxy.username), password=unquote(parsed_proxy.password or ""))
     with sync_playwright() as p:
-        browser = p.chromium.launch(**launch)
+        browser, used = _launch_local(p, launch)
         try:
             page = browser.new_page(viewport={"width": 1440, "height": 900}, device_scale_factor=1)
             page.set_default_timeout(10000)
@@ -65,7 +87,7 @@ def run(options):
                 text = json.dumps(page.evaluate(options["extra"]), ensure_ascii=False)[:8000]
             else:
                 text = extract_text(page)
-            return {"ok": True, "text": text}
+            return {"ok": True, "text": text, "kernel": used}
         finally:
             browser.close()
 

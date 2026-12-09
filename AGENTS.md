@@ -171,3 +171,9 @@ $ go vet ./...
 - 入群申请正确路径是 `GET /v2/groups/{gid}/join_request_list`；`me_join_approvals` 会 404/`11001 不支持的调用`。禁言配置 `restrict_chat_setting` 实测**无需内邀**（200）。
 **`send_file` 不是图片通道** —— 它按 `file_type=4` 上传再用 `msg_type=7` 发文件消息，客户端只是把图片类文件显示成图；`file_type=1` 真图片通道至今无一次成功证据。`40011000` 最可能缺 `file_name`（`core/qq_actions.go:52` 标可选，可用路径 `adapter/qqbot.go:688` 一直带）。别拿"显示了图"当"通道通了"。
 - **中间播报禁止吐工具日志**：实测出现过正文 `[本轮工具执行记录] qq_send_message [succeeded]: 消息已发送到当前会话。` —— 播报要说人话，不许出现工具名、状态串、"消息已发送"这类自指空转。
+
+## 本机环境事实（B12 实测/定位，改截图或文件发送前先看）
+
+- `Get-Process.MainWindowHandle` 的 `GetWindowRect` 返回 **0×0** → 窗口截图自己 `EnumWindows` 枚举可见窗口取矩形。
+- `PrintWindow` 必须带 **`PW_RENDERFULLCONTENT=2`**，否则 QQ 这类合成窗口抓成纯黑图。
+- `send_file` 裸名失败的真因：索引只在启动时构建 + 相对路径按进程 cwd 解析（已改为文件根/会话目录 join + miss 触发重扫）。
