@@ -1,8 +1,10 @@
 package ai
 
 import (
+	"bytes"
 	"context"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -162,5 +164,144 @@ func TestPushSuccessDoesNotWriteFallback(t *testing.T) {
 	}
 	if sender.sends.Load() == 0 {
 		t.Fatal("没有实际发送")
+	}
+}
+
+// ---- ① 长结论走 reports/*.md 附件, 与主回复同一套判定 ----
+
+func longSubagentTask() subagent.Task {
+	return subagent.Task{
+		ID:      "task-long",
+		Status:  subagent.StatusSucceeded,
+		Task:    "跑全量测试",
+		Summary: "33 个包全绿",
+		Output:  strings.Repeat("完整输出第 N 段，必须原样进报告文件。\n", 120),
+		Files:   []string{"reports/b13.md"},
+		Scope:   subagent.Scope{Kind: "private", UserID: "3"},
+		ActorID: "3",
+	}
+}
+
+func TestLongSubagentReportGoesThroughAttachment(t *testing.T) {
+	svc, recorder, ws := reportFixture(t)
+	task := longSubagentTask()
+	if !needsReportFile(&svc.cfg.AI, formatSubagentDelivery(task, 0)) {
+		t.Fatal("测试正文没有触发报告阈值, 断言会空跑")
+	}
+
+	got := (subagentDelivery{svc: svc}).Deliver(context.Background(), task)
+	if !got.Pushed || got.Error != "" {
+		t.Fatalf("长结论应推送成功: %+v", got)
+	}
+	texts, uploads := recorder.snapshot()
+	if len(uploads) != 1 {
+		t.Fatalf("长结论应上传 1 个附件, got %d: %+v", len(uploads), uploads)
+	}
+	if len(texts) != 1 {
+		t.Fatalf("聊天里应只有一条短摘要, got %d: %+v", len(texts), texts)
+	}
+	text := texts[0]
+	if !strings.Contains(text, "完整报告见附件") {
+		t.Fatalf("摘要缺少附件说明: %q", text)
+	}
+	if !strings.Contains(text, "结论: 33 个包全绿") {
+		t.Fatalf("摘要丢了结论: %q", text)
+	}
+	if !strings.Contains(text, "产出文件: reports/b13.md") {
+		t.Fatalf("摘要丢了产出文件路径: %q", text)
+	}
+	if strings.Contains(text, "完整输出第 N 段") {
+		t.Fatalf("完整正文不应塞回聊天: %q", text)
+	}
+	if n := len([]rune(text)); n > 500 {
+		t.Fatalf("摘要长度 %d 已超过报告阈值, 等于把正文截断当摘要", n)
+	}
+
+	ctx := core.WithEvent(context.Background(), securityEvent("3", "", ""))
+	dir, err := ws.Directory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "reports", "*.md"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("工作区应生成 1 个 .md 报告: %v %v", files, err)
+	}
+	data, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "完整输出第 N 段") || !strings.Contains(string(data), "结论: 33 个包全绿") {
+		t.Fatalf("报告文件内容不完整: %d bytes", len(data))
+	}
+	if name := filepath.Base(files[0]); !strings.Contains(uploads[0], name) {
+		t.Fatalf("上传的附件不是这份报告: upload=%q file=%q", uploads[0], name)
+	}
+}
+
+func TestShortSubagentDeliveryStaysPlainText(t *testing.T) {
+	svc, recorder, ws := reportFixture(t)
+	task := subagent.Task{
+		ID:      "task-short",
+		Status:  subagent.StatusSucceeded,
+		Task:    "查磁盘",
+		Summary: "磁盘够用",
+		Output:  "剩余 42GB",
+		Scope:   subagent.Scope{Kind: "private", UserID: "3"},
+		ActorID: "3",
+	}
+
+	got := (subagentDelivery{svc: svc}).Deliver(context.Background(), task)
+	if !got.Pushed {
+		t.Fatalf("短结论应推送成功: %+v", got)
+	}
+	texts, uploads := recorder.snapshot()
+	if len(texts) != 1 || len(uploads) != 0 {
+		t.Fatalf("短结论应直接发文本且不发附件: texts=%+v uploads=%+v", texts, uploads)
+	}
+	if !strings.Contains(texts[0], "结论: 磁盘够用") || !strings.Contains(texts[0], "剩余 42GB") {
+		t.Fatalf("短结论内容不完整: %q", texts[0])
+	}
+	ctx := core.WithEvent(context.Background(), securityEvent("3", "", ""))
+	dir, _ := ws.Directory(ctx)
+	if files, _ := filepath.Glob(filepath.Join(dir, "reports", "*")); len(files) != 0 {
+		t.Fatalf("短结论不应生成报告文件: %v", files)
+	}
+}
+
+func TestSubagentAttachmentFailureKeepsContentAndPath(t *testing.T) {
+	svc, recorder, ws := reportFixture(t)
+	recorder.uploadErr = &adapter.APIError{Action: "upload_media", Status: 400, Code: 40093002, Message: "超过当日文件容量"}
+
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+
+	got := (subagentDelivery{svc: svc}).Deliver(context.Background(), longSubagentTask())
+	if !got.Pushed {
+		t.Fatalf("附件失败但降级正文已送达, 不应算整体推送失败: %+v", got)
+	}
+	texts, _ := recorder.snapshot()
+	if len(texts) != 1 {
+		t.Fatalf("附件失败后仍应发一条降级正文, got %d", len(texts))
+	}
+	ctx := core.WithEvent(context.Background(), securityEvent("3", "", ""))
+	dir, err := ws.Directory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, "reports", "*.md"))
+	if len(files) != 1 {
+		t.Fatalf("附件失败不能删掉本地报告: %v", files)
+	}
+	data, _ := os.ReadFile(files[0])
+	if !strings.Contains(string(data), "完整输出第 N 段") {
+		t.Fatal("附件失败后本地报告内容不完整")
+	}
+	if !strings.Contains(texts[0], "附件发送失败") || !strings.Contains(texts[0], files[0]) {
+		t.Fatalf("降级正文必须包含失败说明与文件路径: %q", texts[0])
+	}
+	if !strings.Contains(buf.String(), "WARN report_attachment_failed") || !strings.Contains(buf.String(), "40093002") {
+		t.Fatalf("附件失败必须留下 WARN 与错误码: %s", buf.String())
 	}
 }

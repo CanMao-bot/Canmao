@@ -119,6 +119,7 @@ func (t *task) snapshot() Task {
 		Error:      errText(t.err),
 		Depth:      t.depth,
 		Scope:      t.spec.Scope,
+		ActorID:    t.spec.ActorID,
 		QueuedAt:   t.queuedAt,
 		StartedAt:  t.startedAt,
 		FinishedAt: t.finishedAt,

@@ -137,10 +137,81 @@ func shortConclusion(text string, maxLines int) string {
 	return strings.Join(lines, "\n")
 }
 
+// replyRoute 是一次最终汇报的投递目标。主回复带事件, 保留 bot.Reply 的回复语义;
+// 子代理回投只有作用域(群/私聊标识)。两条路径共用同一套阈值判定、报告落盘与
+// 附件上传, 差别只在“发到哪里”。
+type replyRoute struct {
+	ev      *core.Event
+	group   bool
+	groupID string
+	userID  string
+	// failure 只给需要感知投递失败的调用方(子代理回投)使用; nil 表示不跟踪。
+	failure *error
+}
+
+func routeForEvent(ev *core.Event) replyRoute {
+	route := replyRoute{ev: ev}
+	if ev == nil {
+		return route
+	}
+	if ev.IsGroup() {
+		route.group = true
+		route.groupID = ev.GroupID
+		return route
+	}
+	route.userID = ev.UserID
+	return route
+}
+
+// routeForScope 把子代理的作用域映射成投递目标。与旧的 push() 一致:
+// kind=="group" 走群, 其余一律按私聊处理。
+func routeForScope(kind, groupID, userID string) replyRoute {
+	if kind == "group" {
+		return replyRoute{group: true, groupID: groupID, userID: userID}
+	}
+	return replyRoute{userID: userID}
+}
+
+func (r replyRoute) fail(err error) {
+	if err != nil && r.failure != nil {
+		*r.failure = err
+	}
+}
+
+// reply 发送普通聊天正文。事件路径沿用 bot.Reply(引用/分段语义不变);
+// 作用域路径保持子代理回投原来的 1800 字分段直发, 失败交给调用方降级。
+func (r replyRoute) reply(s *Service, text string) {
+	if r.ev != nil {
+		s.bot.Reply(r.ev, text)
+		return
+	}
+	for _, chunk := range core.SplitMessageChunks(text, 1800) {
+		segs := s.bot.MessageSegments(r.groupID, chunk)
+		var err error
+		if r.group {
+			err = s.bot.Sender.SendGroupMsg(r.groupID, "", segs)
+		} else {
+			err = s.bot.Sender.SendPrivateMsg(r.userID, segs)
+		}
+		if err != nil {
+			log.Printf("[ai] WARN report_text_delivery_failed: %v", err)
+			r.fail(err)
+			return
+		}
+	}
+}
+
 // deliverFinalReply 发送最终汇报。超过阈值时写工作区文件并走现有上传链路。
 // 附件失败时降级为“摘要 + 本地路径”，同时打 WARN 并写入记忆, 内容不会消失。
 // 返回实际发送到聊天的正文, 供上层记录最近消息。
 func (s *Service) deliverFinalReply(ctx context.Context, ev *core.Event, reply string) string {
+	return s.deliverReply(ctx, routeForEvent(ev), reply, nil)
+}
+
+// deliverReply 是“长内容 → reports/*.md 附件 + 短摘要”的唯一实现。
+// 主回复与子代理回投都走这里, 不保留第二份平行判定。summaryFn 为 nil 时
+// 取正文前三条结论行。
+func (s *Service) deliverReply(ctx context.Context, route replyRoute, reply string, summaryFn func(string) string) string {
 	reply = strings.TrimSpace(reply)
 	if reply == "" {
 		return ""
@@ -154,60 +225,67 @@ func (s *Service) deliverFinalReply(ctx context.Context, ev *core.Event, reply s
 	if reply == "" {
 		return ""
 	}
-	if qqAlreadySent(ctx, ev, reply) {
+	if route.ev != nil && qqAlreadySent(ctx, route.ev, reply) {
 		return ""
 	}
 	if !needsReportFile(&s.cfg.AI, reply) {
-		s.bot.Reply(ev, reply)
+		route.reply(s, reply)
 		return reply
 	}
 
 	// 工作区不可用时没有约定目录。宁可降级为完整聊天正文, 也不静默丢内容。
 	if s.workspaces == nil {
 		log.Printf("[ai] WARN report_workspace_unavailable: 完整回复改为聊天正文发送")
-		s.bot.Reply(ev, reply)
+		route.reply(s, reply)
 		return reply
 	}
 	dir, err := s.workspaces.Directory(ctx)
 	if err != nil {
 		log.Printf("[ai] WARN report_workspace_unavailable: %v", err)
-		s.bot.Reply(ev, reply)
+		route.reply(s, reply)
 		return reply
 	}
 	path, name, err := writeReportFile(filepath.Join(dir, "reports"), reply, reportExtension(&s.cfg.AI), s.currentTime())
 	if err != nil {
 		log.Printf("[ai] WARN report_file_write_failed: %v", err)
-		s.bot.Reply(ev, reply)
+		route.reply(s, reply)
 		return reply
 	}
 
 	summary := shortConclusion(reply, 3)
-	if err := s.uploadReport(ev, path, name); err != nil {
+	if summaryFn != nil {
+		summary = summaryFn(reply)
+	}
+	if err := s.uploadReport(route, path, name); err != nil {
 		reportAttachmentWarn(name, path, err)
 		fallback := summary + "\n附件发送失败，完整报告已保存: " + path
-		s.sendReportText(ctx, ev, fallback)
-		s.rememberReportFailure(ctx, ev, path, err)
+		s.sendReportText(ctx, route, fallback)
+		s.rememberReportFailure(ctx, route, path, err)
 		return fallback
 	}
 
 	text := summary + "\n完整报告见附件: " + name
-	s.sendReportText(ctx, ev, text)
+	s.sendReportText(ctx, route, text)
 	return text
 }
 
-func (s *Service) uploadReport(ev *core.Event, path, name string) error {
+func (s *Service) uploadReport(route replyRoute, path, name string) error {
 	uploader, ok := s.bot.Sender.(core.FileUploader)
 	if !ok {
 		return fmt.Errorf("当前连接不支持文件上传")
 	}
-	if ev.IsGroup() {
-		return uploader.UploadGroupFile(ev.GroupID, path, name)
+	if route.group {
+		return uploader.UploadGroupFile(route.groupID, path, name)
 	}
-	return uploader.UploadPrivateFile(ev.UserID, path, name)
+	return uploader.UploadPrivateFile(route.userID, path, name)
 }
 
-func (s *Service) sendReportText(ctx context.Context, ev *core.Event, text string) {
-	target, err := qqMessageTargetFor(ev, nil)
+func (s *Service) sendReportText(ctx context.Context, route replyRoute, text string) {
+	if route.ev == nil {
+		route.reply(s, text)
+		return
+	}
+	target, err := qqMessageTargetFor(route.ev, nil)
 	if err != nil {
 		log.Printf("[ai] WARN report_text_delivery_failed: %v", err)
 		return
@@ -217,13 +295,21 @@ func (s *Service) sendReportText(ctx context.Context, ev *core.Event, text strin
 	}
 }
 
-func (s *Service) rememberReportFailure(ctx context.Context, ev *core.Event, path string, cause error) {
+func (s *Service) rememberReportFailure(ctx context.Context, route replyRoute, path string, cause error) {
 	if s.memory == nil {
 		return
 	}
-	scope, gid, uid := memoryScope(ev)
+	scope, gid, uid := "private", "", route.userID
+	if route.group {
+		scope, gid, uid = "group", route.groupID, route.userID
+	}
+	messageID := ""
+	if route.ev != nil {
+		scope, gid, uid = memoryScope(route.ev)
+		messageID = route.ev.MessageID
+	}
 	content := fmt.Sprintf("报告文件已保存但附件发送失败: %s (%v)", path, cause)
-	if err := s.memory.SaveFact(ctx, scope, gid, uid, content, "report:last_failure", ev.MessageID); err != nil {
+	if err := s.memory.SaveFact(ctx, scope, gid, uid, content, "report:last_failure", messageID); err != nil {
 		log.Printf("[ai] WARN report_memory_save_failed: %v", err)
 	}
 }

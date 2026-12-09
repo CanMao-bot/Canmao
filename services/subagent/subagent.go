@@ -150,6 +150,10 @@ type Task struct {
 	StartedAt  time.Time
 	FinishedAt time.Time
 	Delivery   Delivery
+
+	// ActorID 是发起人标识。执行与回投必须落在同一个工作区/权限作用域,
+	// 所以任务快照要保留它, 不能只存在 RunRequest 里。
+	ActorID string
 }
 
 // Brief 返回适合工具输出/日志的单行摘要。
