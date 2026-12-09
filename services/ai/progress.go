@@ -170,7 +170,7 @@ func (p *progressTracker) ToolFinished(ctx context.Context, name, result string)
 	}
 	p.mu.Unlock()
 	if kind != "" {
-		p.emit(ctx, fmt.Sprintf("【进度】%s %s", name, kind), true)
+		p.emit(ctx, fmt.Sprintf("【进度】%s%s", humanToolLabel(name), kind), true)
 	}
 }
 
@@ -194,6 +194,12 @@ func (p *progressTracker) Note(ctx context.Context, note string) (bool, string) 
 func (p *progressTracker) emit(ctx context.Context, text string, critical bool) bool {
 	text = strings.TrimSpace(text)
 	if text == "" {
+		return false
+	}
+	// 最后一道闸: 模板或模型补话一旦把工具名/状态串带进来, 宁可这条不播,
+	// 也不把内部执行日志发到群里。
+	if progressTextLeaks(text) {
+		log.Printf("[ai] progress_suppressed reason=tool_log_leak")
 		return false
 	}
 	p.mu.Lock()
@@ -235,6 +241,29 @@ func isSlowTool(name string, args map[string]interface{}) bool {
 	return strings.Contains(strings.ToLower(name), "build")
 }
 
+// humanToolLabel 把工具标识翻成用户能读懂的动作名。播报正文里绝不能出现
+// qq_send_message / run_command 这类下划线标识符: 那是实现细节, 不是人话。
+func humanToolLabel(name string) string {
+	switch name {
+	case "run_command":
+		return "命令"
+	case "opencode_task":
+		return "代码任务"
+	case "browser":
+		return "网页浏览"
+	case "desktop_screenshot":
+		return "桌面截图"
+	case "qq_send_message":
+		return "消息"
+	case "send_file":
+		return "文件"
+	case "progress_note":
+		return "进度"
+	default:
+		return "任务"
+	}
+}
+
 func describeToolActivity(name string, args map[string]interface{}) string {
 	switch name {
 	case "run_command":
@@ -242,13 +271,13 @@ func describeToolActivity(name string, args map[string]interface{}) string {
 		if cmd == "" {
 			cmd = "系统命令"
 		}
-		return fmt.Sprintf("正在执行 run_command：%s（预计 %s）", cmd, estimateCommand(strArg(args, "command")))
+		return fmt.Sprintf("正在运行命令：%s（预计 %s）", cmd, estimateCommand(strArg(args, "command")))
 	case "opencode_task":
 		task := safeProgressArg(firstArg(args, "task", "prompt", "description"))
 		if task == "" {
 			task = "代码任务"
 		}
-		return fmt.Sprintf("正在执行 opencode_task：%s（预计 1~5 分钟）", task)
+		return fmt.Sprintf("正在处理代码任务：%s（预计 1~5 分钟）", task)
 	case "browser":
 		action := safeProgressArg(strArg(args, "action"))
 		if action == "" {
@@ -256,13 +285,13 @@ func describeToolActivity(name string, args map[string]interface{}) string {
 		}
 		url := safeProgressArg(strArg(args, "url"))
 		if url != "" {
-			return fmt.Sprintf("正在使用 browser：%s %s（预计 10~30 秒）", action, url)
+			return fmt.Sprintf("正在浏览网页：%s %s（预计 10~30 秒）", action, url)
 		}
-		return fmt.Sprintf("正在使用 browser：%s（预计 10~30 秒）", action)
+		return fmt.Sprintf("正在浏览网页：%s（预计 10~30 秒）", action)
 	case "desktop_screenshot":
 		return "正在截取桌面（预计几秒到十几秒）"
 	default:
-		return fmt.Sprintf("正在执行 %s（预计 %s）", name, estimateTool(name))
+		return fmt.Sprintf("正在处理任务（预计 %s）", estimateTool(name))
 	}
 }
 
@@ -315,6 +344,50 @@ func progressElapsed(d time.Duration) string {
 
 var secretInProgress = regexp.MustCompile(`(?i)(sk-[a-z0-9_-]{8,}|bearer\s+\S+|(?:token|password|passwd|secret|api[_-]?key)\s*[=:]\s*\S+)`)
 
+// 播报正文的黑名单。这里是「机器拦截」，不是注释里的约定:
+// 任何一条要发出去的文字, 只要命中下面任一模式就不发。
+var (
+	// qq_send_message / get_chat_history / run_command 这类下划线工具标识。
+	// 只匹配全小写, 避免把 TestFoo_Bar 这种正常参数误判成工具名。
+	progressToolName = regexp.MustCompile(`\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b`)
+	// 执行状态串: succeeded / failed / pending / running / rejected / ok。
+	progressStatusWord = regexp.MustCompile(`(?i)\b(succeeded|failed|failure|pending|running|rejected|cancelled|canceled|ok)\b`)
+	// 自指空转: 说「消息已发送」等于没说, 而且暴露了工具执行日志。
+	progressSelfTalk = regexp.MustCompile(`消息已发送|正在发送|发送成功|已回复|回复成功|操作成功|发送失败`)
+	// 退出码/错误码不是人话。
+	progressExitCode = regexp.MustCompile(`(?i)(exit\s*(status|code)|退出码|错误码)\s*[:=]?\s*\d+`)
+)
+
+// progressTextLeaks 报告一段准备播报的正文是否混入了工具日志。
+func progressTextLeaks(text string) bool {
+	return progressToolName.MatchString(text) ||
+		progressStatusWord.MatchString(text) ||
+		progressSelfTalk.MatchString(text) ||
+		progressExitCode.MatchString(text)
+}
+
+// 执行记录的两类行: 标题行与 "工具名 [状态]: 结果"。
+var (
+	progressTraceHeader = regexp.MustCompile(`^\[本轮工具执行记录\]$`)
+	progressTraceLine   = regexp.MustCompile(`(?i)^\S+\s+\[(succeeded|failed|pending|running|rejected|cancelled|canceled|ok)\]\s*[:：]`)
+)
+
+// stripToolLogLines 从准备发给用户的正文里剔除工具执行记录行。
+// 这是发送边界的兜底: 即使上游某处又拼进了 trace, 用户也看不到工具名和状态串。
+// 混合正文只删日志行, 保留人话; 如果删完什么都不剩, 调用方应整条不发送。
+func stripToolLogLines(text string) string {
+	lines := strings.Split(text, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if progressTraceHeader.MatchString(trimmed) || progressTraceLine.MatchString(trimmed) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
 // safeProgressArg 只展示适合公开的参数摘要。命令/任务里可能有凭据，
 // 一旦命中疑似密钥就整体隐藏，宁可少说一句也不泄露。
 func safeProgressArg(value string) string {
@@ -358,6 +431,11 @@ func sanitizeProgressNote(note string) string {
 	if note == "" {
 		return ""
 	}
+	// 模型可能把工具结果原样抄回来("qq_send_message [succeeded]: 消息已发送")。
+	// 这种补话整条丢弃, 不做局部替换——半句工具日志仍然是工具日志。
+	if progressTextLeaks(note) {
+		return ""
+	}
 	return cutRunes(note, progressNoteMaxRunes)
 }
 
@@ -395,31 +473,29 @@ func toolFailureKind(result string) string {
 	if first == "" {
 		return ""
 	}
+	// 只播报“哪一类失败”, 不播报原始错误文本: 原始文本里可能带工具名、
+	// exit status、文件路径或平台字段名, 都不是该进群的人话。
 	switch {
 	case strings.Contains(first, "AI 安全审核拒绝"):
-		return "被安全审核拒绝：" + cutRunes(strings.TrimSpace(strings.TrimPrefix(first, "AI 安全审核拒绝执行命令:")), 80)
+		return "被安全审核拒绝"
 	case strings.Contains(first, "操作被拒绝"):
-		return "被拒绝，未执行：" + cutRunes(strings.TrimSpace(strings.TrimPrefix(first, "操作被拒绝:")), 80)
+		return "被拒绝，未执行"
 	case strings.Contains(first, "操作已取消"):
-		return "被取消，未执行：" + cutRunes(strings.TrimSpace(strings.TrimPrefix(first, "操作已取消:")), 80)
+		return "被取消，未执行"
 	case strings.Contains(first, "无权执行工具"):
-		return "被权限校验拦下：" + cutRunes(strings.TrimSpace(strings.TrimPrefix(first, "无权执行工具:")), 80)
+		return "被权限校验拦下"
 	case strings.Contains(first, "工具参数无效"):
-		return "参数无效：" + cutRunes(strings.TrimSpace(strings.TrimPrefix(first, "工具参数无效:")), 80)
+		return "参数无效"
 	case strings.Contains(first, "审批出错"):
-		return "审批异常：" + cutRunes(strings.TrimSpace(strings.TrimPrefix(first, "审批出错:")), 80)
+		return "审批异常"
 	case strings.Contains(first, "请求已取消"):
-		return "执行被中断：请求已取消"
+		return "执行被中断"
 	case strings.Contains(first, "工具执行中断"):
 		return "执行被中断，结果可能已产生"
 	case strings.Contains(first, "工具执行异常"):
 		return "执行异常，已隔离"
 	case strings.Contains(first, "工具执行失败"):
-		msg := strings.TrimSpace(strings.TrimPrefix(first, "工具执行失败:"))
-		if msg == "" {
-			msg = "未知错误"
-		}
-		return "执行失败：" + cutRunes(msg, 80)
+		return "执行失败"
 	default:
 		return ""
 	}

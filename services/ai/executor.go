@@ -43,6 +43,25 @@ func (s *Service) runTrace(id int64) string {
 	return truncateRunes(trace, 4000)
 }
 
+// runStepSummary 给用户看的中断说明。它只报告“执行了几步/完成了几步”,
+// 绝不包含工具名、状态串或工具返回原文——那些内容留在 agent_steps 里供排查。
+func (s *Service) runStepSummary(id int64) string {
+	steps, err := s.session.Steps(id)
+	if err != nil || len(steps) == 0 {
+		return ""
+	}
+	done := 0
+	for _, step := range steps {
+		if step.Status == "succeeded" {
+			done++
+		}
+	}
+	if done == 0 {
+		return fmt.Sprintf("本轮已执行 %d 个操作。", len(steps))
+	}
+	return fmt.Sprintf("本轮已执行 %d 个操作，其中 %d 个已完成。", len(steps), done)
+}
+
 // 风险下限在执行边界硬编码，不能被插件元数据或提示词降低。
 func riskForTool(t Tool) RiskLevel {
 	risk := t.Risk

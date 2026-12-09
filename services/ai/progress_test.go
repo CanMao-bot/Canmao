@@ -110,17 +110,92 @@ func TestProgressFailureBypassesThrottleButHonorsMax(t *testing.T) {
 	}
 }
 
-func TestProgressFactsNameToolAndEstimate(t *testing.T) {
+func TestProgressFactsDescribeActionWithoutToolIdentifier(t *testing.T) {
 	fact := describeToolActivity("run_command", map[string]interface{}{"command": "go test ./..."})
-	for _, want := range []string{"run_command", "go test ./...", "预计"} {
+	for _, want := range []string{"正在运行命令", "go test ./...", "预计"} {
 		if !strings.Contains(fact, want) {
 			t.Fatalf("播报事实缺少 %q: %q", want, fact)
 		}
+	}
+	// 这条断言是 B11 的新要求: 动作名可以说, 工具标识符不能说。
+	if strings.Contains(fact, "run_command") {
+		t.Fatalf("播报把工具名 %q 当成了人话: %q", "run_command", fact)
+	}
+	if !progressTextLeaks(`qq_send_message [succeeded]: 消息已发送到当前会话。`) {
+		t.Fatal("黑名单没有拦住实录中的工具日志形态")
+	}
+	if progressTextLeaks(fact) {
+		t.Fatalf("正常动作播报被误判成工具日志: %q", fact)
 	}
 	secret := describeToolActivity("run_command", map[string]interface{}{
 		"command": `curl -H "Authorization: Bearer sk-abcdef1234567890" https://example.com`,
 	})
 	if strings.Contains(secret, "sk-abcdef") || !strings.Contains(secret, "已隐藏") {
 		t.Fatalf("疑似凭据被播报出去: %q", secret)
+	}
+}
+
+// 所有自动播报路径都必须过同一张黑名单。这里把慢工具、计数阈值、
+// 失败/拒绝、模型补话全部跑一遍, 逐条对生成文本做正则断言。
+func TestProgressBroadcastTextNeverContainsToolLogs(t *testing.T) {
+	clock := &progressClock{t: time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)}
+	var texts []string
+	tracker := newTrackerForTest(func(_ context.Context, text string) error {
+		texts = append(texts, text)
+		return nil
+	}, false, clock)
+	tracker.throttle = 0
+	tracker.max = 100 // 本测试要覆盖所有播报路径, 不让上限提前截断
+	tracker.groupMax = 100
+
+	tracker.ToolStarted(context.Background(), "run_command", map[string]interface{}{"command": "go test ./..."})
+	clock.Add(time.Second)
+	tracker.ToolStarted(context.Background(), "opencode_task", map[string]interface{}{"task": "修复登录态"})
+	clock.Add(time.Second)
+	tracker.ToolStarted(context.Background(), "browser", map[string]interface{}{"action": "open", "url": "https://example.com"})
+	clock.Add(time.Second)
+	tracker.ToolStarted(context.Background(), "desktop_screenshot", nil)
+	clock.Add(time.Second)
+	tracker.ToolStarted(context.Background(), "qq_send_message", map[string]interface{}{"message": "消息已发送"})
+	tracker.ToolFinished(context.Background(), "qq_send_message", "消息已发送到当前会话。")
+	clock.Add(9 * time.Second)
+	tracker.ToolStarted(context.Background(), "custom_build_tool", nil) // 第 5 次, 触发计数播报
+	tracker.ToolFinished(context.Background(), "run_command", "工具执行失败: exit status 1")
+	tracker.ToolFinished(context.Background(), "run_command", "操作被拒绝: 用户拒绝")
+	if ok, _ := tracker.Note(context.Background(), "准备跑 go test 和 go vet"); !ok {
+		t.Fatal("正常补话应播报")
+	}
+	if ok, _ := tracker.Note(context.Background(), "qq_send_message [succeeded]: 消息已发送到当前会话。"); ok {
+		t.Fatal("模型把工具日志抄回来时不应播报")
+	}
+	tracker.timerTick()
+
+	if len(texts) == 0 {
+		t.Fatal("测试场景没有产生任何播报, 断言会空跑")
+	}
+	for _, text := range texts {
+		if progressTextLeaks(text) {
+			t.Fatalf("播报正文命中工具日志黑名单: %q", text)
+		}
+	}
+}
+
+// 实录形态: 本轮只调了 qq_send_message。既没有值得说的进度, 也不许
+// 把工具执行结果当播报。这里同时锁住"不播报"策略。
+func TestOnlyOutputToolProducesNoBroadcast(t *testing.T) {
+	clock := &progressClock{t: time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)}
+	var texts []string
+	tracker := newTrackerForTest(func(_ context.Context, text string) error {
+		texts = append(texts, text)
+		return nil
+	}, true, clock)
+
+	tracker.ToolStarted(context.Background(), "qq_send_message", map[string]interface{}{"message": "消息已发送"})
+	tracker.ToolFinished(context.Background(), "qq_send_message", "消息已发送到当前会话。")
+	if ok, _ := tracker.Note(context.Background(), "消息已发送到当前会话。"); ok {
+		t.Fatal("只调了输出工具时不应有任何播报")
+	}
+	if len(texts) != 0 {
+		t.Fatalf("只调了 qq_send_message, 却发出了 %d 条播报: %+v", len(texts), texts)
 	}
 }

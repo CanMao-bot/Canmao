@@ -145,6 +145,15 @@ func (s *Service) deliverFinalReply(ctx context.Context, ev *core.Event, reply s
 	if reply == "" {
 		return ""
 	}
+	// 发送边界兜底: 工具执行记录不是给用户看的正文。只删日志行;
+	// 若整条回复都是日志, 就当作没有值得说的事, 不发送。
+	if cleaned := stripToolLogLines(reply); cleaned != reply {
+		log.Printf("[ai] final_reply_tool_log_stripped")
+		reply = cleaned
+	}
+	if reply == "" {
+		return ""
+	}
 	if qqAlreadySent(ctx, ev, reply) {
 		return ""
 	}

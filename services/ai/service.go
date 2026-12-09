@@ -677,9 +677,11 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 	trace := s.runTrace(run.ID)
 	if err != nil {
 		log.Printf("[ai] Agent 错误: %v", err)
+		// 用户可见的中断说明必须是人话: 不拼接 runTrace。工具名、状态串和
+		// 工具返回原文只留在执行记录里, 否则就是把内部日志当正文发给用户。
 		failure := "处理已中断: " + err.Error()
-		if trace != "" {
-			failure += "\n部分操作可能已完成，请先核对执行记录，避免重复操作。\n" + trace
+		if summary := s.runStepSummary(run.ID); summary != "" {
+			failure += "\n" + summary + "部分操作可能已完成，请先核对结果，避免重复操作。"
 		}
 		if saveErr := s.session.FinishRun(run, "failed", failure, trace); saveErr != nil {
 			log.Printf("[ai] 保存失败任务: %v", saveErr)
