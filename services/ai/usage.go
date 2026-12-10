@@ -24,7 +24,10 @@ type usageMonitor struct {
 
 // SetUsageStore is called once at startup, before any model calls. Only the
 // bounded recorder is on the response path; aggregation runs on a timer or an
-// explicit /usage command. runtimeSelfDescription reads an immutable snapshot.
+// explicit /usage command. The 30s snapshot below has no reader on the reply
+// path since B15: the system prompt must carry no number that changes per call,
+// because such a number would break the implicit prefix cache at that byte.
+// /usage keeps querying the aggregate table directly.
 func (s *Service) SetUsageStore(st *usage.Store) error {
 	if st == nil {
 		return fmt.Errorf("usage store is nil")
@@ -191,18 +194,15 @@ func (s *Service) handleUsage(ctx context.Context, bot *core.Bot, ev *core.Event
 	return true
 }
 
-func (s *Service) usageSelfDescription(mode string) string {
+// usageSelfDescription 只说明“数字在哪查”，不写任何随调用变化的数字。
+//
+// 它会被拼进 system prompt，而隐式前缀缓存从第 0 个 token 逐字节匹配：
+// 一旦这里带上命中率、有效样本数或快照时间，每次调用都会从该行开始分歧，
+// 其后的整段会话历史永远无法命中（B14 真机：单次 Prompt 19724 却只缓存 4437）。
+// 完整数字仍由显式 /usage 输出（renderUsage），那条路径不参与缓存。
+func (s *Service) usageSelfDescription() string {
 	if s.usage == nil {
-		return "样本不足（采集未启用）；统计自 B14 落地起"
+		return "用量采集未启用（统计自 B14 落地起）"
 	}
-	snap := s.usage.recent.Load()
-	if snap == nil {
-		return "样本不足（聚合尚未就绪）；统计自 B14 落地起"
-	}
-	a := snap.Modes[mode]
-	stale := ""
-	if s.currentTime().Sub(snap.At) > time.Minute {
-		stale = "；快照已过期，不能代表当前命中率"
-	}
-	return fmt.Sprintf("近7日 %s；有效 %d 次，Prompt %d；分母含缓存读写；快照 %s（每30秒刷新）%s；统计自 B14 落地起", usageRate(a), a.RateCalls, a.RatePrompt, snap.At.Format("01-02 15:04:05"), stale)
+	return "命中率与样本数见 /usage（默认今日，可查近一周；统计自 B14 落地起）"
 }

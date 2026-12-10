@@ -87,7 +87,9 @@ func (s *Service) runtimeSelfDescription(ses *session.Session) string {
 	}
 	b.WriteString("\n")
 	mode := s.modeForSession(ses)
-	b.WriteString("- 当前会话 mode: " + mode + "；该模式缓存: " + s.usageSelfDescription(mode) + "\n")
+	// B15: 本行位于 system prompt 的固定前缀里，只能写“数字在哪查”，不能写数字。
+	// 命中率与样本数每次调用/每 30 秒都在变，写进来会让每次请求都从这行开始分歧。
+	b.WriteString("- 当前会话 mode: " + mode + "；缓存统计：" + s.usageSelfDescription() + "，不要凭记忆或印象报数字。\n")
 
 	// 目录与工作区
 	if cwd, err := os.Getwd(); err == nil {

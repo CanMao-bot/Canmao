@@ -836,6 +836,8 @@ func (s *Service) runtimeSystemPrompt(mode string, ses *session.Session) string 
 		base = ownerTxt + "\n" + base
 	}
 	// 时间是运行时数据，必须由配置时区显式给出；不能依赖服务器本地时区。
+	// B15 ③ 实测: 这一行的秒级时间戳是当前 prompt 里第一处“每次调用都变”的内容，
+	// 它会砍掉其后的全部历史。把时间挪到历史之后属于 B15 ④（只出方案、待批准），本次不动。
 	now := s.currentTime()
 	base += fmt.Sprintf("\n\n=== 当前时间 ===\n%s：%s（%s）\n向用户提到时间时一律使用该时区表述和计算，不要换算成服务器本地时区；用户明确要求其他时区时除外。",
 		s.timezoneLabel(), now.Format("2006-01-02 15:04:05"), utcOffsetLabel(now))

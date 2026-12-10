@@ -98,7 +98,10 @@ func TestUsageWindowTimezoneBoundaries(t *testing.T) {
 	}
 }
 
-func TestUsageRuntimeReadsSnapshotWithoutSQLite(t *testing.T) {
+// B15 之后，自述不再读聚合快照：prompt 里不能出现任何随调用变化的数字，
+// 否则每次调用都会从该行开始打断隐式前缀缓存。数字完整性改由 /usage 保证——
+// 同一次运行里先断言 /usage 的完整输出，再断开数据库只渲染 prompt。
+func TestUsageRuntimePromptHoldsNoNumbersWhileCommandKeepsThem(t *testing.T) {
 	s := securityFixture(t)
 	st, err := usage.New(t.TempDir(), usage.Options{})
 	if err != nil {
@@ -117,18 +120,30 @@ func TestUsageRuntimeReadsSnapshotWithoutSQLite(t *testing.T) {
 	if err = s.usage.refresh(context.Background(), now); err != nil {
 		t.Fatal(err)
 	}
-	// A closed database proves self-description cannot query the table per turn.
+	// ① /usage 必须照旧给出全部数字（任务书要求：完整数据只留在显式命令里）。
+	s.handleUsage(context.Background(), s.bot, securityEvent("1", "", "/usage"), "")
+	if out := nextReply(t, s); !strings.Contains(out, "缓存命中率：40.0%") ||
+		!strings.Contains(out, "有效样本 2 次，Prompt 200，Cached 80") {
+		t.Fatalf("/usage 丢了数字: %s", out)
+	}
+
+	// ② 关闭数据库证明自述不再查表；同时自述里一个数字都不许有。
 	if err = st.Close(); err != nil {
 		t.Fatal(err)
 	}
 	out := s.runtimeSelfDescription(&session.Session{Mode: ModeCode})
-	for _, want := range []string{"当前会话 mode: code", "近7日 40.0%", "有效 2 次，Prompt 200", "分母含缓存读写", "每30秒刷新", "统计自 B14 落地起"} {
+	for _, want := range []string{"当前会话 mode: code", "见 /usage", "统计自 B14 落地起"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q: %s", want, out)
 		}
 	}
-	if out := s.usageSelfDescription(ModeWork); !strings.Contains(out, "样本不足") {
-		t.Fatal(out)
+	for _, deny := range []string{"40.0%", "有效 2 次", "Prompt 200", "快照", "每30秒刷新", "已过期"} {
+		if strings.Contains(out, deny) {
+			t.Fatalf("自述仍带随调用变化的内容 %q: %s", deny, out)
+		}
+	}
+	if got := s.usageSelfDescription(); strings.ContainsAny(got, "%") || strings.Contains(got, "样本不足") || !strings.Contains(got, "见 /usage") {
+		t.Fatalf("usageSelfDescription 口径不对: %q", got)
 	}
 }
 
