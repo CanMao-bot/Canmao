@@ -237,9 +237,10 @@ func (s *Service) fitContext(ctx context.Context, ses *session.Session, build fu
 
 // buildReplyMessages 组装一轮正常回复的完整消息。
 //
-// 顺序固定为: system prompt → (环境) → 摘要/长期记忆/时间索引 → 历史消息 →
-// 群聊背景注记 → 本轮用户消息。群聊背景**必须**在历史之后: 它每轮都变,
-// 放在 system 前缀会让其后整段历史命中不到(B15 的结构性问题)。
+// 顺序固定为: system prompt → (环境) → 摘要/长期记忆 → 历史消息 →
+// 动态块(历史时间索引/当前时间) → 群聊背景注记 → 本轮用户消息。
+// 历史之后的两段都每轮变化, **必须**留在历史之后: 放在 system 前缀会让
+// 其后整段历史命中不到(B15/B17 的结构性问题)。
 // note 只在本次请求里存在, 调用方不得把它写进 session(B7/B9)。
 func (s *Service) buildReplyMessages(ses *session.Session, memText string, env *Message, note *Message, user Message) []Message {
 	msgs := s.buildContextMessages(ses, memText)
@@ -253,8 +254,12 @@ func (s *Service) buildReplyMessages(ses *session.Session, memText string, env *
 	return append(msgs, user)
 }
 
-// buildContextMessages 组装发给 LLM 的完整消息: 摘要作为前置上下文 + 窗口消息
-// memText 非空时, 长期记忆作为"背景参考"插入在 system prompt/摘要之后、历史消息之前
+// buildContextMessages 组装发给 LLM 的完整消息: 摘要/长期记忆作为前置上下文 +
+// 历史消息 + 历史之后的动态块。
+//
+// B17 ③ 的硬约束: `[历史消息时间索引]` 由 ses.Messages 每轮重新生成, 当前时间
+// 每次调用都可能变。两者都排在 history 之后, 这样历史本身(以及摘要/记忆)仍是
+// 稳定的前缀; 动态块只影响它自己及其后的内容。
 func (s *Service) buildContextMessages(ses *session.Session, memText string) []Message {
 	msgs := []Message{{Role: "system", Content: s.systemPrompt(ses)}}
 	if ses.Summary != "" {
@@ -279,9 +284,19 @@ func (s *Service) buildContextMessages(ses *session.Session, memText string) []M
 		}
 		history = append(history, Message{Role: m.Role, Content: content})
 	}
-	if times.Len() > 0 {
-		msgs = append(msgs, NewTextMessage("system", "[历史消息时间索引·仅供背景参考，不得在回复中复述]\n编号对应随后历史消息的顺序，时间属于系统元数据，不属于消息正文。\n"+times.String()))
-	}
+	// 历史必须先落地: 时间索引与当前时间都在它之后, 否则每轮增长的索引
+	// 会把整段历史往后推, 隐式前缀缓存从索引处就断了(B15 实测)。
 	msgs = append(msgs, history...)
+
+	var footer []string
+	if times.Len() > 0 {
+		footer = append(footer, "[历史消息时间索引·仅供背景参考，不得在回复中复述]\n编号对应前面历史消息的顺序，时间属于系统元数据，不属于消息正文。\n"+times.String())
+	}
+	// 心情在生产上接近每轮变化(B15 实测), 同样不能留在前缀里。
+	if mood := s.moodBlock(s.modeForSession(ses)); mood != "" {
+		footer = append(footer, mood)
+	}
+	footer = append(footer, s.currentTimeBlock())
+	msgs = append(msgs, NewTextMessage("system", strings.Join(footer, "\n\n")))
 	return msgs
 }

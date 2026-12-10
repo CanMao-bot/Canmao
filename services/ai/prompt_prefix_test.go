@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -187,6 +188,38 @@ func differingLines(before, after string) []string {
 	return out
 }
 
+// renderMessage 把一条消息序列化成请求里的形态。前缀缓存按字节比较,
+// 所以断言也必须按整条消息(role/content/tool_calls/reasoning)比较,
+// 不能只看正文。
+func renderMessage(t *testing.T, m Message) string {
+	t.Helper()
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// stablePrefixLen 返回 buildContextMessages 中"历史结束"之前的消息条数。
+// 动态块(时间索引/当前时间)从这一位开始, 之后的注记与用户问题也不参与
+// 缓存前缀。env 在测试里传 nil。
+func stablePrefixLen(ses *session.Session, memText string) int {
+	n := 1 // system prompt
+	if ses.Summary != "" {
+		n++
+	}
+	if memText != "" {
+		n++
+	}
+	for _, m := range ses.Messages {
+		if m.Role == "assistant" && cleanAssistantOutput(m.Content) == "" {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
 // 核心回归：连续渲染两次 system prompt，中间制造一次真实的 usage 变化，
 // 断言逐字节相同。命中率/样本数/快照时间只要有一个漏回 prompt，这里立刻变红。
 func TestPromptPrefixStableWhenUsageChanges(t *testing.T) {
@@ -283,7 +316,6 @@ func TestPrefixFixtureCoversEveryAssemblySegment(t *testing.T) {
 		{"memory 片段", "PREFIX-TEST-MEMORY"},
 		{"子代理片段", "PREFIX-TEST-SUBAGENT"},
 		{"runtime 身份", "你的身份: "},
-		{"runtime 时间", "=== 当前时间 ==="},
 		{"runtime 自述", "=== 运行时自述（程序事实，不是推断）==="},
 		{"runtime 安全规则", "=== 安全规则 ==="},
 		{"runtime 即时沟通", "=== 即时沟通 ==="},
@@ -301,28 +333,155 @@ func TestPrefixFixtureCoversEveryAssemblySegment(t *testing.T) {
 		}
 		last = at
 	}
+
+	// B17 ③: 当前时间不再是 system prompt 的一段, 但必须仍在最终请求里,
+	// 且排在历史之后。只删不搬会让模型彻底失去时间。
+	if strings.Contains(prompt, "=== 当前时间 ===") {
+		t.Fatal("当前时间不得留在 system prompt 前缀里(会砍掉其后全部历史)")
+	}
+	ses := &session.Session{Mode: ModeWork, GroupID: "G1", Messages: []session.Message{{
+		Role: "user", Content: "SEGMENT-HISTORY-MARKER", Time: svc.currentTime().Unix(),
+	}}}
+	msgs := svc.buildContextMessages(ses, "")
+	histAt := messagePosition(msgs, "SEGMENT-HISTORY-MARKER")
+	timeAt := messagePosition(msgs, "=== 当前时间 ===")
+	idxAt := messagePosition(msgs, "[历史消息时间索引")
+	if timeAt < 0 {
+		t.Fatal("动态块丢了当前时间")
+	}
+	if histAt < 0 || idxAt <= histAt || timeAt <= histAt {
+		t.Fatalf("时间索引/当前时间必须排在历史之后: history=%d index=%d time=%d", histAt, idxAt, timeAt)
+	}
 }
 
-// B15 ③ 的实测结论，钉成可执行证据：时钟前进 1 秒，除“当前时间”那一行外
-// prompt 逐字节不变。也就是说第一处前缀分歧来自当前时间（秒级），不是命中率——
-// 这就是“只修自述”仍然命中不了历史的原因。
-//
-// ④ 把时间挪到历史之后时，必须刻意改掉这条测试：它证明的正是待修的缺陷。
-func TestPromptDivergesOnlyAtCurrentTimeWhenClockAdvances(t *testing.T) {
+// B17 ③: 当前时间搬走之后, system prompt 必须与时钟无关。
+// 这是旧 TestPromptDivergesOnlyAtCurrentTimeWhenClockAdvances 的反面:
+// 旧测试证明"第一处分歧来自当前时间"是缺陷, 新测试证明缺陷已修,
+// 同时保留"时间仍会注入"的断言(见上面的拼装段测试)。
+func TestSystemPromptDoesNotChangeWhenClockAdvances(t *testing.T) {
 	svc, _ := prefixFixture(t)
 	ses := &session.Session{Mode: ModeWork, GroupID: "G1"}
 	now := svc.currentTime()
 	before := svc.systemPrompt(ses)
-	svc.now = func() time.Time { return now.Add(time.Second) }
+	svc.now = func() time.Time { return now.Add(time.Minute) }
 	after := svc.systemPrompt(ses)
-
-	diff := differingLines(before, after)
-	if len(diff) != 1 {
-		t.Fatalf("时钟前进 1 秒应只有当前时间行变化，实际变了 %d 行:\n%s", len(diff), strings.Join(diff, "\n"))
+	if before != after {
+		t.Fatalf("system prompt 仍随时钟变化(历史会被整体砍掉):\n%s", firstDiff(before, after))
 	}
-	timeLine := regexp.MustCompile(`^.+：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}（.+）$`)
-	if !timeLine.MatchString(promptLine(after, "北京时间")) {
-		t.Fatalf("变化的不是当前时间行，而是: %s", diff[0])
+}
+
+// B17 ③ 新增断言 1: 时钟前进 1 秒 / 1 分钟后, 历史之前(含历史本身)
+// 逐条消息逐字节不变。
+//   - +1s: 分钟粒度下整个请求应完全相同;
+//   - +1min: 只有历史之后的动态块变化, 其余逐字节不变。
+func TestClockAdvancesLeaveStablePrefixByteIdentical(t *testing.T) {
+	svc, _ := prefixFixture(t)
+	now := svc.currentTime()
+	ses := &session.Session{Mode: ModeWork, GroupID: "G1", Messages: []session.Message{
+		{Role: "user", Content: "CLOCK-HISTORY-USER", Time: now.Unix()},
+		{Role: "assistant", Content: "CLOCK-HISTORY-BOT", Time: now.Unix()},
+	}}
+	stable := stablePrefixLen(ses, "")
+	base := svc.buildReplyMessages(ses, "", nil, nil, NewTextMessage("user", "CLOCK-QUESTION"))
+	if stable <= 0 || stable >= len(base) {
+		t.Fatalf("稳定前缀长度异常: stable=%d len=%d", stable, len(base))
+	}
+
+	for _, delta := range []time.Duration{time.Second, time.Minute} {
+		d := delta
+		svc.now = func() time.Time { return now.Add(d) }
+		after := svc.buildReplyMessages(ses, "", nil, nil, NewTextMessage("user", "CLOCK-QUESTION"))
+		if len(after) != len(base) {
+			t.Fatalf("+%v 后消息条数变了: %d -> %d", d, len(base), len(after))
+		}
+		for i := 0; i < stable; i++ {
+			if got, want := renderMessage(t, after[i]), renderMessage(t, base[i]); got != want {
+				t.Fatalf("+%v 后历史之前的第 %d 条消息变了(前缀缓存会从这里断):\n  want %s\n  got  %s", d, i, want, got)
+			}
+		}
+		if d == time.Second {
+			// 分钟粒度: 同一分钟内整个请求应逐字节相同。
+			for i := stable; i < len(base); i++ {
+				if got, want := renderMessage(t, after[i]), renderMessage(t, base[i]); got != want {
+					t.Fatalf("时钟前进 1 秒不应改变请求(分钟粒度), 第 %d 条变了:\n  want %s\n  got  %s", i, want, got)
+				}
+			}
+			continue
+		}
+		// 分钟前进: 动态块必须真的变了, 否则这条测试是空转。
+		if renderMessage(t, after[stable]) == renderMessage(t, base[stable]) {
+			t.Fatal("时钟前进 1 分钟, 历史之后的动态块没有变化(测试空转)")
+		}
+	}
+}
+
+// B17 ③ 新增断言 2: 追加一轮历史后, 上次已发送的稳定前缀仍是新请求的
+// 严格前缀。动态块不落库, 所以它不参与"上次前缀"; 能命中的是它之前
+// 的 system/摘要/记忆/历史, 这正是要守住的部分。
+func TestAppendedTurnKeepsPreviousStablePrefixStrictPrefix(t *testing.T) {
+	svc, _ := prefixFixture(t)
+	ses := &session.Session{Mode: ModeWork, GroupID: "G1", Messages: []session.Message{
+		{Role: "user", Content: "TURN1-USER"},
+		{Role: "assistant", Content: "TURN1-BOT"},
+	}}
+	first := svc.buildReplyMessages(ses, "", nil, nil, NewTextMessage("user", "TURN2-QUESTION"))
+	stable := stablePrefixLen(ses, "")
+	if stable >= len(first) {
+		t.Fatalf("稳定前缀覆盖了动态块: stable=%d len=%d", stable, len(first))
+	}
+
+	// 按 B7/B9 落库: 上一轮问题与回答进入历史; 动态块不写 session。
+	ses.Messages = append(ses.Messages,
+		session.Message{Role: "user", Content: "TURN2-QUESTION"},
+		session.Message{Role: "assistant", Content: "TURN2-ANSWER"},
+	)
+	second := svc.buildReplyMessages(ses, "", nil, nil, NewTextMessage("user", "TURN3-QUESTION"))
+	if len(second) <= stable {
+		t.Fatalf("新请求没有比旧稳定前缀更长: %d <= %d", len(second), stable)
+	}
+	for i := 0; i < stable; i++ {
+		if got, want := renderMessage(t, second[i]), renderMessage(t, first[i]); got != want {
+			t.Fatalf("追加一轮后, 已发送稳定前缀的第 %d 条变了, 前缀缓存会断:\n  want %s\n  got  %s", i, want, got)
+		}
+	}
+	// 严格前缀之后的新内容必须是上一轮历史, 而不是上一轮的动态块。
+	if !strings.Contains(second[stable].TextContent(), "TURN2-QUESTION") {
+		t.Fatalf("严格前缀之后应是新历史, got %q", second[stable].TextContent())
+	}
+	if renderMessage(t, first[stable]) == renderMessage(t, second[stable]) {
+		t.Fatal("新旧请求在稳定前缀之后完全相同, 断言没有覆盖到追加轮次")
+	}
+}
+
+// B17 ③: 动态块只在本次请求里现拼, 绝不能写进 session(B7 事务、B9 msg_id/seq)。
+func TestDynamicFooterNeverPersisted(t *testing.T) {
+	svc, _ := prefixFixture(t)
+	now := svc.currentTime()
+	ses := &session.Session{Mode: ModeWork, GroupID: "G1", Messages: []session.Message{
+		{Role: "user", Content: "PERSIST-USER", Time: now.Unix()},
+		{Role: "assistant", Content: "PERSIST-BOT", Time: now.Unix()},
+	}}
+	before := append([]session.Message(nil), ses.Messages...)
+	msgs := svc.buildReplyMessages(ses, "", nil, nil, NewTextMessage("user", "PERSIST-QUESTION"))
+
+	if len(ses.Messages) != len(before) {
+		t.Fatalf("渲染改变了会话条数: %d -> %d", len(before), len(ses.Messages))
+	}
+	for i := range before {
+		if before[i] != ses.Messages[i] {
+			t.Fatalf("渲染改写了会话第 %d 条: %+v -> %+v", i, before[i], ses.Messages[i])
+		}
+	}
+	joined := joinedMessages(msgs)
+	for _, want := range []string{"[历史消息时间索引", "=== 当前时间 ==="} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("请求里缺少动态块 %q", want)
+		}
+	}
+	for _, m := range ses.Messages {
+		if strings.Contains(m.Content, "[历史消息时间索引") || strings.Contains(m.Content, "=== 当前时间 ===") {
+			t.Fatalf("动态块被写进了 session: %q", m.Content)
+		}
 	}
 }
 
@@ -330,7 +489,7 @@ func TestPromptDivergesOnlyAtCurrentTimeWhenClockAdvances(t *testing.T) {
 //   - 连续两次渲染完全相同 → 它不随时间漂移，也不是每轮随机；
 //   - 只有状态跃迁（Apply）才变 → 归 B 类低频变动；
 //   - 但 scheduleMood 在每轮回复后都会跑一次检测，delta≠0 就 Apply，
-//     所以生产频率接近“每轮”。它现在排在当前时间之后，是 ④ 之后的下一处断点。
+//     所以生产频率接近“每轮”。B17 ③ 已把它和当前时间一起移到历史之后。
 func TestMoodSegmentChangesOnlyOnStateTransition(t *testing.T) {
 	svc, _ := prefixFixture(t)
 	moodStore, err := mood.New(t.TempDir())
@@ -342,19 +501,24 @@ func TestMoodSegmentChangesOnlyOnStateTransition(t *testing.T) {
 	svc.SetMoodManager(mgr)
 
 	ses := &session.Session{Mode: ModeWork, GroupID: "G1"}
-	first := svc.systemPrompt(ses)
-	again := svc.systemPrompt(ses)
+	render := func() string { return joinedMessages(svc.buildContextMessages(ses, "")) }
+
+	first := render()
+	again := render()
 	if first != again {
 		t.Fatalf("没有状态跃迁时心情段自己变了:\n%s", firstDiff(first, again))
 	}
 	if line := promptLine(first, "心情值:"); line != "心情值: 50/100 (平静)" {
 		t.Fatalf("默认心情段不符预期: %q", line)
 	}
+	if strings.Contains(svc.systemPrompt(ses), "=== 你当前的心情 ===") {
+		t.Fatal("心情段必须移到历史之后, 不能留在 system prompt 前缀里")
+	}
 
 	if _, err := mgr.Apply(-15, "sad", "被用户负面评价"); err != nil {
 		t.Fatal(err)
 	}
-	third := svc.systemPrompt(ses)
+	third := render()
 	if line := promptLine(third, "心情值:"); line != "心情值: 35/100 (低落)" {
 		t.Fatalf("心情跃迁后 prompt 未反映新状态: %q", line)
 	}
@@ -362,12 +526,19 @@ func TestMoodSegmentChangesOnlyOnStateTransition(t *testing.T) {
 		t.Fatal("心情段没有进入 prompt（跃迁后文本不变）")
 	}
 
-	// 时间前进不改心情：唯一变化的仍然是当前时间行。
+	// 时钟前进只应改变历史之后的当前时间行; 心情段不许跟着时钟漂移。
 	now := svc.currentTime()
-	fourth := svc.systemPrompt(ses)
+	fourth := render()
 	svc.now = func() time.Time { return now.Add(time.Minute) }
-	fifth := svc.systemPrompt(ses)
-	if diff := differingLines(fourth, fifth); len(diff) != 1 {
-		t.Fatalf("时钟前进时心情段跟着变了（说明它按时间漂移，属 C 类）:\n%s", strings.Join(diff, "\n"))
+	fifth := render()
+	diff := differingLines(fourth, fifth)
+	if len(diff) != 1 {
+		t.Fatalf("时钟前进应只有当前时间行变化, 实际变了 %d 行:\n%s", len(diff), strings.Join(diff, "\n"))
+	}
+	if !strings.Contains(diff[0], "北京时间") {
+		t.Fatalf("变化的不是当前时间行, 而是: %s", diff[0])
+	}
+	if line := promptLine(fifth, "心情值:"); line != "心情值: 35/100 (低落)" {
+		t.Fatalf("心情段跟着时钟漂移了: %q", line)
 	}
 }

@@ -57,6 +57,13 @@ type GroupIntakeReporter interface {
 	DescribeGroupIntake() GroupIntake
 }
 
+// GroupIntakeLogging 由自己会为每条群消息记录 stored 判定的服务实现。
+// core 只给"被其他服务截走"或"被策略拦下"的群消息补一行兜底日志,
+// 避免出现适配层有 inbound、业务层却一行都没有的观测缺口。
+type GroupIntakeLogging interface {
+	LogsGroupIntake() bool
+}
+
 // ReceiptSender returns the real message ID for workflows resolved by quoting
 // a bot message. Implementations must not synthesize IDs or guess the recipient.
 type ReceiptSender interface {
@@ -304,6 +311,7 @@ func (b *Bot) routeEvents() {
 				}
 				for _, svc := range b.serviceSnapshot() {
 					if policy, ok := svc.(EventPolicy); ok && !policy.AllowEvent(ev) {
+						logGroupIntakeFallback(ev, "blocked_by_"+svc.Name())
 						return
 					}
 				}
@@ -342,9 +350,23 @@ func (b *Bot) dispatch(ev *Event) {
 	ctx := WithEvent(b.ctx, ev)
 	for _, svc := range svcs {
 		if svc.Handle(ctx, b, ev) {
+			// 自己会记录 group_msg_context 的服务(目前是 AI)不重复打;
+			// 被社区/插件等服务截走的群消息补一行, 否则适配层有 inbound、
+			// 业务层没有任何 stored 判定。
+			if marker, ok := svc.(GroupIntakeLogging); !ok || !marker.LogsGroupIntake() {
+				logGroupIntakeFallback(ev, "handled_by_"+svc.Name())
+			}
 			return
 		}
 	}
+}
+
+// logGroupIntakeFallback 只给群消息补兜底判定; 私聊与其他事件不刷屏。
+func logGroupIntakeFallback(ev *Event, reason string) {
+	if ev == nil || ev.Type != "message" || !ev.IsGroup() {
+		return
+	}
+	log.Printf("[core] group_msg_intake group=%s mentioned=%t stored=false reason=%s", ev.GroupID, ev.Mentioned, reason)
 }
 
 // messageChunkSize 单条文本消息的字符上限。平台未公布精确上限,

@@ -1,9 +1,12 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"strings"
 	"testing"
 	"time"
 )
@@ -139,5 +142,91 @@ func TestFullExecutionPoolStillRoutesControlAndDoesNotBlockReceiver(t *testing.T
 	case <-p.control:
 	case <-time.After(time.Second):
 		t.Fatal("满载时审批回答不能被饿死")
+	}
+}
+
+type intakeProbe struct {
+	name string
+	own  bool
+	done chan struct{}
+}
+
+func (p *intakeProbe) Name() string { return p.name }
+func (p *intakeProbe) Handle(context.Context, *Bot, *Event) bool {
+	close(p.done)
+	return true
+}
+func (p *intakeProbe) LogsGroupIntake() bool { return p.own }
+
+// B17 ④: 群消息被非 AI 服务截走时, core 必须补一行 stored=false。
+// 否则适配层有 inbound、AI 层一行都没有, 真机无法判断"为什么没进上下文"。
+func TestGroupIntakeFallbackLogsNonAIConsumer(t *testing.T) {
+	var buf bytes.Buffer
+	oldWriter, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(oldWriter)
+		log.SetFlags(oldFlags)
+	})
+
+	b := NewBot(&Config{})
+	p := &intakeProbe{name: "community", done: make(chan struct{})}
+	b.RegisterService(p)
+	b.dispatch(&Event{Type: "message", DetailType: "group", GroupID: "G1", RawMessage: "PRIVATE-BODY"})
+	<-p.done
+
+	logged := buf.String()
+	for _, want := range []string{"[core] group_msg_intake", "group=G1", "stored=false", "reason=handled_by_community"} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("兜底日志缺少 %q:\n%s", want, logged)
+		}
+	}
+	if strings.Contains(logged, "PRIVATE-BODY") {
+		t.Fatal("兜底日志打印了正文")
+	}
+}
+
+// 自己会记录 group_msg_context 的服务(AI)不再让 core 重复打一行。
+func TestGroupIntakeFallbackSkipsSelfLoggingService(t *testing.T) {
+	var buf bytes.Buffer
+	oldWriter, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(oldWriter)
+		log.SetFlags(oldFlags)
+	})
+
+	b := NewBot(&Config{})
+	p := &intakeProbe{name: "ai-agent", own: true, done: make(chan struct{})}
+	b.RegisterService(p)
+	b.dispatch(&Event{Type: "message", DetailType: "group", GroupID: "G1"})
+	<-p.done
+
+	if strings.Contains(buf.String(), "[core] group_msg_intake") {
+		t.Fatalf("AI 自己会记录时不应重复兜底:\n%s", buf.String())
+	}
+}
+
+// 私聊不参与群消息判定, core 不补行, 避免无意义刷屏。
+func TestGroupIntakeFallbackIgnoresPrivateMessage(t *testing.T) {
+	var buf bytes.Buffer
+	oldWriter, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(oldWriter)
+		log.SetFlags(oldFlags)
+	})
+
+	b := NewBot(&Config{})
+	p := &intakeProbe{name: "community", done: make(chan struct{})}
+	b.RegisterService(p)
+	b.dispatch(&Event{Type: "message", DetailType: "private", UserID: "U1"})
+	<-p.done
+
+	if strings.Contains(buf.String(), "[core] group_msg_intake") {
+		t.Fatalf("私聊不应产生群消息兜底日志:\n%s", buf.String())
 	}
 }

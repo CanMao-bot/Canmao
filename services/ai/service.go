@@ -220,6 +220,10 @@ func (s *Service) providerReady() bool {
 
 func (s *Service) Name() string { return "ai-agent" }
 
+// LogsGroupIntake 告诉 core: 本服务自己会为每条群消息记录
+// [ai] group_msg_context, 不需要 core 再补 handled_by 兜底行。
+func (s *Service) LogsGroupIntake() bool { return true }
+
 // AddTool 注册单个工具(运行期安全)
 func (s *Service) AddTool(t Tool) {
 	s.toolsMu.Lock()
@@ -456,9 +460,26 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 
 	isMaster := bot.Cfg.Bot.MasterID == ev.UserID
 
+	// B17 ④: 每条进入 AI 层的群消息都留一行 stored 判定, 包括早退分支。
+	// 之前这条日志只在"群 AI 已启用"分支里打, 群未启用/被命令拦截时一行都没有,
+	// 看起来像"收到了但没进上下文"的缺口。defer 兜底保证命令/异常路径也有记录。
+	// 只写标识、@判定、是否入库与原因, 正文一律不打印。
+	intakeLogged := false
+	logIntake := func(stored bool, reason string) {
+		if !ev.IsGroup() || intakeLogged {
+			return
+		}
+		intakeLogged = true
+		log.Printf("[ai] group_msg_context group=%s mentioned=%t stored=%t reason=%s", ev.GroupID, ev.Mentioned, stored, reason)
+	}
+	if ev.IsGroup() {
+		defer func() { logIntake(false, "not_stored") }()
+	}
+
 	// /whoami 对所有人开放: 平台使用 openid 标识用户, 需要据此配置主人与管理员。
 	// 只返回发送者自己的标识, 不调用模型, 群未启用时同样可用。
 	if cmd, _ := cmdOf(ev.Text()); cmd == bot.Cfg.Bot.Prefix+"whoami" {
+		logIntake(false, "whoami")
 		bot.Reply(ev, whoamiText(ev))
 		return true
 	}
@@ -472,13 +493,16 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 			case "/bot", "/ai", "/help", "/ai status":
 				// 允许管理命令
 			default:
+				logIntake(false, "group_bot_disabled")
 				return false
 			}
 		} else {
+			logIntake(false, "group_bot_disabled")
 			return false
 		}
 	}
 	if s.HandleControl(ctx, bot, ev) {
+		logIntake(false, "control")
 		return true
 	}
 	if ev.IsGroup() && !s.groupAIEnabled(ev.GroupID) {
@@ -487,7 +511,9 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 		cmd, _ := cmdOf(ev.Text())
 		switch cmd {
 		case "/bot", "/help", "/帮助", "/mode", "/模式", "/models", "/模型", "/model", "/provider", "/providers", "/提供商", "/grant", "/ban", "/allow", "/取消信任":
+			logIntake(false, "command_group_ai_disabled")
 		default:
+			logIntake(false, "group_ai_disabled")
 			return false
 		}
 	}
@@ -503,8 +529,12 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 	if ev.IsGroup() && s.groupAIEnabled(ev.GroupID) {
 		stored := s.recordGroupMsgFrom(ev.GroupID, "user", ev.UserID, ev.Nickname, ev.Text())
 		// 入站日志在适配层已有一行(收没收到); 这一行回答"进没进上下文"。
-		// 只写判定与群标识, 正文不落日志(隐私)。
-		log.Printf("[ai] group_msg_context group=%s mentioned=%t stored=%t", ev.GroupID, ev.Mentioned, stored)
+		// 空正文/命令/重复内容不会入库, 原因要能区分开。
+		reason := "recorded"
+		if !stored {
+			reason = "not_recorded_empty_or_command_or_duplicate"
+		}
+		logIntake(stored, reason)
 		if !foreground {
 			s.observePassiveMood(ctx, ev)
 		}
@@ -828,7 +858,8 @@ func (s *Service) systemPrompt(ses *session.Session) string {
 	return b.String()
 }
 
-// runtimeSystemPrompt 生成身份/权限/安全/沟通/心情等动态段。
+// runtimeSystemPrompt 生成身份/权限/安全/沟通等相对稳定的段。
+// 当前时间与心情已移到历史之后的动态块, 不再进入这段前缀。
 // 安全规则集中在这里: 由程序生成, 模型与聊天内容都改不掉。
 func (s *Service) runtimeSystemPrompt(mode string, ses *session.Session) string {
 	base := ""
@@ -840,11 +871,9 @@ func (s *Service) runtimeSystemPrompt(mode string, ses *session.Session) string 
 		base = ownerTxt + "\n" + base
 	}
 	// 时间是运行时数据，必须由配置时区显式给出；不能依赖服务器本地时区。
-	// B15 ③ 实测: 这一行的秒级时间戳是当前 prompt 里第一处“每次调用都变”的内容，
-	// 它会砍掉其后的全部历史。把时间挪到历史之后属于 B15 ④（只出方案、待批准），本次不动。
-	now := s.currentTime()
-	base += fmt.Sprintf("\n\n=== 当前时间 ===\n%s：%s（%s）\n向用户提到时间时一律使用该时区表述和计算，不要换算成服务器本地时区；用户明确要求其他时区时除外。",
-		s.timezoneLabel(), now.Format("2006-01-02 15:04:05"), utcOffsetLabel(now))
+	// B17 ③: 这一段已移到历史之后的动态块(currentTimeBlock)，不再放在 system
+	// prompt 前缀里。B15 实测过: 秒级时间戳出现在这里时，它后面的自述、历史、
+	// 乃至整段会话都一个 token 命中不到。
 	// 运行时自述: 接入方式/模型/目录/工作区/会话类型, 由程序事实生成。
 	base += s.runtimeSelfDescription(ses)
 	// 权限与安全规则只在这里出现一次。执行器按真实发送者判定, 聊天内容不能授权。
@@ -867,26 +896,9 @@ func (s *Service) runtimeSystemPrompt(mode string, ses *session.Session) string 
 		"1. 用户说“这个/那个/上面/刚才/你怎么看”等指代时，先确认被指代的内容确实在你本轮可见的上下文里（历史消息、群聊最近消息、引用消息、或工具读到的记录）。\n" +
 		"2. 被指代的内容不在可见上下文里时，必须先问清楚“指的是哪件事/哪条消息”，或如实说明“我看不到”（例如只收到 @ 消息、看不到群里其他人的发言）；禁止用无关的旧会话、长期记忆或个人印象拼一个答案顶替。\n" +
 		"3. 分不清自己看没看见时，如实说“不确定/看不到”，不要虚构自己没看见的对话内容。"
-	// 当前心情注入：代码模式是干活状态，不注入闲聊心情。
-	if mode != ModeCode && s.moodMgr != nil && s.cfg.Mood.Enabled {
-		if st, err := s.moodMgr.Current(); err == nil {
-			emotion := map[string]string{
-				"happy":   "开心",
-				"neutral": "平静",
-				"sad":     "低落",
-				"angry":   "生气",
-			}[st.Emotion]
-			if emotion == "" {
-				emotion = "平静"
-			}
-			moodTxt := fmt.Sprintf("\n\n=== 你当前的心情 ===\n心情值: %d/100 (%s)", st.Value, emotion)
-			if st.Reason != "" {
-				moodTxt += "\n原因: " + st.Reason
-			}
-			moodTxt += "\n请自然地体现这份心情, 但不要过度表演。"
-			base += moodTxt
-		}
-	}
+	// 当前心情是每轮可能变化的动态内容。B15 实测它在生产上接近每轮 Apply,
+	// 留在 system prompt 会砍掉后面的历史; B17 ③ 已移到历史之后的动态块
+	// (moodBlock)。这里不再拼接。
 	// 群内合并会话时提示 AI 存在多位用户。只看会话事实, 不靠提示词里是否出现“QQ 群”。
 	if s.cfg.AI.SessionMode == "merged" && ses != nil && ses.GroupID != "" {
 		base += "\n\n注意: 本群多人共享同一个对话, 消息格式为 [用户标识] 内容, 请根据上下文判断回复对象。"
@@ -895,6 +907,34 @@ func (s *Service) runtimeSystemPrompt(mode string, ses *session.Session) string 
 	// 群聊消息格式指引: @ 与引用
 	base += "\n\n注意: 群聊消息中 @昵称 表示有人被提及, [引用消息] 开头的内容是用户回复时引用的消息。平台的消息接口不支持在回复中真正@成员, 需要提及时直接写出 @昵称 即可。"
 	return base
+}
+
+// moodBlock 返回本轮的"当前心情"段。它每轮可能变, 所以和当前时间一样
+// 只放在历史之后的动态块里, 不进入 system prompt 前缀。
+// 代码模式是干活状态, 不注入闲聊心情。
+func (s *Service) moodBlock(mode string) string {
+	if mode == ModeCode || s.moodMgr == nil || !s.cfg.Mood.Enabled {
+		return ""
+	}
+	st, err := s.moodMgr.Current()
+	if err != nil {
+		return ""
+	}
+	emotion := map[string]string{
+		"happy":   "开心",
+		"neutral": "平静",
+		"sad":     "低落",
+		"angry":   "生气",
+	}[st.Emotion]
+	if emotion == "" {
+		emotion = "平静"
+	}
+	moodTxt := fmt.Sprintf("=== 你当前的心情 ===\n心情值: %d/100 (%s)", st.Value, emotion)
+	if st.Reason != "" {
+		moodTxt += "\n原因: " + st.Reason
+	}
+	moodTxt += "\n请自然地体现这份心情, 但不要过度表演。"
+	return moodTxt
 }
 
 func (s *Service) runAgent(ctx context.Context, messages []Message, ev *core.Event) (string, error) {
