@@ -23,10 +23,14 @@ const (
 	// "看不到别人说话"误判成业务层过滤。
 	intentGroupAndC2C = 1 << 25 // 群 @ 消息、单聊消息、机器人加入或移出群
 	intentGroupMember = 1 << 24 // 入群申请、群成员加入或退出
-	// intentFullGroupMsg 才是未 @ 的群消息(GROUP_MESSAGE_CREATE)。它需要
-	// 平台后台开通权限, 且必须与 identify 声明同时满足; 只开后台而不声明,
-	// 或只声明而没开权限, 都收不到。未授权时平台会以 4014 关闭连接,
-	// 所以它必须比 1<<24 更早被摘除(见 closeReason 的分级降级)。
+	// intentFullGroupMsg 只是 B16 引入的实验位, 不是接收未 @ 群消息的开关。
+	// 2026-12-10 真机实测(22:56-22:58):
+	//   - 只声明 1<<25 时收到 24 条 GROUP_MESSAGE_CREATE, 0 dropped, 连接就绪 1 次;
+	//   - 加声明 1<<31 后 identify 被直接拒绝, 日志连续出现「平台判定会话无效,
+	//     需要重新鉴权」, 退避 1→2→4→8→16→32→60s, 从未就绪。
+	// 全量群消息的实际打开方式是管理端「接收所有消息」开关, 事件仍走 1<<25。
+	// 未授权 intent 的后果是 4009 会话无效死循环, 不是 4014; 因此默认不声明,
+	// 仅在显式实验开关打开时才带上这一位。
 	intentFullGroupMsg = 1 << 31
 )
 
@@ -44,8 +48,11 @@ const (
 
 // 平台关闭连接时使用的事件网关状态码
 const (
-	closeAuthFailed        = 4004
-	closeSessionInvalid    = 4006
+	closeAuthFailed     = 4004
+	closeSessionInvalid = 4006
+	// closeSessionTimeout=4009 是 2026-12-10 真机里声明未授权 intent 后的实际
+	// 表现: 平台拒绝 identify, 日志为「平台判定会话无效, 需要重新鉴权」。
+	// 4014 一次都没出现, 所以熔断不能只挂在 4014 上。
 	closeSessionTimeout    = 4009
 	closeIntentsDisallowed = 4014
 	closeBotOffline        = 4914

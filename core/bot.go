@@ -44,10 +44,12 @@ type SendShapeReporter interface {
 
 // GroupIntake 是“未 @ 的群消息到底收不收得到”的程序事实。
 // 它由适配层按 identify 的实际声明与会话状态填写，模型不能从接口清单推断。
+// B17 真机修正: 1<<25 是群消息事件基础 intent；是否推送未 @ 消息还取决于
+// 管理端「接收所有消息」开关，所以 Declared 不再表示“收得到”。
 type GroupIntake struct {
-	Declared bool // identify 是否声明了 1<<31(全量群消息)
-	Ready    bool // 事件会话是否已就绪(声明被平台接受的最直接证据)
-	Received bool // 本进程是否实际收到过未 @ 的群消息
+	Declared bool // identify 是否声明了群消息事件 intent(1<<25)
+	Ready    bool // 事件会话是否已就绪
+	Received bool // 本进程是否实际收到过未 @ 的群消息(唯一的硬证据)
 }
 
 // GroupIntakeReporter 由适配层实现, 报告未 @ 群消息的接入事实。

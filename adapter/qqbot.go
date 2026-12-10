@@ -78,9 +78,12 @@ type Config struct {
 	AppID   string
 	Secret  string
 	Sandbox bool
-	// FullGroupMsg 控制在 identify 中是否声明 1<<31(未 @ 的群消息)。
-	// nil 视为开启: 主人已在平台后台申请到权限, 默认就该声明; 显式 false
-	// 用于平台没有该权限的部署, 避免多一次 4014 重连。
+	// FullGroupMsg 是 B16 引入的实验开关: 为 true 时在 identify 里额外声明
+	// 1<<31。默认 false。2026-12-10 真机实测: 平台未授权该 intent 时, identify
+	// 会被直接拒绝(日志连续出现「平台判定会话无效, 需要重新鉴权」, 实测为 4009
+	// 路径而不是 4014), bot 在退避中起不来。未 @ 的群消息实际由管理端
+	// 「接收所有消息」开关 + 1<<25 推送, 不需要这一位。保留开关只为以后做
+	// 对照实验, 不得默认开启。
 	FullGroupMsg *bool
 }
 
@@ -126,9 +129,12 @@ type QQBot struct {
 	gwAt  time.Time
 
 	memberEvents atomic.Bool
-	// fullGroupMsg 对应 identify 的 1<<31。被 4014 摘掉后本进程不再声明,
-	// 不自动恢复, 避免平台权限没开时反复断连。
+	// fullGroupMsg 对应 identify 的实验位 1<<31。默认 false; 只有显式
+	// qqbot.full_group_msg: true 才声明。被 4014/熔断摘掉后本进程不再声明。
 	fullGroupMsg atomic.Bool
+	// identifyFailures 统计连续未收到 READY 的 identify 会话数。收到 READY
+	// 即清零; 每连续 3 次摘掉一个可选 intent, 进程内不恢复。
+	identifyFailures atomic.Int32
 	// sessionReady 表示当前事件会话已收到 READY(identify 被接受)。
 	// sawNonMentioned 表示本进程确实收到过未 @ 的群消息, 两者一起用于
 	// 运行时自述里的"未 @ 的群消息: 收得到/收不到/未知"。
@@ -158,7 +164,9 @@ func New(cfg Config) (*QQBot, error) {
 		seen:       newRecentSet(8192),
 	}
 	c.memberEvents.Store(true)
-	c.fullGroupMsg.Store(core.FeatureOn(cfg.FullGroupMsg))
+	// 实验位默认关闭: FeatureOn(nil)=true 的旧语义会把未授权的 1<<31 默认
+	// 声明出去, 真机实测会让 identify 被 4009 拒绝。这里只认显式 true。
+	c.fullGroupMsg.Store(cfg.FullGroupMsg != nil && *cfg.FullGroupMsg)
 	c.resetAuth()
 	return c, nil
 }
@@ -171,11 +179,15 @@ func (c *QQBot) DescribeTransport() core.TransportInfo {
 	return core.TransportInfo{Kind: "QQ 官方机器人开放平台 SDK (botgo)", Sandbox: c.sandbox}
 }
 
-// DescribeGroupIntake 报告未 @ 群消息的接入事实。声明(1<<31)与会话就绪
-// 缺一都不能说"收得到"; 只有真实收到过才把 Received 置真。
+// DescribeGroupIntake 报告未 @ 群消息的接入事实。
+//
+// B17 真机修正: 未 @ 的群消息不是由 1<<31 声明的。1<<25 是群消息事件的基础
+// intent(B16 之前就声明), 是否推送未 @ 消息由管理端「接收所有消息」开关决定。
+// 因此 Declared 表示"已声明群消息事件 intent", 不再等价于"收得到"; 只有本进程
+// 真的收到过未 @ 消息(Received)才是硬证据, 否则只能说未知。
 func (c *QQBot) DescribeGroupIntake() core.GroupIntake {
 	return core.GroupIntake{
-		Declared: c.fullGroupMsg.Load(),
+		Declared: true,
 		Ready:    c.sessionReady.Load(),
 		Received: c.sawNonMentioned.Load(),
 	}

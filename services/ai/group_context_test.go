@@ -348,6 +348,8 @@ func TestRuntimeSelfDescriptionReportsGroupMessageIntake(t *testing.T) {
 			[]string{"未 @ 的群消息: 收得到", "本进程已实际收到过未 @ 的群消息"}},
 		{"未声明", &intakeTestSender{transportTestSender: &transportTestSender{kind: "SDK"}, facts: core.GroupIntake{Declared: false}},
 			[]string{"未 @ 的群消息: 收不到"}},
+		{"已声明且就绪但没收到过", &intakeTestSender{transportTestSender: &transportTestSender{kind: "SDK"}, facts: core.GroupIntake{Declared: true, Ready: true}},
+			[]string{"未 @ 的群消息: 未知", "管理端「接收所有消息」开关"}},
 		{"已声明但未就绪", &intakeTestSender{transportTestSender: &transportTestSender{kind: "SDK"}, facts: core.GroupIntake{Declared: true, Ready: false}},
 			[]string{"未 @ 的群消息: 未知"}},
 		{"适配层未声明", &transportTestSender{kind: "SDK"},

@@ -491,6 +491,9 @@ func TestNoticeEventsMapToGroupLifecycle(t *testing.T) {
 
 func TestCloseReasonsAdjustSessionState(t *testing.T) {
 	bot, _ := newTestBot(t)
+	// B17 起 1<<31 默认不声明; 这条测试验证的是 4014 的分级顺序,
+	// 所以显式把实验位打开, 才能断言"第一次先摘 1<<31"。
+	bot.fullGroupMsg.Store(true)
 	sess := &gatewaySession{cli: bot}
 	if err := sess.closeReason(&websocket.CloseError{Code: closeBotBanned}); !errors.Is(err, errBotUnavailable) {
 		t.Fatal("bot ban not recognized", err)

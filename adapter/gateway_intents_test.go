@@ -6,39 +6,50 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// B16 ①: 未 @ 的群消息要单独声明 1<<31。默认开启(主人已申请到权限),
-// 显式关闭时不得出现在 identify 里 —— 声明了未授权 intent 会让平台以
-// 4014 关闭连接, 所以开关与降级都必须有机器证据。
-func TestIdentifyIntentsIncludeFullGroupMessageByDefault(t *testing.T) {
+// B17 ①: 1<<31 不是接收未 @ 群消息的钥匙。2026-12-10 真机实测: 只声明
+// 1<<25 就收到了 24 条 GROUP_MESSAGE_CREATE; 多声明 1<<31 反而让 identify
+// 被 4009 拒绝, bot 退避起不来。所以默认 intents 不得含这一位。
+func TestIdentifyIntentsExcludeExperimentalFullGroupMessageByDefault(t *testing.T) {
 	bot, err := New(Config{AppID: "A", Secret: "S"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := intentGroupAndC2C | intentGroupMember | intentFullGroupMsg
+	want := intentGroupAndC2C | intentGroupMember
 	if got := bot.identifyIntents(); got != want {
-		t.Fatalf("默认 intents=%#x, want %#x (1<<31 应默认声明)", got, want)
+		t.Fatalf("默认 intents=%#x, want %#x (默认不得声明 1<<31)", got, want)
 	}
 	if intentGroupAndC2C&intentFullGroupMsg != 0 {
 		t.Fatal("1<<31 不能与基础 intent 重叠")
 	}
 }
 
-func TestIdentifyIntentsSkipFullGroupMessageWhenDisabled(t *testing.T) {
-	off := false
-	bot, err := New(Config{AppID: "A", Secret: "S", FullGroupMsg: &off})
+// 实验开关只认显式 true: 打开时才多声明 1<<31; nil 与 false 都不声明。
+func TestIdentifyIntentsIncludeFullGroupMessageOnlyWhenExplicitlyEnabled(t *testing.T) {
+	on := true
+	bot, err := New(Config{AppID: "A", Secret: "S", FullGroupMsg: &on})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := intentGroupAndC2C | intentGroupMember
+	want := intentGroupAndC2C | intentGroupMember | intentFullGroupMsg
 	if got := bot.identifyIntents(); got != want {
-		t.Fatalf("关闭开关后 intents=%#x, want %#x (不得含 1<<31)", got, want)
+		t.Fatalf("显式开启后 intents=%#x, want %#x", got, want)
+	}
+
+	off := false
+	botOff, err := New(Config{AppID: "A", Secret: "S", FullGroupMsg: &off})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := botOff.identifyIntents(); got != intentGroupAndC2C|intentGroupMember {
+		t.Fatalf("显式关闭后 intents=%#x, 不得含 1<<31", got)
 	}
 }
 
-// 分级降级的完整序列: 第一次 4014 摘 1<<31, 第二次摘 1<<24,
-// 第三次已无可摘, 保持 1<<25 裸跑。任何一步都不许把两者一起摘掉。
+// 4014 的分级降级保留 B16 语义: 显式声明了 1<<31 时, 第一次先摘它,
+// 第二次才摘 1<<24, 第三次保持 1<<25 裸跑。不能一把梭。
 func TestIntentsDisallowedDowngradesInStages(t *testing.T) {
-	bot, err := New(Config{AppID: "A", Secret: "S"})
+	on := true
+	bot, err := New(Config{AppID: "A", Secret: "S", FullGroupMsg: &on})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,11 +89,9 @@ func TestIntentsDisallowedDowngradesInStages(t *testing.T) {
 	}
 }
 
-// 开关关闭时 1<<31 从没声明过: 第一次 4014 就应该摘 1<<24,
-// 不能为了"分级"空转一轮。这条护住旧部署(没有全量群消息权限)。
+// 默认不声明 1<<31 时: 第一次 4014 直接摘 1<<24, 不能为了"分级"空转一轮。
 func TestIntentsDisallowedSkipsUndeclaredFullGroupMessage(t *testing.T) {
-	off := false
-	bot, err := New(Config{AppID: "A", Secret: "S", FullGroupMsg: &off})
+	bot, err := New(Config{AppID: "A", Secret: "S"})
 	if err != nil {
 		t.Fatal(err)
 	}

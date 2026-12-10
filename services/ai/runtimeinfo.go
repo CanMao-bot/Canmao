@@ -60,22 +60,22 @@ func (s *Service) runtimeSelfDescription(ses *session.Session) string {
 	}
 	b.WriteString("- 发送形态: " + shape + "\n")
 
-	// 未 @ 的群消息: 能不能收到只认适配层的 intent 声明与会话状态,
-	// 不能从"平台有 GROUP_MESSAGE_CREATE 事件"或进程扫描推断。未知就说未知。
+	// 未 @ 的群消息: B17 真机修正后, 1<<25 只保证群消息事件通道, 是否推送
+	// 未 @ 消息取决于管理端「接收所有消息」开关, 无法从 intent 单方面推断。
+	// 只有本进程真的收到过(Received)才是硬证据; 否则就如实说未知。
 	intake := "未知（适配层未声明，不要猜测）"
 	if s.bot != nil {
 		if reporter, ok := s.bot.Sender.(core.GroupIntakeReporter); ok {
 			facts := reporter.DescribeGroupIntake()
 			switch {
 			case !facts.Declared:
-				intake = "收不到（未声明全量群消息 intent；只会收到 @ 你的消息与单聊）"
+				intake = "收不到（未声明群消息事件 intent；只会收到 @ 你的消息与单聊）"
+			case facts.Received:
+				intake = "收得到（本进程已实际收到过未 @ 的群消息）"
 			case facts.Ready:
-				intake = "收得到（已声明全量群消息 intent，事件会话已就绪）"
-				if facts.Received {
-					intake += "；本进程已实际收到过未 @ 的群消息"
-				}
+				intake = "未知（事件会话已就绪；全量群消息是否开启取决于管理端「接收所有消息」开关，需实际收到才能确认）"
 			default:
-				intake = "未知（已声明全量群消息 intent，但事件会话尚未就绪，无法确认平台是否接受）"
+				intake = "未知（事件会话尚未就绪，无法确认平台是否接受）"
 			}
 		}
 	}
