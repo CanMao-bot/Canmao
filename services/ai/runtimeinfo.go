@@ -60,6 +60,27 @@ func (s *Service) runtimeSelfDescription(ses *session.Session) string {
 	}
 	b.WriteString("- 发送形态: " + shape + "\n")
 
+	// 未 @ 的群消息: 能不能收到只认适配层的 intent 声明与会话状态,
+	// 不能从"平台有 GROUP_MESSAGE_CREATE 事件"或进程扫描推断。未知就说未知。
+	intake := "未知（适配层未声明，不要猜测）"
+	if s.bot != nil {
+		if reporter, ok := s.bot.Sender.(core.GroupIntakeReporter); ok {
+			facts := reporter.DescribeGroupIntake()
+			switch {
+			case !facts.Declared:
+				intake = "收不到（未声明全量群消息 intent；只会收到 @ 你的消息与单聊）"
+			case facts.Ready:
+				intake = "收得到（已声明全量群消息 intent，事件会话已就绪）"
+				if facts.Received {
+					intake += "；本进程已实际收到过未 @ 的群消息"
+				}
+			default:
+				intake = "未知（已声明全量群消息 intent，但事件会话尚未就绪，无法确认平台是否接受）"
+			}
+		}
+	}
+	b.WriteString("- 未 @ 的群消息: " + intake + "\n")
+
 	// 模型: provider 名称与各组生效模型都是存储里的事实。
 	providerName, defaultModel := "config", s.cfg.AI.Model
 	models := map[string]string{}

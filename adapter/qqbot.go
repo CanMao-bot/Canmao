@@ -129,6 +129,11 @@ type QQBot struct {
 	// fullGroupMsg 对应 identify 的 1<<31。被 4014 摘掉后本进程不再声明,
 	// 不自动恢复, 避免平台权限没开时反复断连。
 	fullGroupMsg atomic.Bool
+	// sessionReady 表示当前事件会话已收到 READY(identify 被接受)。
+	// sawNonMentioned 表示本进程确实收到过未 @ 的群消息, 两者一起用于
+	// 运行时自述里的"未 @ 的群消息: 收得到/收不到/未知"。
+	sessionReady    atomic.Bool
+	sawNonMentioned atomic.Bool
 
 	sessionMu sync.Mutex
 	sessionID string
@@ -164,6 +169,16 @@ func (c *QQBot) SetEventHandler(fn func(ev *core.Event)) { c.onEvent = fn }
 // 不允许模型用机器上残留的 napcat/node 进程推断自己的接入层。
 func (c *QQBot) DescribeTransport() core.TransportInfo {
 	return core.TransportInfo{Kind: "QQ 官方机器人开放平台 SDK (botgo)", Sandbox: c.sandbox}
+}
+
+// DescribeGroupIntake 报告未 @ 群消息的接入事实。声明(1<<31)与会话就绪
+// 缺一都不能说"收得到"; 只有真实收到过才把 Received 置真。
+func (c *QQBot) DescribeGroupIntake() core.GroupIntake {
+	return core.GroupIntake{
+		Declared: c.fullGroupMsg.Load(),
+		Ready:    c.sessionReady.Load(),
+		Received: c.sawNonMentioned.Load(),
+	}
 }
 
 // resetAuth 新建令牌源与请求客户端。平台提前使令牌失效时需要丢弃缓存的令牌。

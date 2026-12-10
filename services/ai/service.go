@@ -76,6 +76,7 @@ const recentMsgLimit = 40 // 每群保留的最近消息条数
 type recentMsg struct {
 	role    string // user / assistant
 	sender  string
+	name    string // 群昵称(可为空; 注入正常 @ 回复时用, 不影响主动插话口径)
 	content string
 	at      time.Time
 }
@@ -500,7 +501,10 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 		defer finish()
 	}
 	if ev.IsGroup() && s.groupAIEnabled(ev.GroupID) {
-		s.recordGroupMsg(ev.GroupID, "user", ev.UserID, ev.Text())
+		stored := s.recordGroupMsgFrom(ev.GroupID, "user", ev.UserID, ev.Nickname, ev.Text())
+		// 入站日志在适配层已有一行(收没收到); 这一行回答"进没进上下文"。
+		// 只写判定与群标识, 正文不落日志(隐私)。
+		log.Printf("[ai] group_msg_context group=%s mentioned=%t stored=%t", ev.GroupID, ev.Mentioned, stored)
 		if !foreground {
 			s.observePassiveMood(ctx, ev)
 		}
@@ -638,14 +642,14 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 			s.bot.Cfg.Bot.Name, s.selfMemberID(ev.GroupID), groupName, ev.GroupID, meta))
 		envMessage = &envMsg
 	}
+	// 群聊背景: 让模型看见"群里最近在聊什么", 这是它能回答「你怎么看」的前提。
+	// 只注入本次请求、排在历史之后、不写会话库; 未 @ 的群消息仍由
+	// shouldRespond 决定不触发回复, 这里只补上下文, 不放宽触发条件。
+	groupNote := s.replyGroupContext(ev.GroupID, ev.Text())
 	tools := s.toolsSnapshot()
 	ctx = context.WithValue(ctx, toolSetKey{}, tools)
 	messages, err := s.fitContext(ctx, ses, func() []Message {
-		msgs := s.buildContextMessages(ses, memText)
-		if envMessage != nil {
-			msgs = append([]Message{msgs[0], *envMessage}, msgs[1:]...)
-		}
-		return append(msgs, userMessage)
+		return s.buildReplyMessages(ses, memText, envMessage, groupNote, userMessage)
 	}, tools)
 	if err != nil {
 		bot.Reply(ev, "无法组装对话上下文: "+err.Error())
@@ -856,6 +860,13 @@ func (s *Service) runtimeSystemPrompt(mode string, ses *session.Session) string 
 	base += "\n\n=== 自主查阅与运行环境 ===\n" +
 		"需要核实前文、回顾话题或寻找某人说过的话时，自主调用 get_chat_history 查看实际 QQ 记录，不必让用户先提供消息ID；使用 next_before 连续翻页，qq_read_result 可读取完整内容。" +
 		"运行命令使用 run_command，按工具描述选择对应系统语法；网页浏览与网页截图使用 browser；运行机器的桌面截图使用 desktop_screenshot。截图工具返回保存信息，可按参数发送给当前会话；发送失败时不要重新截图冒充已发送。"
+	// 缺上下文时的纪律。群里出过事故: 被问「你怎么看」时, 它没看见群聊,
+	// 却拿旧会话内容编了一个答案。这里把"看不到就说看不到"写成硬规则,
+	// 与 [群聊最近消息] 注记配合: 注记说明程序实际拿到了什么, 规则约束怎么用。
+	base += "\n\n=== 上下文纪律 ===\n" +
+		"1. 用户说“这个/那个/上面/刚才/你怎么看”等指代时，先确认被指代的内容确实在你本轮可见的上下文里（历史消息、群聊最近消息、引用消息、或工具读到的记录）。\n" +
+		"2. 被指代的内容不在可见上下文里时，必须先问清楚“指的是哪件事/哪条消息”，或如实说明“我看不到”（例如只收到 @ 消息、看不到群里其他人的发言）；禁止用无关的旧会话、长期记忆或个人印象拼一个答案顶替。\n" +
+		"3. 分不清自己看没看见时，如实说“不确定/看不到”，不要虚构自己没看见的对话内容。"
 	// 当前心情注入：代码模式是干活状态，不注入闲聊心情。
 	if mode != ModeCode && s.moodMgr != nil && s.cfg.Mood.Enabled {
 		if st, err := s.moodMgr.Current(); err == nil {

@@ -712,6 +712,10 @@ func (c *QQBot) onMessageEvent(kind string, raw []byte, outerID string) {
 	if isGroup {
 		// 只维护机器人在群内的成员标识缓存(需要时后台刷新), 不参与 @ 判定。
 		c.SelfMemberID(groupID)
+		// 真实收到未 @ 的群消息, 是"全量群消息订阅生效"的最硬证据。
+		if !mentioned && kind == eventGroupMessage {
+			c.sawNonMentioned.Store(true)
+		}
 	}
 
 	// 剥完只剩空白且没有附件: 没有可处理的内容, 不建 turn。

@@ -224,6 +224,10 @@ type AIConfig struct {
 	ReportFileExt       string           `yaml:"report_file_ext"`       // 报告扩展名 md|txt，默认 md
 	UsageMaxRows        int64            `yaml:"usage_max_rows"`        // 0 默认不清理，正数限制 usage 条数
 	UsageQueueSize      int              `yaml:"usage_queue_size"`      // 0 默认 256，队满丢弃并计数
+	// 正常 @ 回复时注入的群聊背景：N 条 / 时间窗。注入块只存在于本次请求，
+	// 排在历史消息之后，不写会话库。0 表示用默认值(15 条 / 30 分钟)。
+	GroupContextLimit         int `yaml:"group_context_limit"`
+	GroupContextWindowMinutes int `yaml:"group_context_window_minutes"`
 }
 
 // ModeLockedGroups 支持 YAML 列表或逗号/空格分隔的字符串。

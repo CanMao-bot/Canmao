@@ -52,6 +52,8 @@ ai:
   mention_only: false     # 全局触发默认值；主人可用 /ai mention on|off 分群覆盖
   reply_probability: 0   # 主人可用 /ai probability 0到1 分群覆盖
   context_window: 65536   # 未知模型上下文窗口(token)，执行预留输出空间，提前压缩
+    group_context_limit: 15           # @ 回复时注入的群聊背景条数(0=默认15)
+    group_context_window_minutes: 30  # 群聊背景的时间窗(0=默认30分钟)
   compact_token: 0        # 可降低自动压缩阈值；上限受实际请求预算约束，0=自动
   max_iterations: 200     # Agent 工具调用最大轮数
   tool_result_max: 3000   # 工具结果最大字符数(超出截断)

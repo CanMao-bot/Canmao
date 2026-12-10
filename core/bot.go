@@ -42,6 +42,19 @@ type SendShapeReporter interface {
 	DescribeSendShape() SendShape
 }
 
+// GroupIntake 是“未 @ 的群消息到底收不收得到”的程序事实。
+// 它由适配层按 identify 的实际声明与会话状态填写，模型不能从接口清单推断。
+type GroupIntake struct {
+	Declared bool // identify 是否声明了 1<<31(全量群消息)
+	Ready    bool // 事件会话是否已就绪(声明被平台接受的最直接证据)
+	Received bool // 本进程是否实际收到过未 @ 的群消息
+}
+
+// GroupIntakeReporter 由适配层实现, 报告未 @ 群消息的接入事实。
+type GroupIntakeReporter interface {
+	DescribeGroupIntake() GroupIntake
+}
+
 // ReceiptSender returns the real message ID for workflows resolved by quoting
 // a bot message. Implementations must not synthesize IDs or guess the recipient.
 type ReceiptSender interface {

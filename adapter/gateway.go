@@ -18,9 +18,9 @@ import (
 )
 
 const (
-	// intentGroupAndC2C 只含群 @ 消息与单聊消息。平台文档里这一位**不包含**
-	// 未 @ 的群消息; 之前这里写着"含全量群消息"是错的, 会让人以为声明了它
-	// 就能收到群里所有发言, 从而把"看不到别人说话"误判成业务层过滤。
+	// intentGroupAndC2C 不含未 @ 的群消息(这一位覆盖群 @ 与单聊)。之前这里写着
+	// "含全量群消息"是错的, 会让人以为声明了它就能收到群里所有发言, 从而把
+	// "看不到别人说话"误判成业务层过滤。
 	intentGroupAndC2C = 1 << 25 // 群 @ 消息、单聊消息、机器人加入或移出群
 	intentGroupMember = 1 << 24 // 入群申请、群成员加入或退出
 	// intentFullGroupMsg 才是未 @ 的群消息(GROUP_MESSAGE_CREATE)。它需要
@@ -268,6 +268,8 @@ func (s *gatewaySession) seqValue() interface{} {
 
 func (s *gatewaySession) run(ctx context.Context) error {
 	c := s.cli
+	// 会话一结束就不再宣称"事件会话已就绪"; 断线期间自述必须是"未知"。
+	defer c.sessionReady.Store(false)
 	s.conn.SetReadLimit(maxGatewayFrame)
 	interval, err := s.awaitHello()
 	if err != nil {
@@ -443,6 +445,7 @@ func (c *QQBot) ready(raw json.RawMessage) {
 	c.sessionMu.Lock()
 	c.sessionID = data.SessionID
 	c.sessionMu.Unlock()
+	c.sessionReady.Store(true)
 	c.selfMu.Lock()
 	if data.User.ID != "" {
 		c.selfID = data.User.ID
@@ -455,6 +458,7 @@ func (c *QQBot) clearSession() {
 	c.sessionMu.Lock()
 	c.sessionID = ""
 	c.sessionMu.Unlock()
+	c.sessionReady.Store(false)
 }
 
 // closeReason 把平台的状态码转换为可读的连接中断原因, 并处理需要调整的状态。

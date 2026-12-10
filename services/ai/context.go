@@ -235,6 +235,24 @@ func (s *Service) fitContext(ctx context.Context, ses *session.Session, build fu
 	return nil, fmt.Errorf("压缩后仍超出模型预算，请缩短本次输入")
 }
 
+// buildReplyMessages 组装一轮正常回复的完整消息。
+//
+// 顺序固定为: system prompt → (环境) → 摘要/长期记忆/时间索引 → 历史消息 →
+// 群聊背景注记 → 本轮用户消息。群聊背景**必须**在历史之后: 它每轮都变,
+// 放在 system 前缀会让其后整段历史命中不到(B15 的结构性问题)。
+// note 只在本次请求里存在, 调用方不得把它写进 session(B7/B9)。
+func (s *Service) buildReplyMessages(ses *session.Session, memText string, env *Message, note *Message, user Message) []Message {
+	msgs := s.buildContextMessages(ses, memText)
+	if env != nil {
+		// 环境信息是低频变动(群名/身份), 位置保持 B14 原样。
+		msgs = append([]Message{msgs[0], *env}, msgs[1:]...)
+	}
+	if note != nil {
+		msgs = append(msgs, *note)
+	}
+	return append(msgs, user)
+}
+
 // buildContextMessages 组装发给 LLM 的完整消息: 摘要作为前置上下文 + 窗口消息
 // memText 非空时, 长期记忆作为"背景参考"插入在 system prompt/摘要之后、历史消息之前
 func (s *Service) buildContextMessages(ses *session.Session, memText string) []Message {
