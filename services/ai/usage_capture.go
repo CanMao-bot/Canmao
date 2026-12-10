@@ -38,6 +38,7 @@ func normalizeUsage(raw json.RawMessage) core.ModelTokens {
 	var details map[string]json.RawMessage
 	if json.Unmarshal(fields["prompt_tokens_details"], &details) == nil {
 		u.Cached = read(details, "cached_tokens")
+		u.CacheWrite = read(details, "cache_creation_input_tokens")
 	}
 	if json.Unmarshal(fields["completion_tokens_details"], &details) == nil {
 		u.Reasoning = read(details, "reasoning_tokens")
@@ -56,7 +57,8 @@ func normalizeUsage(raw json.RawMessage) core.ModelTokens {
 		// An absent component makes this denominator unknown, never implicitly zero.
 		u.Prompt = add(add(read(fields, "input_tokens"), u.Cached), u.CacheWrite)
 		u.Completion = read(fields, "output_tokens")
-		u.Total = add(u.Prompt, u.Completion)
+		// total_tokens is not part of native Messages usage. Keep it unknown
+		// when absent rather than inventing a provider-reported total.
 	}
 	return u
 }

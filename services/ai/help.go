@@ -57,6 +57,7 @@ func (s *Service) renderHelp(lvl userLevel) string {
 	b.WriteString("  /ai status 查看本群 AI 状态\n")
 	b.WriteString("  /clear 清除当前会话上下文\n")
 	b.WriteString("  /compact 压缩当前会话(保留摘要)\n")
+	b.WriteString("  /usage [7|30] 查看 work/code 用量和缓存命中率\n")
 	b.WriteString("  /new 开启新会话\n")
 	b.WriteString("  /sessions 查看历史会话\n")
 	b.WriteString("  /resume <编号> 切换历史会话\n")

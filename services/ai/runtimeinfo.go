@@ -86,6 +86,8 @@ func (s *Service) runtimeSelfDescription(ses *session.Session) string {
 			modelOr(models["member"], defaultModel)))
 	}
 	b.WriteString("\n")
+	mode := s.modeForSession(ses)
+	b.WriteString("- 当前会话 mode: " + mode + "；该模式缓存: " + s.usageSelfDescription(mode) + "\n")
 
 	// 目录与工作区
 	if cwd, err := os.Getwd(); err == nil {

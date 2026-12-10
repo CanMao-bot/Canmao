@@ -218,6 +218,8 @@ type AIConfig struct {
 	PromptDir           string           `yaml:"prompt_dir"`            // 提示词目录, 空值用 prompts
 	ReportFileThreshold int              `yaml:"report_file_threshold"` // 最终回复超过该字符数写成文件附件；0=默认 500
 	ReportFileExt       string           `yaml:"report_file_ext"`       // 报告扩展名 md|txt，默认 md
+	UsageMaxRows        int64            `yaml:"usage_max_rows"`        // 0 默认不清理，正数限制 usage 条数
+	UsageQueueSize      int              `yaml:"usage_queue_size"`      // 0 默认 256，队满丢弃并计数
 }
 
 // ModeLockedGroups 支持 YAML 列表或逗号/空格分隔的字符串。
@@ -300,6 +302,9 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.AI.ModeDefault != "work" && cfg.AI.ModeDefault != "code" {
 		return nil, fmt.Errorf("ai.mode_default 须为 work 或 code")
+	}
+	if cfg.AI.UsageMaxRows < 0 || cfg.AI.UsageQueueSize < 0 {
+		return nil, fmt.Errorf("ai.usage_max_rows / usage_queue_size 须为非负数")
 	}
 	abs, err := filepath.Abs(path)
 	if err == nil {

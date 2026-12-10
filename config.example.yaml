@@ -56,6 +56,8 @@ ai:
   tool_result_max: 3000   # 工具结果最大字符数(超出截断)
   report_file_threshold: 500  # 最终回复超过该字符数(或20行)写成工作区 reports/*.md 附件; 0=默认500
   report_file_ext: md     # 报告扩展名 md|txt, 默认 md(历史偏好曾是 txt, B9 起改回 md)
+  usage_max_rows: 0       # 用量默认不清理；正数按时间保留最新 N 次调用，含失败样本
+  usage_queue_size: 256   # 有界后台写库队列；队满丢弃，/usage 显示本进程丢弃/失败计数
 
 progress:
   enabled: true           # 长任务中间播报(复用同一条入站消息的递增 msg_seq)

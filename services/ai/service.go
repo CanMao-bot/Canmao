@@ -29,6 +29,7 @@ import (
 type Service struct {
 	cfg               *core.Config
 	client            *Client
+	usage             *usageMonitor
 	perm              *perm.Store
 	session           *session.Store
 	allow             *allow.Store

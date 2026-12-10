@@ -18,6 +18,9 @@ func (s *Service) handleCommands(ctx context.Context, bot *core.Bot, ev *core.Ev
 	cmd, arg := cmdOf(ev.Text())
 	// 群内无权限命令是否静默(关闭则回复"无权限"/"仅主人可..."提示)
 	silent := core.FeatureOn(s.cfg.Features.SilentDeny)
+	if cmd == "/usage" {
+		return true, s.handleUsage(ctx, bot, ev, arg)
+	}
 
 	if !ev.IsGroup() {
 		// 私聊也支持会话/压缩命令

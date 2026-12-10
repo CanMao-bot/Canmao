@@ -38,6 +38,7 @@ import (
 	"gobot/store/provider"
 	schedstore "gobot/store/sched"
 	"gobot/store/session"
+	"gobot/store/usage"
 	workspacestore "gobot/store/workspace"
 )
 
@@ -106,6 +107,18 @@ func main() {
 
 	// AI 服务
 	aiSvc := ai.New(cfg, permStore, sessStore, allowStore, bot)
+	usageStore, err := usage.New(cfg.Data.Dir, usage.Options{MaxRows: cfg.AI.UsageMaxRows})
+	if err != nil {
+		log.Fatalf("初始化用量存储失败: %v", err)
+	}
+	defer usageStore.Close()
+	if err := aiSvc.SetUsageStore(usageStore); err != nil {
+		log.Fatalf("初始化用量采集失败: %v", err)
+	}
+	defer aiSvc.CloseUsage()
+	if !bot.GoBackground(aiSvc.RunUsage) {
+		log.Printf("[usage] 聚合刷新未启动")
+	}
 	// 内部子代理：长任务挪出主 turn，主会话立即返回。调度循环挂进进程生命周期，
 	// 停机时取消在途任务并 drain 队列。
 	if bot.GoBackground(aiSvc.RunSubagents) {

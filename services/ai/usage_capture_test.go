@@ -25,15 +25,21 @@ import (
 // https://help.aliyun.com/zh/model-studio/context-cache
 // The latter documents the Anthropic denominator explicitly. Native Claude
 // endpoint is not implemented by this repo; fixtures test normalization only.
+// anthropic_sdk.json transcribes actual SDK Usage attributes printed by the
+// Anthropic cookbook, Example 2 Turn 2, preserving all four recorded numbers:
+// https://github.com/anthropics/anthropic-cookbook/blob/bfe50e59dbb4f5546a0af9ca36ebb77e637c9ce1/misc/prompt_caching.ipynb
+// Its print_usage helper reads input_tokens/output_tokens and
+// cache_creation_input_tokens/cache_read_input_tokens directly from response.usage.
 func TestNormalizeOfficialUsageSamples(t *testing.T) {
 	cases := []struct {
 		name string
 		want core.ModelTokens
 	}{
-		{"openai", core.ModelTokens{19, 0, -1, 10, 0, 29, "openai"}},
-		{"dashscope", core.ModelTokens{3019, 2048, -1, 104, -1, 3123, "openai"}},
-		{"deepseek", core.ModelTokens{7, 0, -1, 11, -1, 18, "deepseek"}},
-		{"anthropic_compatible", core.ModelTokens{1618, 1536, 0, 14, -1, 1632, "anthropic"}},
+		{"openai", core.ModelTokens{Prompt: 19, Cached: 0, CacheWrite: -1, Completion: 10, Reasoning: 0, Total: 29, RawShape: "openai"}},
+		{"dashscope", core.ModelTokens{Prompt: 3019, Cached: 2048, CacheWrite: -1, Completion: 104, Reasoning: -1, Total: 3123, RawShape: "openai"}},
+		{"deepseek", core.ModelTokens{Prompt: 7, Cached: 0, CacheWrite: -1, Completion: 11, Reasoning: -1, Total: 18, RawShape: "deepseek"}},
+		{"anthropic_compatible", core.ModelTokens{Prompt: 1618, Cached: 1536, CacheWrite: 0, Completion: 14, Reasoning: -1, Total: -1, RawShape: "anthropic"}},
+		{"anthropic_sdk", core.ModelTokens{Prompt: 187402, Cached: 187361, CacheWrite: 38, Completion: 272, Reasoning: -1, Total: -1, RawShape: "anthropic"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -61,7 +67,7 @@ func TestUsageUnknownAndDenominator(t *testing.T) {
 	// Synthetic arithmetic edge, additional to the unmodified official samples:
 	// Prompt includes cache writes, NOT merely uncached + cache reads.
 	u = normalizeUsage(json.RawMessage(`{"input_tokens":100,"cache_read_input_tokens":300,"cache_creation_input_tokens":600,"output_tokens":20}`))
-	if u.Prompt != 1000 || u.Cached != 300 || u.CacheWrite != 600 || u.Total != 1020 || float64(u.Cached)/float64(u.Prompt) != 0.3 {
+	if u.Prompt != 1000 || u.Cached != 300 || u.CacheWrite != 600 || u.Total != -1 || float64(u.Cached)/float64(u.Prompt) != 0.3 {
 		t.Fatalf("denominator excludes writes: %+v", u)
 	}
 	u = normalizeUsage(json.RawMessage(`{"input_tokens":100,"cache_read_input_tokens":300}`))
@@ -71,6 +77,12 @@ func TestUsageUnknownAndDenominator(t *testing.T) {
 	u = normalizeUsage(json.RawMessage(`{"prompt_cache_hit_tokens":300,"prompt_cache_miss_tokens":100}`))
 	if u.Prompt != 400 {
 		t.Fatalf("DeepSeek denominator: %+v", u)
+	}
+	// DashScope explicit-cache extension is documented at the same official
+	// context-cache source: prompt_tokens_details.cache_creation_input_tokens.
+	u = normalizeUsage(json.RawMessage(`{"prompt_tokens":2000,"prompt_tokens_details":{"cached_tokens":0,"cache_creation_input_tokens":1605}}`))
+	if u.CacheWrite != 1605 || u.Prompt != 2000 {
+		t.Fatalf("DashScope writes counted twice or lost: %+v", u)
 	}
 }
 
