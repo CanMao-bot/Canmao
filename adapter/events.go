@@ -612,14 +612,40 @@ func attachmentSegments(list []inboundAttachment) []core.Segment {
 	return segs
 }
 
+// inboundDropLog 记录被丢弃的入站消息: 只写消息标识与原因, 不写正文。
+func inboundDropLog(kind, detail, msgID, reason string) {
+	logPrintf("[adapter] inbound event=%s detail=%s msg=%s dropped=%s", kind, detail, msgID, reason)
+}
+
+// inboundLog 每条进入业务层的入站消息一行: 事件类型、群/私聊、是否 @ 到、
+// 以及是否交给 AI 上下文链路。只打印标识与判定结果, 正文一律不打印(隐私)。
+// 真正"是否写进上下文"由 AI 层按群开关与触发规则决定, 见 [ai] group_msg_context。
+func inboundLog(kind, detail, msgID string, mentioned bool) {
+	logPrintf("[adapter] inbound event=%s detail=%s msg=%s mentioned=%t context=handed_to_ai", kind, detail, msgID, mentioned)
+}
+
 // onMessageEvent 把消息事件转换为平台无关的 Event 并投递。
 func (c *QQBot) onMessageEvent(kind string, raw []byte, outerID string) {
+	detail := "group"
+	if kind == eventC2CMessage {
+		detail = "private"
+	}
 	var m inboundMessage
 	if err := json.Unmarshal(raw, &m); err != nil {
 		logPrintf("[adapter] 消息事件解析失败: %v", err)
+		inboundDropLog(kind, detail, "-", "parse_error")
 		return
 	}
-	if m.ID == "" || !c.seen.add(m.ID) || m.Author.Bot {
+	if m.ID == "" {
+		inboundDropLog(kind, detail, "-", "missing_id")
+		return
+	}
+	if !c.seen.add(m.ID) {
+		inboundDropLog(kind, detail, m.ID, "duplicate_id")
+		return
+	}
+	if m.Author.Bot {
+		inboundDropLog(kind, detail, m.ID, "self_bot")
 		return
 	}
 	isGroup := kind != eventC2CMessage
@@ -627,6 +653,7 @@ func (c *QQBot) onMessageEvent(kind string, raw []byte, outerID string) {
 	if isGroup {
 		groupID = firstNonEmpty(m.GroupOpenid, m.GroupID)
 		if groupID == "" {
+			inboundDropLog(kind, detail, m.ID, "missing_group")
 			return
 		}
 	}
@@ -638,6 +665,7 @@ func (c *QQBot) onMessageEvent(kind string, raw []byte, outerID string) {
 		userID = firstNonEmpty(m.Author.UserOpenid, m.Author.ID)
 	}
 	if userID == "" {
+		inboundDropLog(kind, detail, m.ID, "missing_author")
 		return
 	}
 	// 平台为保证可达会重复推送; 合并转发的副本可能拿到不同消息 ID, 只按 ID 去重
@@ -645,6 +673,7 @@ func (c *QQBot) onMessageEvent(kind string, raw []byte, outerID string) {
 	// 指纹包含时间, 所以同一个人先后两次发相同文本(时间不同)仍是两条。
 	if fp := inboundContentFingerprint(kind, groupID, userID, m); fp != "" && !c.seen.add("fp:"+fp) {
 		logPrintf("[adapter] 丢弃内容重复的入站消息: id=%s", m.ID)
+		inboundDropLog(kind, detail, m.ID, "duplicate_content")
 		return
 	}
 	nickname := firstNonEmpty(m.Author.MemberNickname, m.Author.Username)
@@ -687,6 +716,7 @@ func (c *QQBot) onMessageEvent(kind string, raw []byte, outerID string) {
 
 	// 剥完只剩空白且没有附件: 没有可处理的内容, 不建 turn。
 	if strings.TrimSpace(rawText) == "" && len(attachments) == 0 {
+		inboundDropLog(kind, detail, m.ID, "empty_content")
 		return
 	}
 
@@ -697,10 +727,6 @@ func (c *QQBot) onMessageEvent(kind string, raw []byte, outerID string) {
 		segs = append([]core.Segment{core.ReplySegment(c.history.canonicalID(refIdx))}, segs...)
 	}
 
-	detail := "private"
-	if isGroup {
-		detail = "group"
-	}
 	ev := &core.Event{
 		Type: "message", DetailType: detail, SelfID: c.SelfID(),
 		UserID: userID, MemberID: memberID, GroupID: groupID,
@@ -716,6 +742,7 @@ func (c *QQBot) onMessageEvent(kind string, raw []byte, outerID string) {
 		Nickname: nickname, Role: "user", Time: ev.Time,
 		Message: segs, RawMessage: rawText,
 	})
+	inboundLog(kind, detail, m.ID, mentioned)
 	c.emit(ev)
 }
 
