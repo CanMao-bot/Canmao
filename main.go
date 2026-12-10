@@ -72,7 +72,12 @@ func main() {
 
 	// 核心 + 适配层(QQ 官方机器人开放平台)
 	bot := core.NewBot(cfg)
-	qq, err := adapter.New(adapter.Config{AppID: cfg.QQBot.AppID, Secret: cfg.QQBot.Secret, Sandbox: cfg.QQBot.Sandbox})
+	qq, err := adapter.New(adapter.Config{
+		AppID:        cfg.QQBot.AppID,
+		Secret:       cfg.QQBot.Secret,
+		Sandbox:      cfg.QQBot.Sandbox,
+		FullGroupMsg: cfg.QQBot.FullGroupMsg,
+	})
 	if err != nil {
 		log.Fatalf("QQ 机器人配置无效: %v", err)
 	}

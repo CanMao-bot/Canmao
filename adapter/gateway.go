@@ -18,8 +18,16 @@ import (
 )
 
 const (
-	intentGroupAndC2C = 1 << 25 // 群 @ 消息、全量群消息、单聊消息、机器人加入或移出群
+	// intentGroupAndC2C 只含群 @ 消息与单聊消息。平台文档里这一位**不包含**
+	// 未 @ 的群消息; 之前这里写着"含全量群消息"是错的, 会让人以为声明了它
+	// 就能收到群里所有发言, 从而把"看不到别人说话"误判成业务层过滤。
+	intentGroupAndC2C = 1 << 25 // 群 @ 消息、单聊消息、机器人加入或移出群
 	intentGroupMember = 1 << 24 // 入群申请、群成员加入或退出
+	// intentFullGroupMsg 才是未 @ 的群消息(GROUP_MESSAGE_CREATE)。它需要
+	// 平台后台开通权限, 且必须与 identify 声明同时满足; 只开后台而不声明,
+	// 或只声明而没开权限, 都收不到。未授权时平台会以 4014 关闭连接,
+	// 所以它必须比 1<<24 更早被摘除(见 closeReason 的分级降级)。
+	intentFullGroupMsg = 1 << 31
 )
 
 // 事件网关的 op 码
@@ -285,13 +293,9 @@ func (s *gatewaySession) run(ctx context.Context) error {
 	} else {
 		c.clearSession()
 		c.seq.Store(0)
-		intents := intentGroupAndC2C
-		if c.memberEvents.Load() {
-			intents |= intentGroupMember
-		}
 		err = s.send(map[string]interface{}{"op": opIdentify, "d": oauthIdentity{
 			Token:      "QQBot " + token.AccessToken,
-			Intents:    intents,
+			Intents:    c.identifyIntents(),
 			Shard:      []int{0, 1},
 			Properties: map[string]string{"$os": runtime.GOOS, "$browser": "canmao", "$device": "canmao"},
 		}})
@@ -311,6 +315,20 @@ func (s *gatewaySession) run(ctx context.Context) error {
 	close(stop)
 	beat.Wait()
 	return readErr
+}
+
+// identifyIntents 按当前降级状态组装 identify 的 intent 位。
+// 每一位都可能被平台以 4014 单独拒绝, 所以顺序是:
+// 全量群消息(1<<31) → 群成员事件(1<<24) → 基础 1<<25 裸跑。
+func (c *QQBot) identifyIntents() int {
+	intents := intentGroupAndC2C
+	if c.fullGroupMsg.Load() {
+		intents |= intentFullGroupMsg
+	}
+	if c.memberEvents.Load() {
+		intents |= intentGroupMember
+	}
+	return intents
 }
 
 type oauthIdentity struct {
@@ -449,8 +467,16 @@ func (s *gatewaySession) closeReason(err error) error {
 	case closeBotOffline, closeBotBanned:
 		return errBotUnavailable
 	case closeIntentsDisallowed:
-		if s.cli.memberEvents.CompareAndSwap(true, false) {
-			logPrintf("[adapter] 机器人未获授权订阅群成员事件, 已改为只订阅基础事件")
+		// 分级降级, 不许一把梭: 第一次摘最贵的 1<<31(全量群消息), 第二次才摘
+		// 1<<24(群成员事件), 之后保持 1<<25 裸跑。这样新声明的 intent 即使
+		// 没拿到权限, 最多让连接重启两次, 不会因为反复 4014 起不来。
+		switch {
+		case s.cli.fullGroupMsg.CompareAndSwap(true, false):
+			logPrintf("[adapter] 平台拒绝全量群消息订阅(4014), 已摘除 1<<31, 保留群成员事件后重连")
+		case s.cli.memberEvents.CompareAndSwap(true, false):
+			logPrintf("[adapter] 平台再次拒绝(4014), 1<<31 未声明或已摘除, 已摘除群成员事件 1<<24, 仅保留 @ 与单聊事件")
+		default:
+			logPrintf("[adapter] 平台拒绝基础事件订阅(4014), 已无可摘除的 intent, 保持 1<<25 重试")
 		}
 		s.cli.clearSession()
 		return errors.New("平台拒绝了事件订阅权限")

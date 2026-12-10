@@ -12,6 +12,7 @@ qqbot:
   app_id: "YOUR_QQ_BOT_APP_ID"     # 机器人 AppID
   secret: "YOUR_QQ_BOT_APP_SECRET"  # 机器人 AppSecret
   sandbox: false                     # true 时使用平台沙箱环境
+  full_group_msg: true               # identify 声明 1<<31 接收未 @ 的群消息；须平台后台同时开通权限
 
 data:
   dir: "./data"

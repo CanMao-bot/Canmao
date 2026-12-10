@@ -495,8 +495,14 @@ func TestCloseReasonsAdjustSessionState(t *testing.T) {
 	if err := sess.closeReason(&websocket.CloseError{Code: closeBotBanned}); !errors.Is(err, errBotUnavailable) {
 		t.Fatal("bot ban not recognized", err)
 	}
+	// 4014 是分级降级: 第一次只摘 1<<31(全量群消息), 群成员事件仍在;
+	// 第二次才摘 1<<24。这里保留原断言的意图(4014 必须真的摘掉东西),
+	// 但按分级顺序断言, 而不是要求一次摘光。
+	if err := sess.closeReason(&websocket.CloseError{Code: closeIntentsDisallowed}); err == nil || bot.fullGroupMsg.Load() || !bot.memberEvents.Load() {
+		t.Fatal("first 4014 must drop only the full-group-message intent", err)
+	}
 	if err := sess.closeReason(&websocket.CloseError{Code: closeIntentsDisallowed}); err == nil || bot.memberEvents.Load() {
-		t.Fatal("disallowed intents not dropped", err)
+		t.Fatal("second 4014 must drop the member-event intent", err)
 	}
 	bot.sessionID = "s"
 	if err := sess.closeReason(&websocket.CloseError{Code: closeSessionTimeout}); err == nil || bot.sessionID != "" {

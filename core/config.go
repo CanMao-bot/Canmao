@@ -185,6 +185,10 @@ type QQBotConfig struct {
 	AppID   string `yaml:"app_id"`  // 机器人 AppID
 	Secret  string `yaml:"secret"`  // 机器人 AppSecret
 	Sandbox bool   `yaml:"sandbox"` // 使用平台沙箱环境
+	// FullGroupMsg 控制 identify 是否声明 1<<31(接收未 @ 的群消息)。
+	// nil=开启(默认)；平台没开通该权限时置 false，避免 4014 重连。
+	// 注意: 后台权限与 identify 声明两者都要，缺一收不到。
+	FullGroupMsg *bool `yaml:"full_group_msg"`
 }
 
 type DataConfig struct {

@@ -78,6 +78,10 @@ type Config struct {
 	AppID   string
 	Secret  string
 	Sandbox bool
+	// FullGroupMsg 控制在 identify 中是否声明 1<<31(未 @ 的群消息)。
+	// nil 视为开启: 主人已在平台后台申请到权限, 默认就该声明; 显式 false
+	// 用于平台没有该权限的部署, 避免多一次 4014 重连。
+	FullGroupMsg *bool
 }
 
 // QQBot 实现 core.Sender 及各能力接口。所有方法可并发调用。
@@ -122,6 +126,9 @@ type QQBot struct {
 	gwAt  time.Time
 
 	memberEvents atomic.Bool
+	// fullGroupMsg 对应 identify 的 1<<31。被 4014 摘掉后本进程不再声明,
+	// 不自动恢复, 避免平台权限没开时反复断连。
+	fullGroupMsg atomic.Bool
 
 	sessionMu sync.Mutex
 	sessionID string
@@ -146,6 +153,7 @@ func New(cfg Config) (*QQBot, error) {
 		seen:       newRecentSet(8192),
 	}
 	c.memberEvents.Store(true)
+	c.fullGroupMsg.Store(core.FeatureOn(cfg.FullGroupMsg))
 	c.resetAuth()
 	return c, nil
 }
