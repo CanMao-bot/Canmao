@@ -2,6 +2,15 @@
 
 ## 做了什么
 
+### ② store/usage（随第二块提交）
+
+- 独立 usage.db，一行一次尝试，包含 ts/session_id/work|code/provider/model/全部数字计数/失败标志/固定错误类别。
+- SetMaxOpenConns(1) + schema.EnableWAL；DDL、索引、user_version 在同一事务提交，重复打开不丢数据，不改其他 store。
+- 聚合支持 mode、mode+model、mode+provider 和任意 [since,until) 时间窗。总 token 仅求和已知值；命中率单独使用 Prompt/Cached 成对已知的样本，不混入缺失缓存字段的 prompt。
+- hit_rate=SUM(Cached)/SUM(Prompt)，Prompt 含 CacheWrite。最少 2 个有效样本；1 次 cached=0 仍不足。提供已知 prompt 均值、可观测未命中量与目标命中率的额外缓存 token 估算，不冒充金额节省。
+- 默认保留全部；Options.MaxRows 可限制条数，启动/插入自动执行 Cleanup。插入与清理同事务，清理失败会回滚本次插入；首次采集时间独立保留。
+- 崩溃测试真实启动测试子进程，在迁移版本写入后尚未提交、及修改已提交记录但尚未提交两个位置强制 Kill，随后重开并 integrity_check。
+
 ### ① 采集与归一化（随第一块提交）
 
 - 为每次对话模型 HTTP 尝试采集数字 usage，重试失败单独计样；取消发生在退避期间不会凭空新增一次调用。
@@ -70,16 +79,45 @@ EXIT=0
 
 全量验收在第三块完成后追加；本节不以局部测试或编译替代端到端证据。
 
+### 第二块定向验收（原始输出）
+
+```text
+$ cmd /v:on /c "go test ./store/usage -count=1 -v & echo EXIT=!ERRORLEVEL!"
+exit=0
+=== RUN   TestUsagePragmasAndIdempotentMigration
+--- PASS: TestUsagePragmasAndIdempotentMigration (0.03s)
+=== RUN   TestUsageAggregationWindowsAndPairedDenominator
+--- PASS: TestUsageAggregationWindowsAndPairedDenominator (0.05s)
+=== RUN   TestUsageInsufficientSamplesAndExplicitZero
+--- PASS: TestUsageInsufficientSamplesAndExplicitZero (0.00s)
+=== RUN   TestUsageRetentionIsBoundedAndAtomic
+--- PASS: TestUsageRetentionIsBoundedAndAtomic (0.06s)
+=== RUN   TestUsageMigrationRollsBackEveryStage
+--- PASS: TestUsageMigrationRollsBackEveryStage (0.05s)
+=== RUN   TestUsageCrashHelper
+--- PASS: TestUsageCrashHelper (0.00s)
+=== RUN   TestUsageCrashRecovery
+=== RUN   TestUsageCrashRecovery/migration
+=== RUN   TestUsageCrashRecovery/write
+--- PASS: TestUsageCrashRecovery (0.08s)
+    --- PASS: TestUsageCrashRecovery/migration (0.04s)
+    --- PASS: TestUsageCrashRecovery/write (0.04s)
+PASS
+ok  	gobot/store/usage	0.286s
+EXIT=0
+```
+
 ## 改的文件
 
 - ① `core/model_usage.go`、`services/ai/usage_capture.go`、`usage_capture_test.go`、`testdata/usage/*.json`：计数结构、官方样例归一化、队列与边界测试。
 - ① `services/ai/client.go`、`retry.go`、`models.go`、`vision.go`：统一请求采集和 provider 快照，覆盖临时 vision Client。
 - ① `services/ai/service.go`、`commands.go`、`context.go`、`interject.go`、`subagent.go`、`services/autonote/process.go`：会话/模式归属，不修改 B13 投递与播报历史语义。
 - `docs/B14-REPORT.md`：随块追加事实和原始输出。
+- ② `store/usage/usage.go`、`usage_test.go`：迁移、聚合、保留策略与事务/崩溃恢复测试。
 
 ## 未完成 / 卡住
 
-- 第一块时，存储接线、命令与自述待后两块完成；真实 provider 确认由小炎执行。
+- 第二块时，服务接线、命令与自述待第三块完成；真实 provider 确认由小炎执行。
 
 ## 建议（不在本次范围内）
 
