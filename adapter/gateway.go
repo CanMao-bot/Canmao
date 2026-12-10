@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -60,6 +61,33 @@ const (
 )
 
 var errBotUnavailable = errors.New("机器人已下线或被封禁, 平台拒绝连接")
+
+// identify 失败熔断参数。
+//
+// 2026-12-10 真机: 声明未授权 intent 后 identify 被 4009 拒绝, 旧代码只把
+// 4014 当降级信号, 退避一路涨到 60s, bot 几分钟起不来。这里改成按"连续
+// 未收到 READY"计数, 每 3 次摘一个可选 intent, 并把 identify 阶段的退避
+// 封顶到 5s: 无论 intent/权限怎么误配, 都不会无限退避。
+const (
+	identifyFailureLimit = 3
+	identifyRetryMax     = 5 * time.Second
+	// identifyReadyTimeout 是 identify 发出后等待 READY 的上限。握手成功但
+	// 平台既不回 READY 也不关连接时, 不能无限等下去。
+	identifyReadyTimeout = 15 * time.Second
+)
+
+// gatewayIdentifyError 标记"identify 已发出但会话没有就绪"的失败, 供
+// nextDelay 使用更短的退避上限。4009/4004/READY 超时都会落到这里。
+type gatewayIdentifyError struct{ Err error }
+
+func (e *gatewayIdentifyError) Error() string {
+	if e.Err == nil {
+		return "identify 未被平台确认(未收到 READY)"
+	}
+	return "identify 未被平台确认(未收到 READY): " + e.Err.Error()
+}
+
+func (e *gatewayIdentifyError) Unwrap() error { return e.Err }
 
 // maxGatewayFrame 单个事件帧的上限。
 const maxGatewayFrame = 8 << 20
@@ -180,10 +208,21 @@ func (b *backoffState) reset() {
 	b.mu.Unlock()
 }
 
-// nextDelay 返回下次重连前的等待时间。机器人被下架或封禁时拉长间隔。
+// nextDelay 返回下次重连前的等待时间。机器人被下架或封禁时拉长间隔;
+// identify 阶段的失败(4009/鉴权/READY 超时)封顶 5s, 保证 intent 误配时
+// 仍会快速重试并在第 4/7 次尝试时换用更小的 intents。
 func (c *QQBot) nextDelay(err error) time.Duration {
 	if errors.Is(err, errBotUnavailable) {
 		return 5 * time.Minute
+	}
+	var identifyErr *gatewayIdentifyError
+	if errors.As(err, &identifyErr) {
+		wait := c.backoff.current()
+		if wait > identifyRetryMax {
+			wait = identifyRetryMax
+		}
+		c.backoff.grow()
+		return wait
 	}
 	wait := c.backoff.current()
 	c.backoff.grow()
@@ -242,10 +281,79 @@ func (c *QQBot) runSession(ctx context.Context) error {
 	sess := &gatewaySession{cli: c, conn: conn}
 	err = sess.run(ctx)
 	_ = conn.Close()
+	// endSession 必须在 run 返回后读取标志: identify 是在 run 里发出的,
+	// 提前读永远是 false, 会让 READY 超时/握手后无 READY 的失败完全不计入熔断。
+	identifySent, readySeen := c.endSession(ctx, sess)
 	if err == nil || time.Since(started) > 5*time.Minute {
 		c.backoff.reset()
 	}
+	// 会话已发起鉴权(identify 或 resume)却没就绪: 无论是平台回 4009、
+	// 鉴权被拒还是干脆不回 READY, 都按会话未就绪处理, 让退避封顶。
+	if ctx.Err() == nil && (identifySent || sess.failureCounted.Load()) && !readySeen {
+		if err == nil {
+			err = errors.New("会话未就绪(未收到 READY)")
+		}
+		err = &gatewayIdentifyError{Err: err}
+	}
 	return err
+}
+
+// endSession 在会话结束后读取结果并更新熔断状态。
+// 读取必须发生在 run 返回之后; 这是唯一入口, 避免在 run 之前误读 false。
+func (c *QQBot) endSession(ctx context.Context, sess *gatewaySession) (identifySent, readySeen bool) {
+	identifySent = sess.identifySent.Load()
+	readySeen = sess.readySeen.Load()
+	if ctx.Err() == nil {
+		c.finishSession(identifySent, readySeen, sess.failureCounted.Load())
+	}
+	return identifySent, readySeen
+}
+
+// finishSession 在会话结束后更新连续 identify 失败计数。成功收到 READY
+// 的会话清零; 只有真正发过 identify 的会话才计数, 连不上网关不算。
+func (c *QQBot) finishSession(identifySent, readySeen, alreadyCounted bool) {
+	if readySeen {
+		c.identifyFailures.Store(0)
+		c.backoff.reset()
+		return
+	}
+	if !identifySent || alreadyCounted {
+		return
+	}
+	c.noteIdentifyFailure()
+}
+
+// noteIdentifyFailure 记录一次"identify 未就绪"。每连续 3 次摘掉一个可选
+// intent: 先 1<<24(群成员事件), 再实验位 1<<31, 之后保持 1<<25 裸跑。
+// 摘除状态在本进程内不恢复, 避免一摘一恢复来回抖。
+func (c *QQBot) noteIdentifyFailure() {
+	n := c.identifyFailures.Add(1)
+	if n == 1 {
+		logPrintf("[adapter] identify 未获平台确认(第 1 次), 当前 intents=%s; 退避将封顶 %v", describeIntents(c.identifyIntents()), identifyRetryMax)
+	}
+	if n%identifyFailureLimit != 0 {
+		return
+	}
+	switch {
+	case c.memberEvents.CompareAndSwap(true, false):
+		logPrintf("[adapter] 连续 %d 次 identify 未就绪, 已摘除群成员事件 1<<24; 当前 intents=%s", n, describeIntents(c.identifyIntents()))
+	case c.fullGroupMsg.CompareAndSwap(true, false):
+		logPrintf("[adapter] 连续 %d 次 identify 未就绪, 已摘除实验位 1<<31; 当前 intents=%s", n, describeIntents(c.identifyIntents()))
+	default:
+		logPrintf("[adapter] 连续 %d 次 identify 未就绪, 已无可摘除的 intent, 保持 1<<25 裸跑并继续重试", n)
+	}
+}
+
+// describeIntents 把 intent 位写成人能核对的短串, 供就绪/降级日志使用。
+func describeIntents(v int) string {
+	parts := []string{"1<<25(群@/单聊)"}
+	if v&intentGroupMember != 0 {
+		parts = append(parts, "1<<24(群成员)")
+	}
+	if v&intentFullGroupMsg != 0 {
+		parts = append(parts, "1<<31(实验:全量群消息)")
+	}
+	return fmt.Sprintf("%#x [%s]", v, strings.Join(parts, ", "))
 }
 
 type gatewaySession struct {
@@ -253,6 +361,19 @@ type gatewaySession struct {
 	conn    *websocket.Conn
 	writeMu sync.Mutex
 	ackAt   atomic.Int64
+	// identifySent 表示本会话发过 op=2(不是 resume); readySeen 表示收到过
+	// READY。两者一起判断"identify 是否未就绪"。failureCounted 保证一个会话
+	// 只计一次失败, 避免 closeReason 与 runSession 双计。
+	identifySent   atomic.Bool
+	readySeen      atomic.Bool
+	failureCounted atomic.Bool
+}
+
+// noteFailure 记录本会话的一次未就绪, 同一会话最多计一次。
+func (s *gatewaySession) noteFailure() {
+	if s.failureCounted.CompareAndSwap(false, true) {
+		s.cli.noteIdentifyFailure()
+	}
 }
 
 func (s *gatewaySession) send(v interface{}) error {
@@ -309,6 +430,12 @@ func (s *gatewaySession) run(ctx context.Context) error {
 			Properties: map[string]string{"$os": runtime.GOOS, "$browser": "canmao", "$device": "canmao"},
 		}})
 		if err != nil {
+			return err
+		}
+		s.identifySent.Store(true)
+		// 握手成功不代表 identify 被接受: 平台可能既不回 READY 也不关连接。
+		// 给 READY 设一个上限, 超时按失败处理, 避免会话无限挂着。
+		if err := s.conn.SetReadDeadline(time.Now().Add(identifyReadyTimeout)); err != nil {
 			return err
 		}
 	}
@@ -420,6 +547,9 @@ func (s *gatewaySession) readLoop(ctx context.Context) error {
 				s.cli.seq.Store(*frame.S)
 			}
 			if frame.T == "READY" {
+				s.readySeen.Store(true)
+				// READY 已到, 撤销 identify 的等待上限。
+				_ = s.conn.SetReadDeadline(time.Time{})
 				s.cli.ready(frame.D)
 				continue
 			}
@@ -432,6 +562,7 @@ func (s *gatewaySession) readLoop(ctx context.Context) error {
 			return errors.New("平台要求重新连接")
 		case opInvalidSession:
 			s.cli.clearSession()
+			s.noteFailure()
 			return errors.New("平台判定会话无效, 需要重新鉴权")
 		}
 	}
@@ -453,12 +584,19 @@ func (c *QQBot) ready(raw json.RawMessage) {
 	c.sessionID = data.SessionID
 	c.sessionMu.Unlock()
 	c.sessionReady.Store(true)
+	// 收到 READY 说明本次 identify 被接受: 连续失败清零, 退避回到最短。
+	c.identifyFailures.Store(0)
+	c.backoff.reset()
 	c.selfMu.Lock()
 	if data.User.ID != "" {
 		c.selfID = data.User.ID
 	}
 	c.selfMu.Unlock()
-	logPrintf("[adapter] 事件连接已就绪: %s", data.User.Username)
+	name := strings.TrimSpace(data.User.Username)
+	if name == "" {
+		name = "未知账号"
+	}
+	logPrintf("[adapter] 事件连接已就绪: %s, 当前 intents=%s", name, describeIntents(c.identifyIntents()))
 }
 
 func (c *QQBot) clearSession() {
@@ -490,13 +628,19 @@ func (s *gatewaySession) closeReason(err error) error {
 			logPrintf("[adapter] 平台拒绝基础事件订阅(4014), 已无可摘除的 intent, 保持 1<<25 重试")
 		}
 		s.cli.clearSession()
+		// 4014 也计入连续失败: 若平台反复拒绝, 熔断会继续往下摘。
+		s.noteFailure()
 		return errors.New("平台拒绝了事件订阅权限")
 	case closeAuthFailed:
 		s.cli.resetAuth()
 		s.cli.clearSession()
+		s.noteFailure()
 		return errors.New("事件网关鉴权失败, 已刷新访问令牌")
 	case closeSessionInvalid, closeSessionTimeout:
+		// 2026-12-10 真机里未授权 intent 走的就是 4009, 不是 4014。
+		// 这里必须计入熔断, 否则又会退避到 60s 起不来。
 		s.cli.clearSession()
+		s.noteFailure()
 		return errors.New("事件会话已失效, 将重新鉴权")
 	}
 	return err
