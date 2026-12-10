@@ -314,6 +314,7 @@ func (s *Service) handleCompact(ctx context.Context, bot *core.Bot, ev *core.Eve
 		return true
 	}
 	bot.Reply(ev, "🔄 正在压缩会话...")
+	ctx = WithSessionMode(core.WithUsageSession(ctx, ses.ID), s.modeForSession(ses))
 	if err := s.Compact(ctx, ses); err != nil {
 		bot.Reply(ev, "压缩失败: "+err.Error())
 		return true

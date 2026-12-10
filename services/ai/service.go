@@ -101,6 +101,7 @@ func New(cfg *core.Config, p *perm.Store, s *session.Store, allowStore *allow.St
 		recentMsgs: map[string][]recentMsg{},
 	}
 	svc.client.SetEndpointSource(svc.models)
+	svc.client.usageScope = svc.usageScope
 	svc.approvals = NewApprovalManager(bot, 120*time.Second)
 	svc.approvals.SetAllowStore(allowStore)
 	svc.asker = NewAsker(bot, 300*time.Second)
@@ -566,6 +567,7 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 	}
 	// 会话模式进入 context，供 run_command 等工具读取（审批与白名单不变）。
 	ctx = WithSessionMode(ctx, s.modeForSession(ses))
+	ctx = core.WithUsageSession(ctx, ses.ID)
 
 	// 自动压缩
 	if err := s.maybeAutoCompact(ctx, ses); err != nil {

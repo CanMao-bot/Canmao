@@ -135,7 +135,7 @@ func (r *ModelRegistry) pinForLevel(ctx context.Context, level userLevel) (conte
 	}
 	window := r.windowForProvider(p.Name, p.Model, model)
 	ctx = WithModelOverride(ctx, model)
-	return context.WithValue(ctx, endpointKey{}, requestEndpoint{p.BaseURL, p.APIKey, model, p.Proxy, window}), nil
+	return context.WithValue(ctx, endpointKey{}, requestEndpoint{p.BaseURL, p.APIKey, model, p.Proxy, window, p.Name}), nil
 }
 
 // SetGroupModel 为用户组设置默认模型

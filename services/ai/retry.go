@@ -33,6 +33,9 @@ func requestModelMethod(ctx context.Context, client *http.Client, method, endpoi
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if observe, ok := ctx.Value(usageRetryKey{}).(func(error)); ok {
+			observe(nil)
+		}
 		data, err := requestModelOnce(ctx, activeClient, method, endpoint, apiKey, body)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -50,6 +53,9 @@ func requestModelMethod(ctx context.Context, client *http.Client, method, endpoi
 			var closeRecovery func()
 			activeClient, closeRecovery = freshModelClient(client)
 			defer closeRecovery()
+		}
+		if observe, ok := ctx.Value(usageRetryKey{}).(func(error)); ok {
+			observe(err)
 		}
 		delay := 250 * time.Millisecond * time.Duration(1<<attempt)
 		log.Printf("[ai] model_retry attempt=%d reason=connection_interrupted backoff_ms=%d", attempt+2, delay.Milliseconds())
@@ -85,7 +91,7 @@ func requestModelOnce(ctx context.Context, client *http.Client, method, endpoint
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("LLM API 返回 %d: %s", resp.StatusCode, string(data))
+		return nil, &modelHTTPError{status: resp.StatusCode, body: string(data)}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("读取 LLM 响应: %w", err)
@@ -100,4 +106,13 @@ func requestModelOnce(ctx context.Context, client *http.Client, method, endpoint
 		}
 	}
 	return data, nil
+}
+
+type modelHTTPError struct {
+	status int
+	body   string
+}
+
+func (e *modelHTTPError) Error() string {
+	return fmt.Sprintf("LLM API 返回 %d: %s", e.status, e.body)
 }

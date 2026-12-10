@@ -82,6 +82,8 @@ func (s *Service) runSubagentTask(ctx context.Context, req subagent.RunRequest) 
 		return subagent.RunResult{}, fmt.Errorf("缺少发起人身份，无法校验工具权限")
 	}
 	ctx = core.WithEvent(ctx, ev)
+	id, sessionMode := s.usageScope(ctx)
+	ctx = WithSessionMode(core.WithUsageSession(ctx, id), sessionMode)
 	ctx = context.WithValue(ctx, groupAIGuardKey{}, ev.IsGroup())
 	ctx = context.WithValue(ctx, subagentDepthKey{}, req.Depth)
 

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"gobot/core"
 	"os"
 	"path"
 	"strings"
@@ -19,6 +20,7 @@ var errDuplicate = fmt.Errorf("重复的对话片段")
 
 // Process 是自动与人工共用的蒸馏主体。水位、跳过、重试、写文件都在这里。
 func (s *Service) Process(ctx context.Context, req Request) (*Result, error) {
+	ctx = core.WithUsageSession(ctx, req.SessionID)
 	res := &Result{}
 	key := fmt.Sprintf("%s#%d", req.Scope.Key(), req.SessionID)
 	lock := s.sessionLock(key)

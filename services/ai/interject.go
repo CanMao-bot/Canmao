@@ -495,6 +495,12 @@ func parseInterjectionDraft(text string) (interjectionDraft, error) {
 }
 
 func (s *Service) draftInterjection(ctx context.Context, groupID string) (interjectionDraft, error) {
+	ctx = WithSessionMode(ctx, s.groupMode(groupID))
+	if ses, err := s.session.Lookup("group", groupID, ""); err != nil {
+		return interjectionDraft{}, err
+	} else if ses != nil {
+		ctx = core.WithUsageSession(ctx, ses.ID)
+	}
 	recent := s.recentGroupContext(groupID, 15)
 	if len(recent) == 0 {
 		return interjectionDraft{Mode: "silent"}, nil

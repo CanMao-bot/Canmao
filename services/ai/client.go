@@ -161,6 +161,8 @@ type Client struct {
 	http         *http.Client
 	clientMu     sync.Mutex
 	proxyClients map[string]*http.Client
+	usage        *usageRecorder
+	usageScope   func(context.Context) (int64, string)
 }
 
 func NewClient(cfg *core.AIConfig) *Client {
@@ -193,15 +195,26 @@ type ctxModelKey struct{}
 type requestEndpoint struct {
 	BaseURL, APIKey, Model, Proxy string
 	Window                        int
+	Provider                      string
 }
 type endpointKey struct{}
 
 func (c *Client) pin(ctx context.Context, window int) context.Context {
-	base, key, model, proxy := c.endpoint()
+	endpoint := c.usageEndpoint(window)
 	if over := modelFromCtx(ctx); over != "" {
-		model = over
+		endpoint.Model = over
 	}
-	return context.WithValue(ctx, endpointKey{}, requestEndpoint{base, key, model, proxy, window})
+	return context.WithValue(ctx, endpointKey{}, endpoint)
+}
+
+func (c *Client) usageEndpoint(window int) requestEndpoint {
+	if r, ok := c.source.(*ModelRegistry); ok {
+		if p, err := r.CurrentProvider(); err == nil {
+			return requestEndpoint{p.BaseURL, p.APIKey, p.Model, p.Proxy, window, p.Name}
+		}
+	}
+	base, key, model, proxy := c.endpoint()
+	return requestEndpoint{base, key, model, proxy, window, "config"}
 }
 
 // WithModelOverride 在 context 中指定本次请求使用的模型(按用户组)
@@ -243,20 +256,40 @@ func thinkingDisabledFromCtx(ctx context.Context) bool {
 }
 
 // Complete 返回模型完整回复消息(可能含 ToolCalls)
-func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool) (*Message, error) {
+func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool) (_ *Message, resultErr error) {
 	// Retries share the original request deadline instead of doubling the timeout.
 	if c.cfg.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(c.cfg.Timeout)*time.Second)
 		defer cancel()
 	}
-	baseURL, apiKey, model, proxy := c.endpoint()
+	selected := c.usageEndpoint(0)
 	if endpoint, ok := ctx.Value(endpointKey{}).(requestEndpoint); ok {
-		baseURL, apiKey, model, proxy = endpoint.BaseURL, endpoint.APIKey, endpoint.Model, endpoint.Proxy
+		selected = endpoint
 	}
+	baseURL, apiKey, model, proxy := selected.BaseURL, selected.APIKey, selected.Model, selected.Proxy
 	if m := modelFromCtx(ctx); m != "" {
 		model = m
 	}
+	event := usageEvent(ctx, c, selected.Provider, model)
+	attempted := false
+	defer func() {
+		if !attempted {
+			return
+		}
+		event.Failed, event.ErrorClass = resultErr != nil, usageErrorClass(resultErr)
+		c.usage.submit(event)
+	}()
+	ctx = context.WithValue(ctx, usageRetryKey{}, func(err error) {
+		if err == nil {
+			attempted = true
+			return
+		}
+		retry := event
+		retry.Failed, retry.ErrorClass = true, usageErrorClass(err)
+		c.usage.submit(retry)
+		attempted = false
+	})
 	req := struct {
 		Model           string        `json:"model"`
 		ReasoningEffort string        `json:"reasoning_effort,omitempty"`
@@ -300,6 +333,7 @@ func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool)
 	}
 
 	var result struct {
+		Usage   json.RawMessage `json:"usage"`
 		Choices []struct {
 			Message Message `json:"message"`
 		} `json:"choices"`
@@ -307,6 +341,7 @@ func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool)
 	if err := json.Unmarshal(respBody, &result); err != nil {
 		return nil, fmt.Errorf("解析 LLM 响应: %w", err)
 	}
+	event.ModelTokens = normalizeUsage(result.Usage)
 	if len(result.Choices) == 0 {
 		return nil, fmt.Errorf("LLM 无响应")
 	}

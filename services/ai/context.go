@@ -124,6 +124,7 @@ func (s *Service) maybeAutoCompact(ctx context.Context, ses *session.Session) er
 
 // Compact 手动/自动压缩: 用 LLM 把旧消息总结进 summary, 只保留最近消息
 func (s *Service) Compact(ctx context.Context, ses *session.Session) error {
+	ctx = WithSessionMode(core.WithUsageSession(ctx, ses.ID), s.modeForSession(ses))
 	keep := s.keepRecentMessages()
 	if keep <= 0 {
 		keep = 1

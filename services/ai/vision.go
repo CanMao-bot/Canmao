@@ -49,10 +49,11 @@ func (s *Service) describeImages(ctx context.Context, imageDataURLs []string) st
 		return ""
 	}
 	// 获取当前 provider 的 base_url/api_key
-	baseURL, apiKey, _, proxy := s.client.endpoint()
+	selected := s.client.usageEndpoint(0)
 	if endpoint, ok := ctx.Value(endpointKey{}).(requestEndpoint); ok {
-		baseURL, apiKey, proxy = endpoint.BaseURL, endpoint.APIKey, endpoint.Proxy
+		selected = endpoint
 	}
+	baseURL, apiKey, proxy := selected.BaseURL, selected.APIKey, selected.Proxy
 	if baseURL == "" {
 		log.Printf("[ai] 识图失败: 无 provider 配置")
 		return ""
@@ -64,6 +65,7 @@ func (s *Service) describeImages(ctx context.Context, imageDataURLs []string) st
 	visionCfg.APIKey = apiKey
 
 	vc := NewClient(&visionCfg)
+	vc.usage, vc.usageScope = s.client.usage, s.client.usageScope
 	parts := []ContentPart{{Type: "text", Text: "请用简洁中文描述这张图片的主要内容。"}}
 	for _, u := range imageDataURLs {
 		parts = append(parts, ContentPart{Type: "image_url", ImageURL: &ImageURLPart{URL: u}})
@@ -73,7 +75,7 @@ func (s *Service) describeImages(ctx context.Context, imageDataURLs []string) st
 	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	cctx = WithModelOverride(cctx, visionCfg.Model)
-	cctx = context.WithValue(cctx, endpointKey{}, requestEndpoint{baseURL, apiKey, visionCfg.Model, proxy, s.models.ContextWindowFor(visionCfg.Model)})
+	cctx = context.WithValue(cctx, endpointKey{}, requestEndpoint{baseURL, apiKey, visionCfg.Model, proxy, s.models.ContextWindowFor(visionCfg.Model), selected.Provider})
 	resp, err := vc.Complete(cctx, []Message{msg}, nil)
 	if err != nil {
 		log.Printf("[ai] 识图转述失败: %v", err)
