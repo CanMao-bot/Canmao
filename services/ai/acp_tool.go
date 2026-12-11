@@ -29,11 +29,15 @@ func (s *Service) SetACPClient(c *acp.Client) {
 			}
 			cwd, _ := args["cwd"].(string)
 			if s.workspaces != nil && (cwd == "" || !filepath.IsAbs(cwd)) {
-				dir, err := s.workspaces.Directory(ctx)
-				if err != nil {
-					return "", err
+				base := WorkDirFromContext(ctx)
+				if base == "" {
+					dir, err := s.workspaces.Directory(ctx)
+					if err != nil {
+						return "", err
+					}
+					base = dir
 				}
-				cwd = filepath.Join(dir, cwd)
+				cwd = filepath.Join(base, cwd)
 			}
 			if cwd == "" {
 				cwd = s.cfg.ACP.Cwd

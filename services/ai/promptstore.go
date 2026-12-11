@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,17 @@ import (
 const (
 	PromptMemoryFragment   = "fragments/memory"
 	PromptSubagentFragment = "fragments/subagent"
+
+	// PromptSubagent 是子代理的默认提示词预设（<prompt_dir>/subagent.md）。
+	// 它刻意没有内置兜底：主人定过“提示词不许写死”，文件缺失时子代理必须
+	// 明确报错，不能静默使用一份写死的副本。
+	PromptSubagent = "subagent"
+
+	// PromptPlanFragment / PromptGoalFragment 是任务模式的补充说明（可选片段）。
+	// plan 的“拒绝副作用”由执行器强制，提示词只负责解释原因；片段缺失只影响
+	// 说明质量，不影响安全边界。
+	PromptPlanFragment = "fragments/task-plan"
+	PromptGoalFragment = "fragments/task-goal"
 )
 
 // promptFallbacks 是文件缺失或为空时使用的内置提示词。
@@ -58,6 +70,8 @@ func promptFallbacks() map[string]string {
 - 输出渲染：优先纯文本；需要强调时最多用粗体和短横线列表；不要用表格、代码块或标题。`,
 		PromptMemoryFragment:   "",
 		PromptSubagentFragment: "",
+		PromptPlanFragment:     "",
+		PromptGoalFragment:     "",
 	}
 }
 
@@ -114,6 +128,29 @@ func (p *PromptStore) Text(name string) string {
 	return p.fallback[name]
 }
 
+// FileText 只返回“确实从文件读到”的内容。ok=false 表示文件缺失/为空/未加载，
+// 调用方必须显式处理，不能拿兜底文案顶上。
+func (p *PromptStore) FileText(name string) (string, bool) {
+	if p == nil {
+		return "", false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	text, ok := p.texts[name]
+	if !ok || strings.TrimSpace(text) == "" {
+		return "", false
+	}
+	return text, true
+}
+
+// Path 返回某个提示词键对应的绝对/相对文件路径（用于报错信息）。
+func (p *PromptStore) Path(name string) string {
+	if p == nil {
+		return name + ".md"
+	}
+	return p.path(name)
+}
+
 // Close 停止热加载。可重复调用。
 func (p *PromptStore) Close() {
 	if p == nil {
@@ -136,12 +173,27 @@ func (p *PromptStore) path(name string) string {
 
 // reload 读取全部已知文件后一次性替换整表，保证并发读一致。
 func (p *PromptStore) reload() {
-	next := make(map[string]string, len(p.fallback))
-	for name, fallback := range p.fallback {
+	names := make([]string, 0, len(p.fallback)+1)
+	seen := map[string]bool{}
+	for name := range p.fallback {
+		names = append(names, name)
+		seen[name] = true
+	}
+	// subagent 预设不参与兜底，但必须被加载（缺失时要能报错）。
+	if !seen[PromptSubagent] {
+		names = append(names, PromptSubagent)
+	}
+	sort.Strings(names)
+
+	next := make(map[string]string, len(names))
+	for _, name := range names {
+		fallback := p.fallback[name]
 		text, err := readPromptFile(p.path(name))
 		if err != nil {
 			if os.IsNotExist(err) {
-				if !isOptionalPrompt(name) {
+				if name == PromptSubagent {
+					log.Printf("[prompt] WARN 子代理预设 %s 缺失 (%s)；调用子代理会明确报错，不回退到内置副本", name, p.path(name))
+				} else if !isOptionalPrompt(name) {
 					log.Printf("[prompt] WARN 读取 %s 失败: %v；使用内置兜底提示词", name, err)
 				}
 				next[name] = fallback
@@ -160,7 +212,9 @@ func (p *PromptStore) reload() {
 			continue
 		}
 		if text == "" {
-			if !isOptionalPrompt(name) {
+			if name == PromptSubagent {
+				log.Printf("[prompt] WARN 子代理预设 %s 为空 (%s)；调用子代理会明确报错", name, p.path(name))
+			} else if !isOptionalPrompt(name) {
 				log.Printf("[prompt] WARN %s 为空；使用内置兜底提示词", name)
 			}
 			next[name] = fallback

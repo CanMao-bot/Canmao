@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -50,10 +51,20 @@ func hasTool(tools []Tool, name string) bool {
 	return false
 }
 
+// useRepoPrompts 让走真实 runner 的子代理测试使用仓库 prompts/ 目录。
+// B18 起子代理提示词必须来自文件；测试不能再依赖进程 cwd 下的兜底。
+func useRepoPrompts(t *testing.T, s *Service) {
+	t.Helper()
+	store := NewPromptStore(filepath.Join("..", "..", "prompts"), promptFallbacks(), time.Hour)
+	t.Cleanup(store.Close)
+	s.prompts = store
+}
+
 // 硬线 1：background=true 时 spawn 立刻返回；子代理跑模型时主会话的模型调用
 // 不被占用（不存在共享调用槽）。
 func TestBackgroundSpawnReturnsImmediatelyAndMainModelCallIsNotBlocked(t *testing.T) {
 	s := securityFixture(t)
+	useRepoPrompts(t, s)
 	startServiceSubagents(t, s)
 
 	childSeen := make(chan struct{}, 1)
@@ -126,6 +137,7 @@ func TestBackgroundSpawnReturnsImmediatelyAndMainModelCallIsNotBlocked(t *testin
 // 硬线 2：子代理的模型请求只有 system + user 两条，不含主会话历史。
 func TestSubagentContextExcludesMainSessionHistory(t *testing.T) {
 	s := securityFixture(t)
+	useRepoPrompts(t, s)
 	startServiceSubagents(t, s)
 
 	// 主会话里塞 20 条带标记的历史消息。
@@ -199,7 +211,7 @@ func TestSubagentToolWhitelist(t *testing.T) {
 	s.AddTool(NewTool("run_command", "test", map[string]*ToolParam{"command": {Type: "string"}}, []string{"command"},
 		func(context.Context, map[string]interface{}) (string, error) { return "ran", nil }))
 
-	tools := s.subagentToolSet()
+	tools := s.subagentToolSet(subagent.TaskModeNormal)
 	for _, name := range []string{"qq_send_message", "send_group_message", "send_multiple_messages",
 		"group_ban", "group_kick", "group_set_card", "group_set_name", "schedule_task",
 		"ask_user", "qq_call_api", "opencode_task", "spawn_subagent"} {

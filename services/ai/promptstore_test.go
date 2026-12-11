@@ -31,6 +31,41 @@ func writePromptFile(t *testing.T, path, text string) {
 	}
 }
 
+// B18: subagent 预设不参与兜底。FileText 必须只承认“真的从文件读到”，
+// 缺失/为空返回 ok=false，调用方据此明确报错。
+func TestPromptStoreFileTextNeverFallsBack(t *testing.T) {
+	dir := t.TempDir()
+	writePromptFile(t, filepath.Join(dir, "subagent.md"), "SUBAGENT-FILE-MARKER")
+	store := NewPromptStore(dir, promptFallbacks(), time.Hour)
+	defer store.Close()
+	if text, ok := store.FileText(PromptSubagent); !ok || text != "SUBAGENT-FILE-MARKER" {
+		t.Fatalf("文件内容未读到: %q ok=%v", text, ok)
+	}
+
+	missing := NewPromptStore(t.TempDir(), promptFallbacks(), time.Hour)
+	defer missing.Close()
+	if text, ok := missing.FileText(PromptSubagent); ok {
+		t.Fatalf("文件缺失时不得回退/返回内容: %q", text)
+	}
+}
+
+// 仓库必须随包提供子代理预设；缺了会让所有子代理任务在运行期明确报错。
+func TestShippedSubagentPromptExists(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "prompts", "subagent.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	if strings.TrimSpace(text) == "" {
+		t.Fatal("prompts/subagent.md 为空")
+	}
+	for _, want := range []string{"子代理", "工作区"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("subagent.md 缺少 %q", want)
+		}
+	}
+}
+
 func TestPromptStoreFallsBackWhenFileMissing(t *testing.T) {
 	var buf bytes.Buffer
 	old := log.Writer()
@@ -242,7 +277,7 @@ func TestPromptToolNamesAreRegistered(t *testing.T) {
 	notTools := map[string]bool{"codex_prompt": true, "command_review": true}
 	singleWordTools := []string{"browser", "remember"}
 
-	for _, name := range []string{"work.md", "code.md", "fragments/memory.md", "fragments/subagent.md"} {
+	for _, name := range []string{"work.md", "code.md", "subagent.md", "fragments/memory.md", "fragments/subagent.md"} {
 		data, err := os.ReadFile(filepath.Join("..", "..", "prompts", filepath.FromSlash(name)))
 		if err != nil {
 			t.Fatal(err)

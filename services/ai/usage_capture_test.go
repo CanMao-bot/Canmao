@@ -206,6 +206,7 @@ func TestUsageRetriesAreSeparateAttempts(t *testing.T) {
 
 func TestUsageVisionAndSubagentShareRecorder(t *testing.T) {
 	s := securityFixture(t)
+	useRepoPrompts(t, s)
 	s.cfg.Memory.VisionModel = "local-vision"
 	installTestModel(t, s, func(w http.ResponseWriter, r *http.Request) { completeText(w, "ok") })
 	ses, err := s.session.GetCurrent("private", "", "1", "")

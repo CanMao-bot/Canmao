@@ -231,6 +231,7 @@ func modelFromCtx(ctx context.Context) string {
 
 type ctxReasoningKey struct{}
 type ctxNoThinkingKey struct{}
+type ctxThinkingKey struct{}
 
 // WithReasoningEffort 覆盖本次请求的 reasoning_effort；空串表示明确不发送该
 // 字段（后台任务不应该继承主对话的高推理档）。
@@ -241,6 +242,17 @@ func WithReasoningEffort(ctx context.Context, effort string) context.Context {
 // WithoutThinking 显式关闭 thinking，供后台蒸馏等低成本请求使用。
 func WithoutThinking(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ctxNoThinkingKey{}, true)
+}
+
+// WithThinkingEnabled 显式开启 thinking。子代理 thinking=on 使用：
+// 与“继承”不同，它明确要求本次请求带上 enabled。
+func WithThinkingEnabled(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ctxThinkingKey{}, true)
+}
+
+func thinkingEnabledFromCtx(ctx context.Context) bool {
+	v, _ := ctx.Value(ctxThinkingKey{}).(bool)
+	return v
 }
 
 func reasoningEffortFromCtx(ctx context.Context, fallback string) string {
@@ -309,6 +321,10 @@ func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool)
 		Stream:          false,
 	}
 	thinking := c.cfg.ThinkingEnabled
+	if thinkingEnabledFromCtx(ctx) {
+		enabled := true
+		thinking = &enabled
+	}
 	if thinkingDisabledFromCtx(ctx) {
 		disabled := false
 		thinking = &disabled

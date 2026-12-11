@@ -108,6 +108,10 @@ type task struct {
 }
 
 func (t *task) snapshot() Task {
+	promptName := t.spec.Prompt.Preset
+	if promptName == "" {
+		promptName = t.spec.Prompt.File
+	}
 	return Task{
 		ID:         t.id,
 		Status:     t.status,
@@ -124,6 +128,16 @@ func (t *task) snapshot() Task {
 		StartedAt:  t.startedAt,
 		FinishedAt: t.finishedAt,
 		Delivery:   t.delivery,
+
+		TaskMode:      t.spec.TaskMode,
+		PromptKind:    t.spec.Prompt.Kind(),
+		PromptName:    promptName,
+		Model:         t.spec.Model,
+		Thinking:      t.spec.Thinking,
+		WorkDir:       t.spec.WorkDir,
+		Compact:       t.spec.Compact,
+		Verdict:       t.result.Verdict,
+		VerdictDetail: t.result.VerdictDetail,
 	}
 }
 
@@ -193,6 +207,34 @@ func (m *Manager) SetDeliverer(d Deliverer) {
 // MaxDepth 返回允许的嵌套深度。
 func (m *Manager) MaxDepth() int { return m.cfg.MaxDepth }
 
+// Limits 是运行期预算快照，供启动日志如实打印（不能写死字符串）。
+//
+// 嵌套关闭时，同时在跑的模型循环上限就是“每个作用域 MaxPerSession 个 ×
+// 作用域数”；打开一层嵌套后，每个在跑任务还能再起一个任务，所以真实上限
+// 翻倍。这里把前提一起写出来，避免日志只报一半。
+type Limits struct {
+	MaxPerSession  int
+	MaxBuildGlobal int
+	MaxDepth       int
+	DefaultTimeout time.Duration
+	QueueSize      int
+	GoalIterations int
+	GoalTokens     int
+}
+
+// Limits 返回当前生效的预算。
+func (m *Manager) Limits() Limits {
+	return Limits{
+		MaxPerSession:  m.cfg.MaxPerSession,
+		MaxBuildGlobal: m.cfg.MaxBuildGlobal,
+		MaxDepth:       m.cfg.MaxDepth,
+		DefaultTimeout: m.cfg.DefaultTimeout,
+		QueueSize:      m.cfg.QueueSize,
+		GoalIterations: GoalMaxIterations,
+		GoalTokens:     GoalDefaultTokens,
+	}
+}
+
 // Started 表示调度循环是否已启动。
 func (m *Manager) Started() bool {
 	m.mu.Lock()
@@ -254,16 +296,11 @@ func (m *Manager) beginStop() {
 // callerDepth 是调用方所在层级：主会话为 0，第一层子代理为 1。
 // 配置 MaxDepth=0 时，子代理（callerDepth>=1）再 spawn 会被 ErrDepthLimit 拒绝。
 func (m *Manager) Spawn(spec Spec, callerDepth int) (Task, error) {
-	spec.Task = trimSpace(spec.Task)
-	if spec.Task == "" {
-		return Task{}, ErrBadSpec
+	normalized, err := NormalizeSpec(spec)
+	if err != nil {
+		return Task{}, err
 	}
-	if spec.Mode == "" {
-		spec.Mode = ModeGeneral
-	}
-	if spec.Mode != ModeGeneral && spec.Mode != ModeBuild {
-		return Task{}, fmt.Errorf("未知的子代理模式: %s", spec.Mode)
-	}
+	spec = normalized
 	if spec.Timeout <= 0 {
 		spec.Timeout = m.cfg.DefaultTimeout
 	}
@@ -525,6 +562,15 @@ func (m *Manager) runTask(t *task) {
 		Scope:   t.spec.Scope,
 		ActorID: t.spec.ActorID,
 		Depth:   t.depth,
+
+		Prompt:   t.spec.Prompt,
+		Model:    t.spec.Model,
+		Thinking: t.spec.Thinking,
+		Compact:  t.spec.Compact,
+		WorkDir:  t.spec.WorkDir,
+		TaskMode: t.spec.TaskMode,
+		Goal:     t.spec.Goal,
+		Timeout:  t.timeout,
 	}
 	res, err := m.runner.Run(t.ctx, req)
 

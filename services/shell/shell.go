@@ -34,11 +34,16 @@ func NewShellToolWithWorkspace(workspaces *workspace.Store) ai.Tool {
 			}
 			workdir, _ := args["workdir"].(string)
 			if workspaces != nil && (workdir == "" || !filepath.IsAbs(workdir)) {
-				dir, err := workspaces.Directory(ctx)
-				if err != nil {
-					return "", err
+				// 子代理的 WorkDir 已在 AI 层校验过“在允许根内”，这里只当默认目录用。
+				base := ai.WorkDirFromContext(ctx)
+				if base == "" {
+					dir, err := workspaces.Directory(ctx)
+					if err != nil {
+						return "", err
+					}
+					base = dir
 				}
-				workdir = filepath.Join(dir, workdir)
+				workdir = filepath.Join(base, workdir)
 			}
 			timeout, _ := commandLimits(ctx)
 			if t, ok := args["timeout"].(float64); ok && t > 0 {
