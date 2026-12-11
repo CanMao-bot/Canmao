@@ -159,13 +159,17 @@ func (s *Service) handleModeCommand(bot *core.Bot, ev *core.Event, arg string) b
 		if ev.IsGroup() && s.modeLocked(ev.GroupID) {
 			locked = "\n本群已锁定模式(ai.mode_locked)，不能切换。"
 		}
-		bot.Reply(ev, fmt.Sprintf("当前模式: %s（%s）\n可用模式: work（工作模式）, code（代码模式）\n切换: /mode work 或 /mode code%s",
+		bot.Reply(ev, fmt.Sprintf("当前模式: %s（%s）\n可用模式: work（工作模式）\ncode 已移交子代理：代码任务请用 spawn_subagent，prompt 设为 code\n切换: /mode work%s",
 			current, modeLabel(current), locked))
 		return true
 	}
 	mode, ok := normalizeModeName(arg)
 	if !ok {
-		bot.Reply(ev, "未知模式: "+strings.TrimSpace(arg)+"\n可用: work / code")
+		bot.Reply(ev, "未知模式: "+strings.TrimSpace(arg)+"\n可用: work（code 已移交子代理）")
+		return true
+	}
+	if mode == ModeCode {
+		bot.Reply(ev, errCodeModeRetired.Error())
 		return true
 	}
 	old, err := s.applyMode(ev, ses, mode, "用户命令 /mode", "command")

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -127,7 +128,18 @@ func main() {
 	// 内部子代理：长任务挪出主 turn，主会话立即返回。调度循环挂进进程生命周期，
 	// 停机时取消在途任务并 drain 队列。
 	if bot.GoBackground(aiSvc.RunSubagents) {
-		log.Printf("[subagent] 内部子代理已启用 (同会话并发 2, 构建类全局 1, 默认超时 15m, 默认禁止嵌套)")
+		if limits, ok := aiSvc.SubagentLimits(); ok {
+			nested := "关闭"
+			if limits.MaxDepth > 0 {
+				nested = fmt.Sprintf("开启(最多 %d 层)", limits.MaxDepth)
+			}
+			// 如实打印生效值：并发/全局/深度/超时/token 预算都来自调度器配置，
+			// 不再写死一行可能与配置不符的字符串。
+			log.Printf("[subagent] 内部子代理已启用 (同会话并发 %d, 构建类全局 %d, 队列 %d, 默认超时 %s, 嵌套 %s, goal 轮次上限 %d, goal token 预算 %d)",
+				limits.MaxPerSession, limits.MaxBuildGlobal, limits.QueueSize, limits.DefaultTimeout, nested, limits.GoalIterations, limits.GoalTokens)
+		} else {
+			log.Printf("[subagent] 内部子代理调度器未初始化")
+		}
 	}
 	var workspaces *workspacestore.Store
 	if core.FeatureOn(cfg.Workspace.Enabled) {
