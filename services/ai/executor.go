@@ -9,6 +9,7 @@ import (
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"gobot/core"
+	"gobot/services/subagent"
 	"gobot/store/session"
 )
 
@@ -217,10 +218,16 @@ func (s *Service) executeTool(ctx context.Context, tc ToolCall) (result string) 
 	}
 	args, err := validateArguments(t, tc.Function.Arguments)
 	if err != nil {
-		return "工具参数无效: " + err.Error()
+		return toolArgErrorPrefix + err.Error()
+	}
+	// plan 模式是硬闸门：只读白名单之外的工具一律拒绝，不进入审批、
+	// 不执行回调。提示词只是说明，真正的边界在这里。
+	if subagentTaskModeFromContext(ctx) == subagent.TaskModePlan && !ToolHasNoSideEffects(t.Function.Name) {
+		status = "rejected"
+		return "规划模式(plan)只允许只读工具，已拒绝执行: " + t.Function.Name
 	}
 	if err = s.authorizeTool(ctx, t, args); err != nil {
-		return "无权执行工具: " + err.Error()
+		return toolNoPermissionPrefix + err.Error()
 	}
 	if run, ok := ctx.Value(runContextKey{}).(*session.Run); ok {
 		if tc.ID == "" {
@@ -291,11 +298,11 @@ func (s *Service) executeTool(ctx context.Context, tc ToolCall) (result string) 
 		}
 		res, err := s.approvals.Request(ctx, ev, approvalKey, args, risk)
 		if err != nil {
-			return "审批出错: " + err.Error()
+			return toolApprovalErrorPrefix + err.Error()
 		}
 		if !res.Approved {
 			status = "rejected"
-			return "操作被拒绝: " + res.Reason
+			return toolDeniedPrefix + res.Reason
 		}
 	}
 	if ownerExempt && risk > RiskLow {
@@ -306,7 +313,7 @@ func (s *Service) executeTool(ctx context.Context, tc ToolCall) (result string) 
 	}
 	if err = s.authorizeTool(ctx, t, args); err != nil {
 		status = "rejected"
-		return "操作已取消: " + err.Error()
+		return toolCanceledPrefix + err.Error()
 	}
 	if err = update("executing"); err != nil {
 		return "执行状态保存失败: " + err.Error()
@@ -327,9 +334,9 @@ func (s *Service) executeTool(ctx context.Context, tc ToolCall) (result string) 
 	toolErr = err
 	if err != nil {
 		if result != "" {
-			return "工具执行失败: " + err.Error() + "\n已返回的部分结果:\n" + result
+			return toolFailurePrefix + err.Error() + "\n已返回的部分结果:\n" + result
 		}
-		return "工具执行失败: " + err.Error()
+		return toolFailurePrefix + err.Error()
 	}
 	if toolCtx.Err() != nil {
 		toolErr = toolCtx.Err()

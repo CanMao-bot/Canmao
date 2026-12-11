@@ -132,7 +132,13 @@ func (d subagentDelivery) saveFallback(ctx context.Context, t subagent.Task) (st
 // 留在聊天里; 完整输出在 .md 里, 不靠截断正文冒充摘要。
 func subagentDeliverySummary(t subagent.Task) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "[后台子代理%s] %s", subagentStatusLabel(t.Status), t.ID)
+	fmt.Fprintf(&b, "[后台子代理%s] %s", subagentTaskLabel(t), t.ID)
+	if t.Verdict != subagent.GoalNotApplicable {
+		b.WriteString("\n验收: " + goalVerdictLabel(t.Verdict))
+		if t.VerdictDetail != "" {
+			b.WriteString(" — " + truncateRunes(t.VerdictDetail, 300))
+		}
+	}
 	switch {
 	case t.Status == subagent.StatusSucceeded && t.Summary != "":
 		b.WriteString("\n结论: " + truncateRunes(t.Summary, 500))
@@ -143,6 +149,20 @@ func subagentDeliverySummary(t subagent.Task) string {
 		b.WriteString("\n产出文件: " + strings.Join(t.Files, ", "))
 	}
 	return b.String()
+}
+
+// subagentTaskLabel 把“执行完成但目标未达成”与真正成功区分开，
+// 避免推送标题让人以为 goal 已经通过。
+func subagentTaskLabel(t subagent.Task) string {
+	if t.Status == subagent.StatusSucceeded {
+		switch t.Verdict {
+		case subagent.GoalFailed:
+			return "未达成"
+		case subagent.GoalUndetermined:
+			return "无法判定"
+		}
+	}
+	return subagentStatusLabel(t.Status)
 }
 
 func subagentStatusLabel(status subagent.Status) string {
@@ -159,9 +179,15 @@ func subagentStatusLabel(status subagent.Status) string {
 
 func formatSubagentDelivery(t subagent.Task, maxOutput int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "[后台子代理%s] %s", subagentStatusLabel(t.Status), t.ID)
+	fmt.Fprintf(&b, "[后台子代理%s] %s", subagentTaskLabel(t), t.ID)
 	if t.Task != "" {
 		b.WriteString("\n任务: " + truncateRunes(t.Task, 120))
+	}
+	if t.Verdict != subagent.GoalNotApplicable {
+		b.WriteString("\n验收: " + goalVerdictLabel(t.Verdict))
+		if t.VerdictDetail != "" {
+			b.WriteString(" — " + truncateRunes(t.VerdictDetail, 500))
+		}
 	}
 	if t.Status == subagent.StatusSucceeded {
 		if t.Summary != "" {
