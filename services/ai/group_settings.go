@@ -61,7 +61,7 @@ func (s *Service) handleGroupAICommand(bot *core.Bot, ev *core.Event, arg string
 	if len(f) > 0 {
 		cmd = f[0]
 	}
-	usage := "群 AI 独立设置（仅主人可修改）\n/ai on 开启本群 AI\n/ai off 关闭本群 AI\n/ai mention on|off 仅@触发\n/ai probability 0到1 普通消息回复概率\n/ai reset 恢复全局触发配置\n/ai settings 或 /ai status 查看设置"
+	usage := "群 AI 独立设置（群主/超管/主人可修改）\n/ai on 开启本群 AI\n/ai off 关闭本群 AI\n/ai mention on|off 仅@触发\n/ai probability 0到1 普通消息回复概率\n/ai reset 恢复全局触发配置\n/ai settings 或 /ai status 查看设置"
 	if cmd == "settings" || cmd == "status" {
 		g, err := s.groupAISettings(ev.GroupID)
 		if err != nil {
@@ -77,13 +77,14 @@ func (s *Service) handleGroupAICommand(bot *core.Bot, ev *core.Event, arg string
 		if s.HasDefaultModel() {
 			ready = "已配置"
 		}
-		bot.Reply(ev, fmt.Sprintf("本群 AI：%s（仅主人可开关）\n仅@触发：%v\n普通消息回复概率：%g\n模型：%s\n开启 bot 与群娱不会开启 AI。\n%s", state, mention, p, ready, usage))
+		bot.Reply(ev, fmt.Sprintf("本群 AI：%s（群主/超管/主人可开关）\n仅@触发：%v\n普通消息回复概率：%g\n模型：%s\n开启 bot 与群娱不会开启 AI。\n%s", state, mention, p, ready, usage))
 		return true
 	}
-	// Ignore caller flags, group roles, and message claims: only the actual sender counts.
-	if ev.UserID == "" || ev.UserID != bot.Cfg.Bot.MasterID {
+	// Ignore caller flags and message claims: only the actual sender's live
+	// identity counts. QQ group owners are promoted to super by authority.
+	if ev.UserID == "" || s.levelOf(bot, ev, bot.Cfg.Bot.MasterID == ev.UserID) < levelSuper {
 		if !core.FeatureOn(s.cfg.Features.SilentDeny) {
-			bot.Reply(ev, "仅主人可修改群 AI 设置")
+			bot.Reply(ev, "仅群主/超管/主人可修改群 AI 设置")
 		}
 		return true
 	}
@@ -106,7 +107,7 @@ func (s *Service) handleGroupAICommand(bot *core.Bot, ev *core.Event, arg string
 		}
 		v := true
 		patch.Enabled = &v
-		reply = "主人已开启本群 AI；使用 /ai settings 查看触发设置"
+		reply = "已开启本群 AI；使用 /ai settings 查看触发设置"
 	case "off", "关":
 		if len(f) != 1 {
 			bot.Reply(ev, usage)
@@ -114,7 +115,7 @@ func (s *Service) handleGroupAICommand(bot *core.Bot, ev *core.Event, arg string
 		}
 		v := false
 		patch.Enabled = &v
-		reply = "主人已关闭本群 AI"
+		reply = "已关闭本群 AI"
 	case "mention":
 		if !value || (f[1] != "on" && f[1] != "off") {
 			bot.Reply(ev, usage)
@@ -144,7 +145,9 @@ func (s *Service) handleGroupAICommand(bot *core.Bot, ev *core.Event, arg string
 		bot.Reply(ev, usage)
 		return true
 	}
-	if err := s.perm.ConfigureGroupAI(ev.GroupID, ev.UserID, bot.Cfg.Bot.MasterID, patch); err != nil {
+	// 审计记录真实操作者; enabled_by 仍绑定配置中的主人, 保持原有
+	// "主人变更后旧授权自动失效" 的语义。
+	if err := s.perm.ConfigureGroupAIAs(ev.GroupID, ev.UserID, bot.Cfg.Bot.MasterID, patch); err != nil {
 		bot.Reply(ev, "保存群 AI 设置失败："+err.Error())
 		return true
 	}

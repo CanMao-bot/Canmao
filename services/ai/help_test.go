@@ -34,15 +34,26 @@ func TestRenderHelpLevels(t *testing.T) {
 		t.Fatal("成员帮助不应含管理员命令")
 	}
 
-	admin := svc.renderHelp(levelAdmin)
+	admin := svc.renderHelp(levelGroupAdmin)
 	if !strings.Contains(admin, "管理员命令") {
 		t.Fatal("管理员帮助应含管理员命令")
 	}
-	if strings.Contains(admin, "主人专属") {
-		t.Fatal("管理员帮助不应含主人专属")
+	if strings.Contains(admin, "主人专属") || strings.Contains(admin, "群主/超管命令") {
+		t.Fatal("QQ 群管理帮助不应含群主/超管或主人专属")
 	}
-	if strings.Contains(admin, "/ai on") || strings.Contains(admin, "/ai off") {
-		t.Fatal("管理员帮助不应提供主人专属群AI开关")
+	if strings.Contains(admin, "/ai on") || strings.Contains(admin, "/ai off") || strings.Contains(admin, "/models") {
+		t.Fatal("QQ 群管理帮助不应提供群主/超管能力")
+	}
+
+	super := svc.renderHelp(levelSuper)
+	if !strings.Contains(super, "群主/超管命令") {
+		t.Fatal("群主/超管帮助缺少对应分档")
+	}
+	if !strings.Contains(super, "/models") || !strings.Contains(super, "/ai on") || !strings.Contains(super, "/ai settings") || !strings.Contains(super, "/sched") {
+		t.Fatal("群主/超管帮助缺少已开放能力")
+	}
+	if strings.Contains(super, "主人专属") || strings.Contains(super, "/provider") {
+		t.Fatal("群主/超管帮助不应提供主人专属能力")
 	}
 
 	master := svc.renderHelp(levelMaster)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gobot/core"
+	"gobot/store/perm"
 	"gobot/store/provider"
 )
 
@@ -18,6 +19,7 @@ func (s *Service) handleCommands(ctx context.Context, bot *core.Bot, ev *core.Ev
 	cmd, arg := cmdOf(ev.Text())
 	// 群内无权限命令是否静默(关闭则回复"无权限"/"仅主人可..."提示)
 	silent := core.FeatureOn(s.cfg.Features.SilentDeny)
+	level := s.levelOf(bot, ev, isMaster)
 	if cmd == "/usage" {
 		return true, s.handleUsage(ctx, bot, ev, arg)
 	}
@@ -46,9 +48,9 @@ func (s *Service) handleCommands(ctx context.Context, bot *core.Bot, ev *core.Ev
 		case "/clear", "/清除":
 			return true, s.handleClearSession(bot, ev)
 		case "/models", "/模型":
-			return true, s.handleListModels(ctx, bot, ev, isMaster)
+			return true, s.handleListModels(ctx, bot, ev, level)
 		case "/model":
-			return true, s.handleSwitchModel(ctx, bot, ev, arg, isMaster)
+			return true, s.handleSwitchModel(ctx, bot, ev, arg, level)
 		case "/provider", "/providers", "/提供商":
 			return true, s.handleProvider(ctx, bot, ev, arg, isMaster)
 		case "/sched", "/定时":
@@ -105,20 +107,31 @@ func (s *Service) handleCommands(ctx context.Context, bot *core.Bot, ev *core.Ev
 	case "/clear", "/清除":
 		return true, s.handleClearSession(bot, ev)
 	case "/models", "/模型", "/model", "/provider", "/providers", "/提供商", "/grant", "/ban":
-		// 主人专属命令: 群内非主人默认静默, 不刷权限提示; 关闭静默时走 handler 内的"仅主人可..."提示
-		if !isMaster && silent {
-			return true, true
-		}
 		switch cmd {
 		case "/models", "/模型":
-			return true, s.handleListModels(ctx, bot, ev, isMaster)
+			if level < levelSuper {
+				return true, denyUnlessSilent(bot, ev, silent, "仅群主/超管可查看模型列表")
+			}
+			return true, s.handleListModels(ctx, bot, ev, level)
 		case "/model":
-			return true, s.handleSwitchModel(ctx, bot, ev, arg, isMaster)
+			if level < levelSuper {
+				return true, denyUnlessSilent(bot, ev, silent, "仅群主/超管可切换模型")
+			}
+			return true, s.handleSwitchModel(ctx, bot, ev, arg, level)
 		case "/provider", "/providers", "/提供商":
+			if !isMaster && !(s.cfg.Privilege.OwnerProviderAdmin && level >= levelSuper) {
+				return true, denyUnlessSilent(bot, ev, silent, "仅主人可管理提供商")
+			}
 			return true, s.handleProvider(ctx, bot, ev, arg, isMaster)
 		case "/grant":
+			if !isMaster {
+				return true, denyUnlessSilent(bot, ev, silent, "仅主人可授权")
+			}
 			return true, s.handleGrant(bot, ev, arg, isMaster)
 		case "/ban":
+			if !isMaster {
+				return true, denyUnlessSilent(bot, ev, silent, "仅主人可拉黑")
+			}
 			return true, s.handleBan(bot, ev, arg, isMaster)
 		}
 	case "/allow":
@@ -127,6 +140,14 @@ func (s *Service) handleCommands(ctx context.Context, bot *core.Bot, ev *core.Ev
 		return true, s.handleAllowRevoke(bot, ev, arg, isMaster)
 	}
 	return false, false
+}
+
+// denyUnlessSilent 群内无权限命令默认静默; 关闭静默时给出明确原因。
+func denyUnlessSilent(bot *core.Bot, ev *core.Event, silent bool, msg string) bool {
+	if !silent {
+		bot.Reply(ev, msg)
+	}
+	return true
 }
 
 // cmdOf 提取命令首个 token 和剩余参数
@@ -331,9 +352,9 @@ func (s *Service) handleCompact(ctx context.Context, bot *core.Bot, ev *core.Eve
 
 // ---- 模型/提供商管理命令 ----
 
-func (s *Service) handleListModels(ctx context.Context, bot *core.Bot, ev *core.Event, isMaster bool) bool {
-	if !isMaster {
-		bot.Reply(ev, "仅主人可查看模型列表")
+func (s *Service) handleListModels(ctx context.Context, bot *core.Bot, ev *core.Event, level userLevel) bool {
+	if level < levelSuper {
+		bot.Reply(ev, "仅群主/超管可查看模型列表")
 		return true
 	}
 	bot.Reply(ev, "🔄 正在获取模型列表...")
@@ -347,16 +368,16 @@ func (s *Service) handleListModels(ctx context.Context, bot *core.Bot, ev *core.
 	return true
 }
 
-func (s *Service) handleSwitchModel(ctx context.Context, bot *core.Bot, ev *core.Event, arg string, isMaster bool) bool {
-	if !isMaster {
-		bot.Reply(ev, "仅主人可切换模型")
+func (s *Service) handleSwitchModel(ctx context.Context, bot *core.Bot, ev *core.Event, arg string, level userLevel) bool {
+	if level < levelSuper {
+		bot.Reply(ev, "仅群主/超管可切换模型")
 		return true
 	}
 	sub, subArg := cmdOf(arg)
 
 	// /model list — 列出可用模型
 	if sub == "list" || sub == "ls" {
-		return s.handleListModels(ctx, bot, ev, true)
+		return s.handleListModels(ctx, bot, ev, level)
 	}
 	// /model group <组> <模型ID> — 为用户组设置默认模型
 	if sub == "group" || sub == "g" {
@@ -364,7 +385,7 @@ func (s *Service) handleSwitchModel(ctx context.Context, bot *core.Bot, ev *core
 			bot.Reply(ev, s.models.GroupModelsRender())
 			return true
 		}
-		return s.handleSetGroupModel(ctx, bot, ev, subArg, isMaster)
+		return s.handleSetGroupModel(ctx, bot, ev, subArg)
 	}
 	// /model groups — 查看各组模型配置
 	if sub == "groups" {
@@ -410,7 +431,7 @@ func (s *Service) handleSwitchModel(ctx context.Context, bot *core.Bot, ev *core
 }
 
 // handleSetGroupModel 为用户组设置默认模型: /model group <master|admin|member> <模型ID>
-func (s *Service) handleSetGroupModel(ctx context.Context, bot *core.Bot, ev *core.Event, arg string, isMaster bool) bool {
+func (s *Service) handleSetGroupModel(ctx context.Context, bot *core.Bot, ev *core.Event, arg string) bool {
 	fields := strings.Fields(arg)
 	if len(fields) < 2 {
 		bot.Reply(ev, "用法: /model group <主人|管理员|成员> <模型ID>")
@@ -455,7 +476,7 @@ func (s *Service) handleSetGroupModel(ctx context.Context, bot *core.Bot, ev *co
 
 // handleProvider 统一处理 /provider 子命令: add/remove/use/空
 func (s *Service) handleProvider(ctx context.Context, bot *core.Bot, ev *core.Event, arg string, isMaster bool) bool {
-	if !isMaster {
+	if !isMaster && !(s.cfg.Privilege.OwnerProviderAdmin && s.levelOf(bot, ev, false) >= levelSuper) {
 		bot.Reply(ev, "仅主人可管理提供商")
 		return true
 	}
@@ -661,7 +682,7 @@ func (s *Service) handleGrant(bot *core.Bot, ev *core.Event, arg string, isMaste
 	}
 	uid := parts[0]
 	role := strings.ToLower(parts[1])
-	if role != "admin" && role != "member" {
+	if role != perm.RoleAdmin && role != perm.RoleMember {
 		bot.Reply(ev, "角色只能是 admin 或 member")
 		return true
 	}

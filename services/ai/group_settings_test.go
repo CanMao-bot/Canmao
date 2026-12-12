@@ -21,30 +21,39 @@ func groupPolicyFixture(t *testing.T) *Service {
 	installTestModel(t, s, func(w http.ResponseWriter, r *http.Request) { completeText(w, "ok") })
 	return s
 }
-func TestOnlyRealOwnerMayChangeGroupAI(t *testing.T) {
+func TestGroupAIAuthorityFollowsUnifiedLevel(t *testing.T) {
 	s := groupPolicyFixture(t)
+	base := s.bot.Sender.(*securitySender)
+	rs := newRoleSender(base)
+	s.bot.SetSender(rs)
+	defer s.bot.SetSender(base)
+	// QQ 群主 "7" 实时身份; 后台群管理 "3" 只有 30 档; "4" 是普通成员。
+	rs.setRole("10", "7", "owner")
 	if err := s.perm.SetGroupRole("10", "3", perm.RoleAdmin); err != nil {
 		t.Fatal(err)
 	}
-	for _, uid := range []string{"2", "3", "4"} {
+	for _, uid := range []string{"3", "4"} {
 		for _, cmd := range []string{"/ai on", "/ai mention on", "/ai probability 1", "/ai reset"} {
 			ev := securityEvent(uid, "10", cmd)
-			s.handleCommands(core.WithEvent(context.Background(), ev), s.bot, ev, true)
+			s.handleCommands(core.WithEvent(context.Background(), ev), s.bot, ev, false)
 			g, _ := s.perm.GroupAI("10")
 			if g.Enabled || g.MentionOnly != nil || g.ReplyProbability != nil {
 				t.Fatalf("user %s elevated using %s: %+v", uid, cmd, g)
 			}
 		}
 	}
-	ev := securityEvent("1", "10", "/ai on")
-	s.HandleControl(context.Background(), s.bot, ev)
-	if !s.groupAIEnabled("10") {
-		t.Fatal("owner enable failed")
+	// 主人 / bot.admin_ids / QQ 群主都能开关本群 AI, 结果一致。
+	for _, uid := range []string{"1", "2", "7"} {
+		s.HandleControl(context.Background(), s.bot, securityEvent(uid, "10", "/ai on"))
+		if !s.groupAIEnabled("10") {
+			t.Fatalf("user %s enable failed", uid)
+		}
+		s.HandleControl(context.Background(), s.bot, securityEvent(uid, "10", "/ai off"))
+		if s.groupAIEnabled("10") {
+			t.Fatalf("user %s disable failed", uid)
+		}
 	}
-	s.HandleControl(context.Background(), s.bot, securityEvent("2", "10", "/ai off"))
-	if !s.groupAIEnabled("10") {
-		t.Fatal("config admin disabled owner AI")
-	}
+	s.HandleControl(context.Background(), s.bot, securityEvent("1", "10", "/ai on"))
 	s.HandleControl(context.Background(), s.bot, securityEvent("1", "", "/ai off"))
 	if !s.groupAIEnabled("10") {
 		t.Fatal("private command modified group")

@@ -163,6 +163,16 @@ func (s *Service) Name() string { return "plugin" }
 // pluginReloadCmdRe 匹配 /plugin reload 管理命令
 var pluginReloadCmdRe = regexp.MustCompile(`^/plugin\s+reload\s*$`)
 
+// isGroupManager 群主/超管(含配置管理员与 perm 授权)可在群内重载插件。
+// 群主身份实时查询, 不是永久的进程内授权。
+func (s *Service) isGroupManager(ev *core.Event) bool {
+	if ev == nil || !ev.IsGroup() {
+		return false
+	}
+	level, _ := authority.LevelOf(s.bot, s.permS, ev, false)
+	return level >= authority.LevelSuper
+}
+
 // isManager 主人或全局管理员
 func (s *Service) isManager(uid string) bool {
 	if s.bot == nil || s.bot.Cfg == nil {
@@ -185,8 +195,8 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 	}
 	// 插件热加载命令(主人/管理员), 在插件事件分发前拦截
 	if pluginReloadCmdRe.MatchString(strings.TrimSpace(ev.Text())) {
-		if !s.isManager(ev.UserID) {
-			bot.Reply(ev, "仅主人/管理员可重载插件")
+		if !s.isManager(ev.UserID) && !s.isGroupManager(ev) {
+			bot.Reply(ev, "仅主人/群主/超管可重载插件")
 			return true
 		}
 		msg, err := s.ReloadFrom()

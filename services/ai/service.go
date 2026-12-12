@@ -488,7 +488,7 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 	if ev.IsGroup() && !s.perm.BotEnabled(ev.GroupID) {
 		// 管理命令仍可用(主人/管理员可重新启用)
 		cmd, _ := cmdOf(ev.Text())
-		if isMaster || isAdmin(bot, ev.UserID) {
+		if s.levelOf(bot, ev, isMaster) >= levelGroupAdmin {
 			switch cmd {
 			case "/bot", "/ai", "/help", "/ai status":
 				// 允许管理命令

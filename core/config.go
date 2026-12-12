@@ -33,6 +33,17 @@ type Config struct {
 	Community CommunityConfig `yaml:"community"`
 	Workspace WorkspaceConfig `yaml:"workspace"`
 	Progress  ProgressConfig  `yaml:"progress"`
+	Privilege PrivilegeConfig `yaml:"privilege"`
+}
+
+// PrivilegeConfig 保留四项主人专属安全能力的显式开关。
+// 全部默认 false: 群主/超管与主人同权, 但不自动获得凭据管理、免审批、
+// 工作区外文件访问和极危审批权。只有主人明确改配置才会放开。
+type PrivilegeConfig struct {
+	OwnerProviderAdmin    bool `yaml:"owner_provider_admin"`    // /provider 增删改 API 密钥/端点
+	OwnerExemptApproval   bool `yaml:"owner_exempt_approval"`   // 工具免人工审批
+	OwnerFileAccess       bool `yaml:"owner_file_access"`       // 工作区外全盘文件访问
+	OwnerCriticalApproval bool `yaml:"owner_critical_approval"` // RiskCritical 操作批准权
 }
 
 // ProgressConfig 控制长任务执行过程中的“正在干什么”播报。

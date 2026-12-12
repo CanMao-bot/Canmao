@@ -12,6 +12,7 @@ import (
 	_ "time/tzdata"
 
 	"gobot/core"
+	"gobot/services/authority"
 	data "gobot/store/community"
 	"gobot/store/perm"
 )
@@ -56,37 +57,38 @@ func (s *Service) configuredAdmin(uid string) bool {
 // QQ roles are fetched fresh for authority checks; API failure cannot grant a role.
 func (s *Service) level(gid, uid string) int {
 	if s.master(uid) {
-		return 60
+		return authority.LevelMaster
 	}
-	level := 0
+	level := authority.LevelMember
 	if s.configuredAdmin(uid) {
-		level = 50
+		level = authority.LevelSuper
 	}
-	if v, err := s.store.Role("", uid); err == nil && v == 50 {
-		level = 50
+	if v, err := s.store.Role("", uid); err == nil && v == authority.LevelSuper {
+		level = authority.LevelSuper
 	}
 	if r, err := s.perm.GetUserRole(uid); err == nil && (r == perm.RoleOwner || r == perm.RoleAdmin) {
-		level = 50
+		level = authority.LevelSuper
 	}
 	if gid == "" {
 		return level
 	}
-	if v, err := s.store.Role(gid, uid); err == nil && v == 30 && level < 30 {
-		level = 30
+	if v, err := s.store.Role(gid, uid); err == nil && v == authority.LevelBackend && level < authority.LevelBackend {
+		level = authority.LevelBackend
 	}
-	if r, err := s.perm.GetGroupRole(gid, uid); err == nil && r == perm.RoleAdmin && level < 30 {
-		level = 30
+	if r, err := s.perm.GetGroupRole(gid, uid); err == nil && r == perm.RoleAdmin && level < authority.LevelBackend {
+		level = authority.LevelBackend
 	}
 	if c, ok := s.bot.Sender.(core.GroupAdminClient); ok {
 		if info, err := c.GetGroupMemberInfo(gid, uid); err == nil {
-			switch info["role"] {
-			case "owner":
-				if level < 40 {
-					level = 40
+			role, _ := info["role"].(string)
+			switch authority.RoleLevel(role) {
+			case authority.LevelOwner:
+				if level < authority.LevelOwner {
+					level = authority.LevelOwner
 				}
-			case "admin":
-				if level < 20 {
-					level = 20
+			case authority.LevelGroupAdmin:
+				if level < authority.LevelGroupAdmin {
+					level = authority.LevelGroupAdmin
 				}
 			}
 		}

@@ -635,7 +635,7 @@ func (s *Service) subagentCallerPrivileged(ctx context.Context) bool {
 	if ev == nil || ev.UserID == "" || s.bot == nil {
 		return false
 	}
-	return s.bot.Cfg.Bot.MasterID == ev.UserID || isAdmin(s.bot, ev.UserID)
+	return s.levelOf(s.bot, ev, s.bot.Cfg.Bot.MasterID == ev.UserID) >= levelSuper
 }
 
 func (s *Service) applySubagentOverrides(ctx context.Context, req subagent.RunRequest, privileged bool) (context.Context, error) {

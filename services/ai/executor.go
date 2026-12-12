@@ -162,7 +162,7 @@ func (s *Service) authorizeTool(ctx context.Context, t Tool, args map[string]int
 	if ev == nil || ev.UserID == "" {
 		return errNoEvent
 	}
-	privileged := s.bot.Cfg.Bot.MasterID == ev.UserID || isAdmin(s.bot, ev.UserID)
+	privileged := s.levelOf(s.bot, ev, s.bot.Cfg.Bot.MasterID == ev.UserID) >= levelSuper
 	if gid := strArg(args, "group_id"); gid != "" && (!ev.IsGroup() || gid != ev.GroupID) && !privileged {
 		return errNoPermission("不能跨会话访问其他群")
 	}
@@ -257,6 +257,10 @@ func (s *Service) executeTool(ctx context.Context, tc ToolCall) (result string) 
 	// Only the transport-authenticated requester can receive the owner exemption.
 	// Keep validation, authorization, run records, and duplicate protection above.
 	ownerExempt := ev != nil && ev.UserID != "" && s.bot.Cfg.Bot.MasterID == ev.UserID
+	if !ownerExempt && ev != nil && s.cfg.Privilege.OwnerExemptApproval {
+		// 配置项默认 false; 打开后群主/超管与主人一样免人工审批。
+		ownerExempt = s.levelOf(s.bot, ev, false) >= levelSuper
+	}
 	risk, approvalKey := riskForToolCall(t, args)
 	if isQQOutputTool(t.Function.Name) {
 		target, _ := qqMessageTargetFor(ev, args) // Already validated by authorizeTool.

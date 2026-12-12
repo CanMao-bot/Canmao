@@ -33,12 +33,12 @@ func (s *Service) authorizeHistory(ctx context.Context, target qqHistoryScope) e
 	current := (ev.IsGroup() && target.GroupID == ev.GroupID && target.UserID == "") ||
 		(ev.IsPrivate() && target.GroupID == "" && target.UserID == ev.UserID)
 	if !current {
-		owner := s.cfg.Bot.MasterID == ev.UserID
+		level := s.levelOf(s.bot, ev, s.cfg.Bot.MasterID == ev.UserID)
 		if target.GroupID != "" {
-			if !owner && !isAdmin(s.bot, ev.UserID) {
-				return errNoPermission("仅主人/配置管理员可查询其他群的聊天记录")
+			if level < levelSuper {
+				return errNoPermission("仅群主/超管/主人可查询其他群的聊天记录")
 			}
-		} else if !owner || !ev.IsPrivate() {
+		} else if level < levelMaster || !ev.IsPrivate() {
 			return errNoPermission("其他私聊的记录仅主人在私聊中可查询")
 		}
 	}

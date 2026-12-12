@@ -49,6 +49,21 @@ func (s *Store) ConfigureGroupAI(groupID, actorID, masterID string, patch GroupA
 	if groupID == "" || masterID == "" || actorID != masterID {
 		return errors.New("仅配置中的主人可修改群 AI 设置")
 	}
+	return s.configureGroupAI(groupID, actorID, masterID, patch)
+}
+
+// ConfigureGroupAIAs records an already-authorized non-master actor (a QQ group
+// owner or configured super administrator). Callers must enforce the authority
+// check before calling; enablement stays bound to masterID so a master change
+// still invalidates old grants, while the audit row names the real actor.
+func (s *Store) ConfigureGroupAIAs(groupID, actorID, masterID string, patch GroupAIPatch) error {
+	if groupID == "" || actorID == "" || masterID == "" {
+		return errors.New("缺少群或授权身份")
+	}
+	return s.configureGroupAI(groupID, actorID, masterID, patch)
+}
+
+func (s *Store) configureGroupAI(groupID, actorID, masterID string, patch GroupAIPatch) error {
 	if patch.ReplyProbability != nil {
 		p := *patch.ReplyProbability
 		if math.IsNaN(p) || math.IsInf(p, 0) || p < 0 || p > 1 {
@@ -73,7 +88,7 @@ func (s *Store) ConfigureGroupAI(groupID, actorID, masterID string, patch GroupA
 		if _, err = tx.Exec(`UPDATE groups SET ai_enabled=?,updated_at=unixepoch() WHERE group_id=?`, *patch.Enabled, groupID); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(`UPDATE group_ai_policy SET enabled_by=? WHERE group_id=?`, actorID, groupID); err != nil {
+		if _, err = tx.Exec(`UPDATE group_ai_policy SET enabled_by=? WHERE group_id=?`, masterID, groupID); err != nil {
 			return err
 		}
 	}

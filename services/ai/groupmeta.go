@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gobot/core"
+	"gobot/services/authority"
 )
 
 // groupMetaTTL 群 meta 信息缓存时长
@@ -137,7 +138,7 @@ func formatGroupMeta(selfID string, info map[string]interface{}, list []map[stri
 		adminTotal := 0
 		for _, m := range list {
 			role, _ := m["role"].(string)
-			if role != "owner" && role != "admin" {
+			if authority.RoleLevel(role) < authority.LevelGroupAdmin {
 				continue
 			}
 			uid, _ := m["user_id"].(string)
@@ -145,7 +146,7 @@ func formatGroupMeta(selfID string, info map[string]interface{}, list []map[stri
 				continue
 			}
 			item := fmt.Sprintf("%s(%s)", memberDisplay(m), uid)
-			if role == "owner" {
+			if authority.RoleLevel(role) == authority.LevelOwner {
 				owners = append(owners, item)
 			} else {
 				adminTotal++
