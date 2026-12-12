@@ -67,8 +67,7 @@ func (s *Service) handleCommands(ctx context.Context, bot *core.Bot, ev *core.Ev
 	case "/mode", "/模式":
 		return true, s.handleModeCommand(bot, ev, arg)
 	case "/bot":
-		role, _ := s.perm.GetGroupRole(ev.GroupID, ev.UserID)
-		if isMaster || role == "admin" || isAdmin(bot, ev.UserID) {
+		if s.levelOf(bot, ev, isMaster) >= levelGroupAdmin {
 			if arg == "on" || arg == "开" {
 				s.perm.SetGroupBot(ev.GroupID, true)
 				bot.Reply(ev, "已开启本群 bot")

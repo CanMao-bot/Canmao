@@ -14,6 +14,7 @@ import (
 	"gobot/core"
 	"gobot/pluginapi"
 	"gobot/services/ai"
+	"gobot/services/authority"
 	"gobot/store/perm"
 )
 
@@ -271,11 +272,9 @@ func (s *Service) IsMaster(userID string) bool {
 }
 
 func (s *Service) IsGroupAdmin(groupID, userID string) bool {
-	if s.permS == nil {
-		return false
-	}
-	role, err := s.permS.GetGroupRole(groupID, userID)
-	return err == nil && role == "admin"
+	ev := &core.Event{DetailType: "group", GroupID: groupID, UserID: userID}
+	level, _ := authority.LevelOf(s.bot, s.permS, ev, false)
+	return level >= authority.LevelGroupAdmin
 }
 
 func pluginToolToAI(pluginName string, t pluginapi.Tool) ai.Tool {

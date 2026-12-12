@@ -76,11 +76,11 @@ func TestLevelOf(t *testing.T) {
 		t.Fatalf("主人级别 = %v, want levelMaster", lvl)
 	}
 
-	// 群内 admin
+	// 后台授权 (perm group admin) 是 30 档, 不再冒充超管。
 	ev := &core.Event{Type: "message", UserID: "555", GroupID: "123", DetailType: "group"}
 	pst.SetGroupRole("123", "555", "admin")
-	if lvl := svc.levelOf(bot, ev, false); lvl != levelAdmin {
-		t.Fatalf("群admin级别 = %v, want levelAdmin", lvl)
+	if lvl := svc.levelOf(bot, ev, false); lvl != levelBackend {
+		t.Fatalf("后台群管理级别 = %v, want levelBackend", lvl)
 	}
 
 	// 普通成员

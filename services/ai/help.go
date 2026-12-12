@@ -5,31 +5,32 @@ import (
 	"strings"
 
 	"gobot/core"
+	"gobot/services/authority"
 )
 
-// userLevel 权限级别
+// userLevel 权限级别。数值与 services/authority 及 community 菜单完全一致:
+// 成员0 / QQ管理20 / 后台30 / QQ群主40 / 超管50 / 主人60。
 type userLevel int
 
 const (
-	levelMember userLevel = iota
-	levelAdmin
-	levelMaster
+	levelMember     userLevel = authority.LevelMember
+	levelGroupAdmin userLevel = authority.LevelGroupAdmin
+	levelBackend    userLevel = authority.LevelBackend
+	levelOwner      userLevel = authority.LevelOwner
+	levelSuper      userLevel = authority.LevelSuper
+	levelMaster     userLevel = authority.LevelMaster
+	// levelAdmin 是历史名称, 语义固定为"超管"档, 仅用于模型用户组键。
+	levelAdmin = levelSuper
 )
 
-// levelOf 判定用户权限级别
+// levelOf 判定用户权限级别。
+//
+// 唯一判定入口: 不再出现 role == "admin" 之类的散落比较。QQ 群主由
+// authority 实时查询 GetGroupMemberInfo 后提升为 levelSuper, 与
+// bot.admin_ids 命中的结果逐位相等(见 services/authority)。
 func (s *Service) levelOf(bot *core.Bot, ev *core.Event, isMaster bool) userLevel {
-	if isMaster {
-		return levelMaster
-	}
-	if ev.IsGroup() {
-		if role, _ := s.perm.GetGroupRole(ev.GroupID, ev.UserID); role == "admin" {
-			return levelAdmin
-		}
-	}
-	if isAdmin(bot, ev.UserID) {
-		return levelAdmin
-	}
-	return levelMember
+	lvl, _ := authority.LevelOf(bot, s.perm, ev, isMaster)
+	return userLevel(lvl)
 }
 
 // handleHelp 按权限返回帮助
@@ -62,7 +63,7 @@ func (s *Service) renderHelp(lvl userLevel) string {
 	b.WriteString("  /sessions 查看历史会话\n")
 	b.WriteString("  /resume <编号> 切换历史会话\n")
 
-	if lvl >= levelAdmin {
+	if lvl >= levelGroupAdmin {
 		// 管理员命令
 		b.WriteString("\n⚙️ 管理员命令:\n")
 		b.WriteString("  /bot on 开启本群 bot\n")
