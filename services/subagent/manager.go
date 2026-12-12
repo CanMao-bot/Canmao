@@ -677,15 +677,17 @@ func (m *Manager) runTask(t *task) {
 		ActorID: t.spec.ActorID,
 		Depth:   t.depth,
 
-		Prompt:        t.spec.Prompt,
-		Model:         t.spec.Model,
-		Thinking:      t.spec.Thinking,
-		Compact:       t.spec.Compact,
-		WorkDir:       t.spec.WorkDir,
-		TaskMode:      t.spec.TaskMode,
-		Goal:          t.spec.Goal,
-		Timeout:       t.timeout,
-		UsageCategory: t.spec.UsageCategory,
+		Prompt:   t.spec.Prompt,
+		Model:    t.spec.Model,
+		Thinking: t.spec.Thinking,
+		Compact:  t.spec.Compact,
+		WorkDir:  t.spec.WorkDir,
+
+		WorkDirAllowUnmarked: t.spec.WorkDirAllowUnmarked,
+		TaskMode:             t.spec.TaskMode,
+		Goal:                 t.spec.Goal,
+		Timeout:              t.timeout,
+		UsageCategory:        t.spec.UsageCategory,
 	}
 	res, err := m.runner.Run(t.ctx, req)
 

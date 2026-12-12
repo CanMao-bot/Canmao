@@ -235,8 +235,11 @@ type Spec struct {
 	Thinking string     `json:"thinking,omitempty"` // on / off / low / medium / high
 	Compact  int        `json:"compact,omitempty"`  // 0=继承 CompactToken, >0=阈值, <0=关闭
 	WorkDir  string     `json:"workdir,omitempty"`
-	TaskMode TaskMode   `json:"task_mode,omitempty"`
-	Goal     Goal       `json:"goal,omitempty"`
+	// WorkDirAllowUnmarked 允许 workdir 指向会话根外、但没有项目标志文件的目录。
+	// 只对主人/管理员生效；空目录照样拒绝（B23）。
+	WorkDirAllowUnmarked bool     `json:"workdir_allow_unmarked,omitempty"`
+	TaskMode             TaskMode `json:"task_mode,omitempty"`
+	Goal                 Goal     `json:"goal,omitempty"`
 }
 
 // NormalizeSpec 校验并补齐一次任务规格。它只做与执行器无关的校验：
@@ -354,15 +357,17 @@ type RunRequest struct {
 	ActorID string
 	Depth   int // 当前子代理层级；主会话为 0，第一层子代理为 1
 
-	Prompt        PromptSpec
-	Model         string
-	Thinking      string
-	Compact       int
-	WorkDir       string
-	TaskMode      TaskMode
-	Goal          Goal
-	Timeout       time.Duration
-	UsageCategory string
+	Prompt   PromptSpec
+	Model    string
+	Thinking string
+	Compact  int
+	WorkDir  string
+	// WorkDirAllowUnmarked 由调用方显式设置；只有会话根之外的目录才受它影响。
+	WorkDirAllowUnmarked bool
+	TaskMode             TaskMode
+	Goal                 Goal
+	Timeout              time.Duration
+	UsageCategory        string
 }
 
 // RunResult 是子代理的产出。

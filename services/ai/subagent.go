@@ -2,9 +2,12 @@ package ai
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -159,14 +162,17 @@ func (s *Service) runSubagentTask(ctx context.Context, req subagent.RunRequest) 
 		return subagent.RunResult{}, err
 	}
 
-	// 工作目录必须在发起人工作区允许根内。未启用工作区时，显式指定 workdir
-	// 直接失败（不按进程 cwd 猜）。
-	workDir, err := s.subagentWorkDir(ctx, req.WorkDir)
+	// 工作目录：普通用户仍锁在发起人会话根内；主人/管理员可指向会话根之外的
+	// 真实仓库（B23）。未启用工作区时，显式指定 workdir 直接失败（不按 cwd 猜）。
+	workDir, err := s.subagentWorkDirWith(ctx, req.WorkDir, subagentWorkDirOptions{
+		AllowUnmarked: req.WorkDirAllowUnmarked,
+	})
 	if err != nil {
 		return subagent.RunResult{}, err
 	}
 	if workDir != "" {
 		ctx = context.WithValue(ctx, subagentWorkDirKey{}, workDir)
+		s.logSubagentWorkDir(ctx, req.TaskID, req.WorkDir, workDir)
 	}
 
 	// 内联/文件提示词属于高权限入口：它们能改写系统提示词。
@@ -587,10 +593,32 @@ func (s *Service) resolveSubagentPromptFile(workDir, file string) (string, error
 	return filepath.Join(workDir, rel), nil
 }
 
+// subagentWorkDirOptions 是 workdir 解析的显式放宽开关。只有工具层能设置，
+// 且只对主人/管理员的会话根之外目录生效。
+type subagentWorkDirOptions struct {
+	// AllowUnmarked 跳过“目录必须具备项目标志文件”的检查。
+	// 用于确实要在新目录里从零建项目的任务；空目录仍然一律拒绝。
+	AllowUnmarked bool
+}
+
 // subagentWorkDir 校验并解析工作目录。空值表示发起人工作区本身。
 func (s *Service) subagentWorkDir(ctx context.Context, requested string) (string, error) {
+	return s.subagentWorkDirWith(ctx, requested, subagentWorkDirOptions{})
+}
+
+// subagentWorkDirWith 按发起人权限分叉解析工作目录：
+//
+//   - 普通用户：一律走 secureSubDir，锁在会话根内，一条不许放松（这是沙箱）。
+//   - 主人/管理员：绝对路径可以指向会话根之外的真实仓库，但存在性、目录、
+//     非符号链接三道检查一条不少；相对路径仍按会话根解析。
+//   - 显式指定的工作目录一律要求非空：真机事故里子代理在 0 项的空目录里
+//     自写验收脚本、自己跑、报“验收通过”，空目录必须拒派。
+//
+// 未指定 workdir 时沿用会话目录，行为与 B22 完全一致（普通用户也一样）。
+func (s *Service) subagentWorkDirWith(ctx context.Context, requested string, opts subagentWorkDirOptions) (string, error) {
+	requested = strings.TrimSpace(requested)
 	if s.workspaces == nil {
-		if strings.TrimSpace(requested) == "" {
+		if requested == "" {
 			return "", nil
 		}
 		return "", fmt.Errorf("工作区未启用，无法校验子代理工作目录: %s", requested)
@@ -599,7 +627,132 @@ func (s *Service) subagentWorkDir(ctx context.Context, requested string) (string
 	if err != nil {
 		return "", fmt.Errorf("解析发起人工作区失败: %w", err)
 	}
-	return secureSubDir(root, requested)
+	if requested == "" {
+		return root, nil
+	}
+	// 普通用户永远是沙箱；主人/管理员的相对路径也按会话根解析。
+	if !filepath.IsAbs(requested) || !s.subagentCallerPrivileged(ctx) {
+		dir, err := secureSubDir(root, requested)
+		if err != nil {
+			return "", err
+		}
+		if err := ensureWorkDirUsable(dir, requested); err != nil {
+			return "", err
+		}
+		return dir, nil
+	}
+	// 主人/管理员 + 绝对路径：允许会话根之外，但必须是一个真实且非空的目录。
+	dir, err := resolvePrivilegedWorkDir(requested)
+	if err != nil {
+		return "", err
+	}
+	if err := ensureWorkDirUsable(dir, requested); err != nil {
+		return "", err
+	}
+	if s.workDirOutsideSession(root, dir) && !opts.AllowUnmarked && !hasProjectMarker(dir) {
+		return "", fmt.Errorf("工作目录不在会话根内，且没有项目标志文件（Cargo.toml / go.mod / package.json / .git 任一）: %s；"+
+			"如果确实要在这个目录里从零建项目，请显式传 workdir_allow_unmarked=true", requested)
+	}
+	return dir, nil
+}
+
+// resolvePrivilegedWorkDir 解析主人/管理员指定的绝对路径。与 secureSubDir 的
+// 差别只有一条：不要求落在会话根内。其余校验沿用同一思路（Lstat + EvalSymlinks）。
+func resolvePrivilegedWorkDir(requested string) (string, error) {
+	abs, err := filepath.Abs(requested)
+	if err != nil {
+		return "", fmt.Errorf("解析工作目录失败: %w", err)
+	}
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return "", fmt.Errorf("工作目录不可用: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("工作目录不能是符号链接: %s", requested)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("工作目录不是目录: %s", requested)
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("解析工作目录符号链接失败: %w", err)
+	}
+	resolvedInfo, err := os.Lstat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("工作目录不可用: %w", err)
+	}
+	if resolvedInfo.Mode()&os.ModeSymlink != 0 || !resolvedInfo.IsDir() {
+		return "", fmt.Errorf("工作目录经符号链接后不是普通目录: %s", requested)
+	}
+	return resolved, nil
+}
+
+// ensureWorkDirUsable 是 B23 的关键一刀：显式指定的空目录一律拒绝派发。
+// 真机里子代理在实测 0 项的空目录里自己写 verify 脚本、自己跑、返回 0，
+// 然后报告“验收通过”——空房间里的验收没有意义，宁可拒派。
+func ensureWorkDirUsable(dir, requested string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("读取工作目录失败: %w", err)
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("工作目录存在但为空，子代理无法在其中工作: %s；请指向真实仓库，或先把任务要用的文件放进去", requested)
+	}
+	return nil
+}
+
+// workDirMarkers 是“这是一个真实项目目录”的最低标志。只在主人/管理员把
+// workdir 指到会话根之外时要求，避免把普通用户的会话目录判成非法。
+var workDirMarkers = []string{"Cargo.toml", "go.mod", "package.json", ".git"}
+
+func hasProjectMarker(dir string) bool {
+	for _, name := range workDirMarkers {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// workDirOutsideSession 判断最终目录是否越出会话根。用于日志和标志文件检查，
+// 不参与普通用户的权限判断（他们的路径已经被 secureSubDir 锁死）。
+func (s *Service) workDirOutsideSession(root, dir string) bool {
+	if strings.TrimSpace(root) == "" {
+		return true
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		resolvedRoot = root
+	}
+	rel, err := filepath.Rel(resolvedRoot, dir)
+	return err != nil || !filepath.IsLocal(rel)
+}
+
+// logSubagentWorkDir 只记录“是否越出会话根”和路径哈希。
+// 🔴 绝不把任意绝对路径写进日志：日志会落盘，等于把盘上结构泄露出去。
+func (s *Service) logSubagentWorkDir(ctx context.Context, taskID, requested, final string) {
+	outside := false
+	if s.workspaces != nil {
+		if root, err := s.workspaces.Directory(ctx); err == nil {
+			outside = s.workDirOutsideSession(root, final)
+		}
+	}
+	log.Printf("[subagent] workdir resolved id=%s requested=%s final=%s outside_session=%t",
+		taskID, maskWorkDir(requested), maskWorkDir(final), outside)
+}
+
+// maskWorkDir 把路径压成可安全写日志的形式：相对路径原样（本来就相对会话根），
+// 绝对路径只留前 8 位哈希；空值标成 default。
+func maskWorkDir(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "default"
+	}
+	if filepath.IsAbs(p) || filepath.VolumeName(p) != "" {
+		sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(p))))
+		return "#" + hex.EncodeToString(sum[:4])
+	}
+	return p
 }
 
 // secureSubDir 把请求目录限制在 root 内。绝不 filepath.Join 之后直接信任：
@@ -723,25 +876,26 @@ func subagentUserPrompt(task, summary string, mode subagent.TaskMode, goal subag
 // registerSubagentTools 注册三个控制面工具。
 func (s *Service) registerSubagentTools() {
 	spawn := NewTool("spawn_subagent",
-		"把一个耗时任务（构建/测试/长分析/大量文件检索/写代码）交给独立上下文的内部子代理执行，主对话不等待。background=true 时立即返回 task_id：必须马上告诉用户“在办了”，不要等结果；完成后结果会主动推送，推送失败会写进当前会话的记忆层。子代理看不到主会话历史，只能拿到 task 与 summary。代码任务用 prompt=code，并把 task_mode 设为 normal 或 goal（goal 需要可执行的验收检查）。plan 只出计划，写文件/跑命令等副作用工具会被程序拒绝。",
+		"把一个耗时任务（构建/测试/长分析/大量文件检索/写代码）交给独立上下文的内部子代理执行，主对话不等待。background=true 时立即返回 task_id：必须马上告诉用户“在办了”，不要等结果；完成后结果会主动推送，推送失败会写进当前会话的记忆层。子代理看不到主会话历史，只能拿到 task 与 summary。代码任务用 prompt=code，并把 task_mode 设为 normal 或 goal（goal 需要可执行的验收检查）。plan 只出计划，写文件/跑命令等副作用工具会被程序拒绝。要让子代理在真实仓库里干活，用 workdir 传该仓库的绝对路径（仅主人/管理员；空目录会被拒）。",
 		map[string]*ToolParam{
-			"task":                {Type: "string", Description: "要执行的任务描述，写清目标、范围与验收标准"},
-			"summary":             {Type: "string", Description: "可选，必要背景摘要。不要粘贴整段会话历史"},
-			"mode":                {Type: "string", Description: "并发配额: general（默认）或 build；build 类全局串行，避免构建把机器打满", Enum: []string{"general", "build"}},
-			"background":          {Type: "boolean", Description: "true（默认）立即返回 task_id；false 最多等 90 秒，超时自动转后台"},
-			"timeout_sec":         {Type: "integer", Description: "可选，任务硬超时秒数，默认 900（15 分钟），上限 1800"},
-			"prompt":              {Type: "string", Description: "提示词预设，从 prompts/ 读取：subagent（默认）/ work / code。code 预设用于代码任务", Enum: []string{"subagent", "work", "code"}},
-			"prompt_text":         {Type: "string", Description: "可选，内联提示词正文（仅主人/管理员）"},
-			"prompt_file":         {Type: "string", Description: "可选，工作目录内的提示词文件（仅主人/管理员）"},
-			"model":               {Type: "string", Description: "可选，子代理模型 ID（仅主人/管理员；默认继承发起人）"},
-			"thinking":            {Type: "string", Description: "可选，思考设置（仅主人/管理员）：on/off/low/medium/high；默认继承", Enum: []string{"on", "off", "low", "medium", "high"}},
-			"compact":             {Type: "integer", Description: "可选，压缩阈值 token：0=继承配置，负数=关闭"},
-			"workdir":             {Type: "string", Description: "可选，工作目录；相对发起人工作区或绝对路径，必须落在允许根内"},
-			"task_mode":           {Type: "string", Description: "任务模式：normal（默认，做完即止）/ plan（只出计划，拒绝副作用工具）/ goal（程序按验收检查迭代到通过）", Enum: []string{"normal", "plan", "goal"}},
-			"goal":                {Type: "string", Description: "仅 goal：验收条件文本（给模型读，不参与程序判定）"},
-			"goal_checks":         {Type: "array", Description: "仅 goal：程序侧验收命令（在 workdir 执行；最多 5 条；走 run_command 的风险与审批）", Items: map[string]interface{}{"type": "string"}},
-			"goal_max_iterations": {Type: "integer", Description: "仅 goal：最大迭代轮次，默认 4，上限 10"},
-			"goal_token_budget":   {Type: "integer", Description: "仅 goal：token 预算（估算），默认 120000，上限 400000"},
+			"task":                   {Type: "string", Description: "要执行的任务描述，写清目标、范围与验收标准"},
+			"summary":                {Type: "string", Description: "可选，必要背景摘要。不要粘贴整段会话历史"},
+			"mode":                   {Type: "string", Description: "并发配额: general（默认）或 build；build 类全局串行，避免构建把机器打满", Enum: []string{"general", "build"}},
+			"background":             {Type: "boolean", Description: "true（默认）立即返回 task_id；false 最多等 90 秒，超时自动转后台"},
+			"timeout_sec":            {Type: "integer", Description: "可选，任务硬超时秒数，默认 900（15 分钟），上限 1800"},
+			"prompt":                 {Type: "string", Description: "提示词预设，从 prompts/ 读取：subagent（默认）/ work / code。code 预设用于代码任务", Enum: []string{"subagent", "work", "code"}},
+			"prompt_text":            {Type: "string", Description: "可选，内联提示词正文（仅主人/管理员）"},
+			"prompt_file":            {Type: "string", Description: "可选，工作目录内的提示词文件（仅主人/管理员）"},
+			"model":                  {Type: "string", Description: "可选，子代理模型 ID（仅主人/管理员；默认继承发起人）"},
+			"thinking":               {Type: "string", Description: "可选，思考设置（仅主人/管理员）：on/off/low/medium/high；默认继承", Enum: []string{"on", "off", "low", "medium", "high"}},
+			"compact":                {Type: "integer", Description: "可选，压缩阈值 token：0=继承配置，负数=关闭"},
+			"workdir":                {Type: "string", Description: "可选，子代理工作目录。主人/管理员可用绝对路径指向会话根之外的仓库（必须存在、是目录、不是符号链接、非空，且含 Cargo.toml/go.mod/package.json/.git 之一；确实要新目录从零建项目时再传 workdir_allow_unmarked=true）。普通用户只能是会话根内的相对路径，越界会被拒。显式指定的空目录一律拒绝派发。"},
+			"workdir_allow_unmarked": {Type: "boolean", Description: "可选（仅主人/管理员）：跳过“目录必须含项目标志文件”的检查，用于在空目录从零建项目；空目录本身仍会被拒绝"},
+			"task_mode":              {Type: "string", Description: "任务模式：normal（默认，做完即止）/ plan（只出计划，拒绝副作用工具）/ goal（程序按验收检查迭代到通过）", Enum: []string{"normal", "plan", "goal"}},
+			"goal":                   {Type: "string", Description: "仅 goal：验收条件文本（给模型读，不参与程序判定）"},
+			"goal_checks":            {Type: "array", Description: "仅 goal：程序侧验收命令（在 workdir 执行；最多 5 条；走 run_command 的风险与审批）", Items: map[string]interface{}{"type": "string"}},
+			"goal_max_iterations":    {Type: "integer", Description: "仅 goal：最大迭代轮次，默认 4，上限 10"},
+			"goal_token_budget":      {Type: "integer", Description: "仅 goal：token 预算（估算），默认 120000，上限 400000"},
 		}, []string{"task"}, s.spawnSubagentCallback)
 	spawn.Risk = RiskLow
 	spawn.Timeout = 2 * time.Minute
@@ -826,6 +980,7 @@ func (s *Service) spawnSubagentCallback(ctx context.Context, args map[string]int
 		return "仅主人/管理员可指定子代理思考设置；默认继承当前设置。", nil
 	}
 
+	allowUnmarked, _ := args["workdir_allow_unmarked"].(bool)
 	spec := subagent.Spec{
 		Task:     taskText,
 		Mode:     mode,
@@ -839,21 +994,21 @@ func (s *Service) spawnSubagentCallback(ctx context.Context, args map[string]int
 		Thinking: strArg(args, "thinking"),
 		Compact:  intArg(args, "compact"),
 		WorkDir:  strArg(args, "workdir"),
-		TaskMode: taskMode,
-		Goal:     goal,
+
+		WorkDirAllowUnmarked: allowUnmarked,
+		TaskMode:             taskMode,
+		Goal:                 goal,
 	}
-	if spec.WorkDir != "" {
-		if _, err := s.subagentWorkDir(ctx, spec.WorkDir); err != nil {
-			return "工作目录不可用: " + err.Error(), nil
-		}
-	}
-	if promptSpec.Kind() == "file" {
-		workDir, err := s.subagentWorkDir(ctx, spec.WorkDir)
+	// 工作目录在派发前就要校验：这里拒绝比让子代理在空目录里空跑便宜得多。
+	if spec.WorkDir != "" || promptSpec.Kind() == "file" {
+		workDir, err := s.subagentWorkDirWith(ctx, spec.WorkDir, subagentWorkDirOptions{AllowUnmarked: allowUnmarked})
 		if err != nil {
 			return "工作目录不可用: " + err.Error(), nil
 		}
-		if _, err := s.resolveSubagentPromptFile(workDir, promptSpec.File); err != nil {
-			return "提示词文件不可用: " + err.Error(), nil
+		if promptSpec.Kind() == "file" {
+			if _, err := s.resolveSubagentPromptFile(workDir, promptSpec.File); err != nil {
+				return "提示词文件不可用: " + err.Error(), nil
+			}
 		}
 	}
 	if _, err := subagent.NormalizeSpec(spec); err != nil {

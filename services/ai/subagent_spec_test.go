@@ -184,6 +184,10 @@ func TestSubagentWorkDirReachesToolContext(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// B23：显式指定的空目录一律拒绝派发，所以这里放一个真实文件。
+	if err := os.WriteFile(filepath.Join(root, "sub", "notes.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	want, err := s.subagentWorkDir(ctx, "sub")
 	if err != nil {
 		t.Fatal(err)
