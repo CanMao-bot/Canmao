@@ -135,6 +135,8 @@ func (s *Service) runSubagentTask(ctx context.Context, req subagent.RunRequest) 
 	ctx = WithSessionMode(core.WithUsageSession(ctx, id), sessionMode)
 	ctx = context.WithValue(ctx, groupAIGuardKey{}, ev.IsGroup())
 	ctx = context.WithValue(ctx, subagentDepthKey{}, req.Depth)
+	// 子代理是独立对话，既不算主对话也不算辅助小调用。
+	ctx = WithUsageCategory(ctx, core.UsageCategorySubagent)
 
 	taskMode := req.TaskMode
 	if taskMode == "" {

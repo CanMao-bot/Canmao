@@ -97,6 +97,8 @@ type ModelRegistry struct {
 	groupModels map[string]string
 	// 手动 per-model 覆盖(/model ctx)，model id(小写) → token
 	manual map[string]int
+	// 串行化手动覆盖的读改写与落盘，避免并发命令互相覆盖
+	manualMu sync.Mutex
 	// 手动覆盖的持久化存储；nil 时仅内存生效
 	wins *modelwin.Store
 	// models.dev 目录缓存；nil 时退回内置表与默认值
@@ -133,11 +135,13 @@ func (r *ModelRegistry) SetWindowStore(st *modelwin.Store) {
 		log.Printf("[ai] model_window_overrides load_failed err=%v", err)
 		return
 	}
+	r.manualMu.Lock()
 	r.mu.Lock()
 	for k, v := range loaded {
 		r.manual[k] = v
 	}
 	r.mu.Unlock()
+	r.manualMu.Unlock()
 	if len(loaded) > 0 {
 		log.Printf("[ai] model_window_overrides loaded=%d", len(loaded))
 	}
@@ -731,6 +735,8 @@ func (r *ModelRegistry) SetManualWindow(model string, tokens int) error {
 	if tokens <= 0 {
 		return fmt.Errorf("上下文窗口必须为正整数")
 	}
+	r.manualMu.Lock()
+	defer r.manualMu.Unlock()
 	key := strings.ToLower(model)
 	r.mu.Lock()
 	prev, had := r.manual[key]

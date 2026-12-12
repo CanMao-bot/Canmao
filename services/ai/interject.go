@@ -522,6 +522,8 @@ func (s *Service) draftInterjection(ctx context.Context, groupID string) (interj
 		return interjectionDraft{}, err
 	}
 	msgs := append([]Message{NewTextMessage("system", prompt)}, recent...)
+	// 插话判断是旁路辅助调用，不能稀释主对话命中率。
+	ctx = WithUsageCategory(ctx, core.UsageCategoryAux+"interject")
 	msg, err := s.client.Complete(ctx, msgs, nil)
 	if err != nil {
 		return interjectionDraft{}, err

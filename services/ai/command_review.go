@@ -97,6 +97,8 @@ func (s *Service) reviewCommand(ctx context.Context, args map[string]interface{}
 	reviewCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	started := time.Now()
+	// 命令审核是独立辅助调用，单独成桶。
+	reviewCtx = WithUsageCategory(reviewCtx, core.UsageCategoryAux+"command_review")
 	msg, err := s.client.Complete(reviewCtx, []Message{
 		NewTextMessage("system", commandReviewPolicy),
 		NewTextMessage("user", string(body)),

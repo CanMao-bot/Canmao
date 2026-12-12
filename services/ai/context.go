@@ -213,6 +213,8 @@ func (s *Service) summarizeChunk(ctx context.Context, text, prevSummary string) 
 	}
 	ctx2, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
+	// 压缩摘要属于辅助调用，不能混进主对话的缓存命中率。
+	ctx2 = WithUsageCategory(ctx2, "aux:compact")
 
 	msg, err := s.client.Complete(ctx2, messages, nil)
 	if err != nil {

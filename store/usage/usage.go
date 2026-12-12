@@ -60,7 +60,7 @@ func migrate(db *sql.DB, after func(int) error) error {
 	if err = tx.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		return err
 	}
-	if version > 1 {
+	if version > 2 {
 		return fmt.Errorf("unsupported usage schema version %d", version)
 	}
 	if version == 0 {
@@ -68,13 +68,30 @@ func migrate(db *sql.DB, after func(int) error) error {
 			`CREATE TABLE IF NOT EXISTS usage_calls (
 			 id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, session_id INTEGER NOT NULL,
 			 mode TEXT NOT NULL CHECK(mode IN ('work','code')), provider TEXT NOT NULL, model TEXT NOT NULL,
+			 category TEXT NOT NULL DEFAULT '',
 			 prompt INTEGER NOT NULL DEFAULT -1 CHECK(prompt>=-1), cached INTEGER NOT NULL DEFAULT -1 CHECK(cached>=-1),
 			 cache_write INTEGER NOT NULL DEFAULT -1 CHECK(cache_write>=-1), completion INTEGER NOT NULL DEFAULT -1 CHECK(completion>=-1),
 			 reasoning INTEGER NOT NULL DEFAULT -1 CHECK(reasoning>=-1), total INTEGER NOT NULL DEFAULT -1 CHECK(total>=-1),
 			 raw_shape TEXT NOT NULL, failed INTEGER NOT NULL, error_class TEXT NOT NULL)`,
 			`CREATE INDEX IF NOT EXISTS usage_ts_mode ON usage_calls(ts,mode)`,
 			`CREATE TABLE IF NOT EXISTS usage_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)`,
-			`PRAGMA user_version=1`,
+			`PRAGMA user_version=2`,
+		}
+		for i, q := range queries {
+			if _, err = tx.Exec(q); err != nil {
+				return err
+			}
+			if after != nil {
+				if err = after(i); err != nil {
+					return err
+				}
+			}
+		}
+	} else if version == 1 {
+		// B21: 调用类别。旧行保持空串 = 未知类别，绝不默认成 main。
+		queries := []string{
+			`ALTER TABLE usage_calls ADD COLUMN category TEXT NOT NULL DEFAULT ''`,
+			`PRAGMA user_version=2`,
 		}
 		for i, q := range queries {
 			if _, err = tx.Exec(q); err != nil {
@@ -96,8 +113,8 @@ func (s *Store) Insert(e core.ModelUsage) error {
 		return err
 	}
 	defer tx.Rollback()
-	_, err = tx.Exec(`INSERT INTO usage_calls(ts,session_id,mode,provider,model,prompt,cached,cache_write,completion,reasoning,total,raw_shape,failed,error_class) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		e.TS, e.SessionID, e.Mode, e.Provider, e.Model, e.Prompt, e.Cached, e.CacheWrite, e.Completion, e.Reasoning, e.Total, e.RawShape, e.Failed, e.ErrorClass)
+	_, err = tx.Exec(`INSERT INTO usage_calls(ts,session_id,mode,provider,model,category,prompt,cached,cache_write,completion,reasoning,total,raw_shape,failed,error_class) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		e.TS, e.SessionID, e.Mode, e.Provider, e.Model, e.Category, e.Prompt, e.Cached, e.CacheWrite, e.Completion, e.Reasoning, e.Total, e.RawShape, e.Failed, e.ErrorClass)
 	if err != nil {
 		return err
 	}
@@ -142,10 +159,15 @@ const (
 	ByMode     Group = "mode"
 	ByModel    Group = "model"
 	ByProvider Group = "provider"
+	// ByCategory 按调用类别分桶(main / subagent / aux:<用途>)。
+	// 空类别来自 B21 之前的历史行，调用方必须显示为“未知类别”。
+	ByCategory Group = "category"
 )
 const MinimumRateSamples int64 = 2
 
 type Aggregate struct {
+	// Mode 是会话模式；Key 是分组键(模型/提供商/调用类别)。
+	// ByMode 时 Key 为空串。
 	Mode, Key                                                string
 	Calls, Failures                                          int64
 	Prompt, Cached, CacheWrite, Completion, Reasoning, Total int64
@@ -193,6 +215,8 @@ func (s *Store) Query(ctx context.Context, since, until int64, group Group) ([]A
 		key = "model"
 	case ByProvider:
 		key = "provider"
+	case ByCategory:
+		key = "category"
 	default:
 		return nil, fmt.Errorf("unknown usage grouping")
 	}

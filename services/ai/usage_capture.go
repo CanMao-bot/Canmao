@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -119,6 +120,44 @@ func (r *usageRecorder) close() {
 
 type usageRetryKey struct{}
 
+// ---- 调用类别 ----
+//
+// 类别一律由程序在发起调用处标注：主对话在 Handle 入口标 main；每个辅助
+// 调用(压缩摘要、标题/笔记、心情、插话判断、命令审核、识图转述、人设自省)
+// 在自己的调用点标 aux:<用途>；内部子代理标 subagent。
+// 未标注 = 空串 = 未知类别，绝不猜成 main。
+
+type usageCategoryKey struct{}
+
+// WithUsageCategory 在 ctx 上标注本次调用类别。
+func WithUsageCategory(ctx context.Context, category string) context.Context {
+	return context.WithValue(ctx, usageCategoryKey{}, normalizeUsageCategory(category))
+}
+
+func usageCategory(ctx context.Context) string {
+	c, _ := ctx.Value(usageCategoryKey{}).(string)
+	return normalizeUsageCategory(c)
+}
+
+// normalizeUsageCategory 只接受短 ASCII 标签，防止把任意文本写进聚合维度。
+func normalizeUsageCategory(c string) string {
+	c = strings.ToLower(strings.TrimSpace(c))
+	if c == "" {
+		return core.UsageCategoryUnknown
+	}
+	if len(c) > 48 {
+		return core.UsageCategoryUnknown
+	}
+	for _, r := range c {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == ':', r == '_', r == '-', r == '.':
+		default:
+			return core.UsageCategoryUnknown
+		}
+	}
+	return c
+}
+
 func usageErrorClass(err error) string {
 	if err == nil {
 		return ""
@@ -175,5 +214,5 @@ func usageEvent(ctx context.Context, c *Client, provider, model string) core.Mod
 	if mode != ModeCode {
 		mode = ModeWork
 	}
-	return core.ModelUsage{TS: time.Now().Unix(), SessionID: id, Mode: mode, Provider: provider, Model: model, ModelTokens: core.UnknownModelTokens()}
+	return core.ModelUsage{TS: time.Now().Unix(), SessionID: id, Mode: mode, Provider: provider, Model: model, Category: usageCategory(ctx), ModelTokens: core.UnknownModelTokens()}
 }

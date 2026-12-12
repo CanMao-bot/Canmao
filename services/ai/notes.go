@@ -26,6 +26,8 @@ func (m noteModel) Complete(ctx context.Context, system, user string) (string, e
 	}
 	ctx = WithReasoningEffort(ctx, "") // 空串 = 不发送 reasoning_effort
 	ctx = WithoutThinking(ctx)         // 后台任务不启用 thinking
+	// 自动笔记是后台辅助调用，单独成桶。
+	ctx = WithUsageCategory(ctx, core.UsageCategoryAux+"note")
 	msg, err := m.svc.client.Complete(ctx, []Message{
 		{Role: "system", Content: system},
 		{Role: "user", Content: user},

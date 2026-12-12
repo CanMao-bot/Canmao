@@ -38,6 +38,113 @@ func insert(t *testing.T, s *Store, e core.ModelUsage) {
 	}
 }
 
+// B21: 调用类别独立成桶；空类别来自旧库，必须落进未知桶而不是 main。
+func TestUsageCategoryBuckets(t *testing.T) {
+	s := openTestStore(t, Options{})
+	mainRow := event(100, "work", "p", "m", 1000, 800)
+	mainRow.Category = core.UsageCategoryMain
+	auxRow := event(101, "work", "p", "m", 190, 0)
+	auxRow.Category = core.UsageCategoryAux + "note"
+	subRow := event(102, "work", "p", "m", 5000, 4000)
+	subRow.Category = core.UsageCategorySubagent
+	oldRow := event(103, "work", "p", "m", 100, 0) // 旧库行：Category 为空
+	for _, e := range []core.ModelUsage{mainRow, auxRow, subRow, oldRow} {
+		insert(t, s, e)
+	}
+	rows, err := s.Query(context.Background(), 0, 200, ByCategory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey := map[string]Aggregate{}
+	for _, a := range rows {
+		byKey[a.Key] = a
+	}
+	if byKey[core.UsageCategoryMain].Calls != 1 || byKey["aux:note"].Calls != 1 || byKey[core.UsageCategorySubagent].Calls != 1 {
+		t.Fatalf("分桶错误: %+v", byKey)
+	}
+	if byKey[""].Calls != 1 {
+		t.Fatalf("旧行应落在空类别(未知)桶: %+v", byKey)
+	}
+	// 主桶只含主对话样本，不被辅助调用稀释。
+	main := byKey[core.UsageCategoryMain]
+	if main.RateCalls != 1 || main.RatePrompt != 1000 || main.RateCached != 800 {
+		t.Fatalf("主对话桶被污染: %+v", main)
+	}
+	// 总计仍可对账。
+	total, err := s.Query(context.Background(), 0, 200, ByMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sum int64
+	for _, a := range rows {
+		sum += a.Calls
+	}
+	if len(total) != 1 || total[0].Calls != sum || sum != 4 {
+		t.Fatalf("对账失败: total=%+v sum=%d", total, sum)
+	}
+}
+
+// v1 库升级到 v2：新增 category 列，旧行保持空串(未知类别)。
+func TestUsageV1MigrationPreservesRowsAsUnknownCategory(t *testing.T) {
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	for _, q := range []string{
+		`CREATE TABLE usage_calls (
+		 id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, session_id INTEGER NOT NULL,
+		 mode TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+		 prompt INTEGER NOT NULL DEFAULT -1, cached INTEGER NOT NULL DEFAULT -1,
+		 cache_write INTEGER NOT NULL DEFAULT -1, completion INTEGER NOT NULL DEFAULT -1,
+		 reasoning INTEGER NOT NULL DEFAULT -1, total INTEGER NOT NULL DEFAULT -1,
+		 raw_shape TEXT NOT NULL, failed INTEGER NOT NULL, error_class TEXT NOT NULL)`,
+		`INSERT INTO usage_calls(ts,session_id,mode,provider,model,prompt,cached,raw_shape,failed,error_class)
+		 VALUES(100,1,'work','p','m',500,100,'openai',0,'')`,
+		`CREATE TABLE usage_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)`,
+		`PRAGMA user_version=1`,
+	} {
+		if _, err = db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := New(dir, Options{})
+	if err != nil {
+		t.Fatalf("v1 升级失败: %v", err)
+	}
+	defer s.Close()
+	rows, err := s.Query(context.Background(), 0, 200, ByCategory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Key != "" || rows[0].Calls != 1 {
+		t.Fatalf("旧行应保留为未知类别: %+v", rows)
+	}
+	newRow := event(101, "work", "p", "m", 100, 50)
+	newRow.Category = core.UsageCategoryMain
+	insert(t, s, newRow)
+	rows, err = s.Query(context.Background(), 0, 200, ByCategory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]int64{}
+	for _, a := range rows {
+		keys[a.Key] = a.Calls
+	}
+	if keys[core.UsageCategoryMain] != 1 || keys[""] != 1 {
+		t.Fatalf("新旧类别未分开: %+v", keys)
+	}
+	var version int
+	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 2 {
+		t.Fatalf("user_version = %d, %v", version, err)
+	}
+}
+
 func TestUsagePragmasAndIdempotentMigration(t *testing.T) {
 	dir := t.TempDir()
 	for i := 0; i < 3; i++ {
@@ -59,7 +166,7 @@ func TestUsagePragmasAndIdempotentMigration(t *testing.T) {
 		if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 			t.Fatal(err)
 		}
-		if mode != "wal" || timeout != schema.BusyTimeoutMS || version != 1 {
+		if mode != "wal" || timeout != schema.BusyTimeoutMS || version != 2 {
 			t.Fatalf("%s %d %d", mode, timeout, version)
 		}
 		if i == 0 {

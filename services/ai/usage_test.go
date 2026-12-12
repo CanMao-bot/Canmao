@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gobot/core"
+	"gobot/store/modelsdev"
 	"gobot/store/session"
 	"gobot/store/usage"
 )
@@ -42,7 +43,7 @@ func TestUsageCommandWindowsAndSamples(t *testing.T) {
 	s.now = func() time.Time { return now }
 	add := func(at time.Time, mode string, cached int64) {
 		t.Helper()
-		err := st.Insert(core.ModelUsage{TS: at.Unix(), Mode: mode, Provider: "local-provider", Model: "local-model", ModelTokens: core.ModelTokens{Prompt: 1000, Cached: cached, CacheWrite: -1, Completion: 100, Reasoning: -1, Total: 1100, RawShape: "openai"}})
+		err := st.Insert(core.ModelUsage{TS: at.Unix(), Mode: mode, Provider: "local-provider", Model: "local-model", Category: core.UsageCategoryMain, ModelTokens: core.ModelTokens{Prompt: 1000, Cached: cached, CacheWrite: -1, Completion: 100, Reasoning: -1, Total: 1100, RawShape: "openai"}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -113,7 +114,7 @@ func TestUsageRuntimePromptHoldsNoNumbersWhileCommandKeepsThem(t *testing.T) {
 	defer s.CloseUsage()
 	now := s.currentTime()
 	for i := 0; i < 2; i++ {
-		if err := st.Insert(core.ModelUsage{TS: now.Unix(), Mode: ModeCode, Provider: "p", Model: "m", ModelTokens: core.ModelTokens{Prompt: 100, Cached: 40, CacheWrite: -1, Completion: -1, Reasoning: -1, Total: -1}}); err != nil {
+		if err := st.Insert(core.ModelUsage{TS: now.Unix(), Mode: ModeCode, Provider: "p", Model: "m", Category: core.UsageCategoryMain, ModelTokens: core.ModelTokens{Prompt: 100, Cached: 40, CacheWrite: -1, Completion: -1, Reasoning: -1, Total: -1}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -147,6 +148,81 @@ func TestUsageRuntimePromptHoldsNoNumbersWhileCommandKeepsThem(t *testing.T) {
 	}
 }
 
+func TestUsageCommandSeparatesAuxFromMain(t *testing.T) {
+	s := securityFixture(t)
+	st := attachTestUsage(t, s)
+	now := s.currentTime()
+	insert := func(prompt, cached int64, category string) {
+		t.Helper()
+		e := core.ModelUsage{TS: now.Unix(), Mode: ModeWork, Provider: "p", Model: "m", Category: category,
+			ModelTokens: core.ModelTokens{Prompt: prompt, Cached: cached, CacheWrite: -1, Completion: -1, Reasoning: -1, Total: -1, RawShape: "openai"}}
+		if err := st.Insert(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 主对话：2 次，命中 80%，不应被 ~190 token 的辅助调用稀释。
+	insert(1000, 800, core.UsageCategoryMain)
+	insert(1000, 800, core.UsageCategoryMain)
+	// 辅助：3 次，永远 0% 命中。
+	insert(190, 0, core.UsageCategoryAux+"note")
+	insert(193, 0, core.UsageCategoryAux+"note")
+	insert(187, 0, core.UsageCategoryAux+"interject")
+	// 旧行：没有类别字段。
+	insert(100, 0, "")
+
+	s.handleUsage(context.Background(), s.bot, securityEvent("1", "", "/usage"), "")
+	out := nextReply(t, s)
+	for _, want := range []string{
+		"主对话 调用 2 次",
+		"主对话 缓存命中率：80.0%",
+		"aux:note：调用 2 次",
+		"aux:interject：调用 1 次",
+		"未知类别：调用 1 次",
+		"总计：调用 6 次（对账：主对话 2 + 辅助 3 + 子代理 0 + 未知 1）",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("缺少 %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestUsageCostEstimateUsesOnlyUnambiguousPrices(t *testing.T) {
+	r := NewModelRegistry(&core.AIConfig{DefaultContextWindow: 1048576})
+	price := modelsdev.Price{Input: 1, Output: 2, CacheRead: 0.1, Known: true}
+	r.SetCatalog(&modelsdev.Catalog{FetchedAt: time.Unix(1700000000, 0), Providers: map[string]map[string]modelsdev.Model{
+		"p1": {
+			"m1": {ID: "m1", Provider: "p1", Context: 1000, Price: price},
+			"m3": {ID: "m3", Provider: "p1", Context: 1000, Price: modelsdev.Price{Input: 1, Output: 1, Known: true}},
+		},
+		"p2": {
+			"m3": {ID: "m3", Provider: "p2", Context: 1000, Price: modelsdev.Price{Input: 2, Output: 2, Known: true}},
+			// m4 在 p2 下没有价格：无法确认聚合对应哪张价目表，也不计价。
+			"m4": {ID: "m4", Provider: "p2", Context: 1000},
+		},
+		"p1m4": {
+			"m4": {ID: "m4", Provider: "p1m4", Context: 1000, Price: modelsdev.Price{Input: 1, Output: 1, Known: true}},
+		},
+	}})
+	rows := []usage.Aggregate{
+		{Mode: ModeWork, Key: "m1", Calls: 2, Prompt: 1000000, Cached: 0, Completion: 1000000},
+		{Mode: ModeWork, Key: "m3", Calls: 1, Prompt: 100, Cached: 0, Completion: 100},
+		{Mode: ModeWork, Key: "m4", Calls: 1, Prompt: 100, Cached: 0, Completion: 100},
+	}
+	out := renderUsage(1, nil, rows, nil, nil, r.PriceForModel, 0, 0)
+	for _, want := range []string{
+		"成本估算（models.dev 公开牌价 USD/1M tokens，非账单",
+		"合计 ≈ $3.0000",
+		"未核价 2 个",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("缺少 %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "m3 ≈") || strings.Contains(out, "m4 ≈") {
+		t.Fatalf("牌价不一致或缺价的模型不应计价: %s", out)
+	}
+}
+
 func TestUsageCollectionActuallyPersistsThroughBoundedQueue(t *testing.T) {
 	s := securityFixture(t)
 	st := attachTestUsage(t, s)
@@ -163,7 +239,7 @@ func TestUsageCollectionActuallyPersistsThroughBoundedQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
-		if _, err = s.client.Complete(core.WithUsageSession(context.Background(), ses.ID), nil, nil); err != nil {
+		if _, err = s.client.Complete(WithUsageCategory(core.WithUsageSession(context.Background(), ses.ID), core.UsageCategoryMain), nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -190,7 +266,7 @@ func TestUsageCommandUnavailableFailureAndLossCounters(t *testing.T) {
 	if out := nextReply(t, s); !strings.Contains(out, "样本不足") {
 		t.Fatal(out)
 	}
-	out := renderUsage(1, nil, nil, nil, 7, 2)
+	out := renderUsage(1, nil, nil, nil, nil, nil, 7, 2)
 	if !strings.Contains(out, "采集丢弃 7 次；写库失败 2 次") || strings.Contains(out, "0.0%") {
 		t.Fatal(out)
 	}

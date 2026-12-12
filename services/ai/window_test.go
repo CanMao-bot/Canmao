@@ -328,4 +328,32 @@ func TestCatalogStartDoesNotWaitForFetch(t *testing.T) {
 	}
 }
 
+// 刷新失败必须保留上一次成功缓存，而不是把解析打回默认值。
+func TestRefreshFailureKeepsPreviousCatalog(t *testing.T) {
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer bad.Close()
+
+	r, _ := windowFixture(t, ModelInfo{ID: "qwen3.8-flash"})
+	r.SetCatalog(catalogFixture(t, map[string]map[string]modelsdev.Model{
+		"alibaba-token-plan": {"qwen3.8-flash": catModel("alibaba-token-plan", "qwen3.8-flash", 777777, 131072)},
+	}))
+	r.catalog.mu.Lock()
+	r.catalog.opts = catalogOptions{
+		enabled: true, dir: t.TempDir(), url: bad.URL,
+		timeout: time.Second, refresh: 24 * time.Hour,
+	}
+	r.catalog.mu.Unlock()
+	if err := r.RefreshCatalog(context.Background()); err == nil {
+		t.Fatal("502 应报错")
+	}
+	if win, src := r.ResolveWindow("token-plan", "qwen3.8-flash"); win != 777777 || src != WindowSourceCatalog {
+		t.Fatalf("失败后丢了旧缓存: %d/%s", win, src)
+	}
+	if !strings.Contains(r.catalogSummary(), "最近一次刷新失败") {
+		t.Fatalf("状态行未标注刷新失败: %s", r.catalogSummary())
+	}
+}
+
 func boolPtr(v bool) *bool { return &v }

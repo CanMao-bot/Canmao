@@ -138,6 +138,8 @@ func (s *Service) SetMoodManager(m *MoodManager) {
 			"规则: delta 范围 -30~+30。表扬/感谢/赞美→正数; 批评/辱骂→负数; 求助→小正数; 普通闲聊→0。\n" +
 			"注意识别讽刺: 表面夸奖实则贬低→负数。只输出 JSON。"
 		cctx := WithModelOverride(ctx, s.models.ModelForLevel(levelMaster))
+		// 心情判断是辅助调用，不进入主对话桶。
+		cctx = WithUsageCategory(cctx, core.UsageCategoryAux+"mood")
 		msg, err := s.client.Complete(cctx, []Message{
 			{Role: "system", Content: "你是情感分析器, 只输出 JSON。"},
 			{Role: "user", Content: prompt},
@@ -160,6 +162,8 @@ func (s *Service) SetPersonaManager(m *PersonaManager) {
 	// 注入 LLM 调用
 	m.SetLLM(func(ctx context.Context, prompt string) (string, error) {
 		cctx := WithModelOverride(ctx, s.models.ModelForLevel(levelMaster))
+		// 人设自省是辅助调用，不进入主对话桶。
+		cctx = WithUsageCategory(cctx, core.UsageCategoryAux+"persona")
 		msg, err := s.client.Complete(cctx, []Message{
 			{Role: "system", Content: "你是人设优化器, 只输出要求的 JSON。"},
 			{Role: "user", Content: prompt},
@@ -603,6 +607,8 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 	// 会话模式进入 context，供 run_command 等工具读取（审批与白名单不变）。
 	ctx = WithSessionMode(ctx, s.modeForSession(ses))
 	ctx = core.WithUsageSession(ctx, ses.ID)
+	// 主对话链路在这里标注；辅助调用在自己的发起处覆盖成 aux:<用途>。
+	ctx = WithUsageCategory(ctx, core.UsageCategoryMain)
 
 	// 自动压缩
 	if err := s.maybeAutoCompact(ctx, ses); err != nil {

@@ -97,27 +97,38 @@ func TestCompactThreshold(t *testing.T) {
 	if svc.compactThreshold() != 9999 {
 		t.Fatalf("compactThreshold = %d, want 9999", svc.compactThreshold())
 	}
-	// 压缩在 70% 执行预算的 80% 启动，早于硬限制。
-	cfg2 := coreCfgDefault() // MaxTokens=2048, ContextWindow=0 -> 默认 64000
+	// B21 语义：未收录模型走 ai.default_context_window(默认 1048576)，
+	// 不再回退写死的 64000。预算 = min(窗口*70%, 窗口-output-窗口/20)，
+	// 压缩阈值 = 预算*80% = 734003*0.8 = 587202。
+	cfg2 := &core.Config{AI: core.AIConfig{MaxTokens: 2048, DefaultContextWindow: 1048576}}
 	svc2 := &Service{cfg: cfg2, models: NewModelRegistry(&cfg2.AI)}
-	if svc2.compactThreshold() != 35840 {
-		t.Fatalf("compactThreshold = %d, want 35840", svc2.compactThreshold())
+	if svc2.compactThreshold() != 587202 {
+		t.Fatalf("compactThreshold = %d, want 587202", svc2.compactThreshold())
 	}
-	// 显式上下文窗口
-	cfg3 := &core.Config{AI: core.AIConfig{ContextWindow: 128000}}
+	// 显式设置默认窗口
+	cfg3 := &core.Config{AI: core.AIConfig{DefaultContextWindow: 128000}}
 	svc3 := &Service{cfg: cfg3, models: NewModelRegistry(&cfg3.AI)}
 	if svc3.compactThreshold() != 71680 {
 		t.Fatalf("compactThreshold = %d, want 71680", svc3.compactThreshold())
 	}
-	// 切换到已知模型自动更新上下文窗口
-	cfg4 := &core.Config{AI: core.AIConfig{ContextWindow: 64000}}
-	svc4 := &Service{cfg: cfg4, models: NewModelRegistry(&cfg4.AI)}
-	// 用已知模型名直接验证上下文窗口推导
+	// 内置表命中不受默认值影响
 	_ = knownContextWindows["gpt-4o"]
 	if got := knownContextWindows["gpt-4o"]; got != 128000 {
 		t.Fatalf("gpt-4o 上下文窗口 = %d, want 128000", got)
 	}
-	if got := svc4.models.ContextWindow(); got != 64000 {
-		t.Fatalf("未设置模型时 ContextWindow = %d, want 64000", got)
+	// 旧字段 ai.context_window 已废弃：即使配了 64000 也不再影响未收录模型。
+	cfg4 := &core.Config{AI: core.AIConfig{ContextWindow: 64000}}
+	svc4 := &Service{cfg: cfg4, models: NewModelRegistry(&cfg4.AI)}
+	if got := svc4.models.ContextWindow(); got != 1048576 {
+		t.Fatalf("废弃 context_window 仍生效: ContextWindow = %d, want 1048576", got)
+	}
+	// 新字段就是未收录模型的默认值，显示来源应为“默认”。
+	cfg5 := &core.Config{AI: core.AIConfig{DefaultContextWindow: 65536}}
+	svc5 := &Service{cfg: cfg5, models: NewModelRegistry(&cfg5.AI)}
+	if got := svc5.models.ContextWindow(); got != 65536 {
+		t.Fatalf("ContextWindow = %d, want 65536", got)
+	}
+	if win, src := svc5.models.ResolveWindow("", "unlisted-model"); win != 65536 || src != WindowSourceDefault {
+		t.Fatalf("ResolveWindow = %d/%s, want 65536/default", win, src)
 	}
 }

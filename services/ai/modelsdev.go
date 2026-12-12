@@ -357,7 +357,8 @@ func (r *ModelRegistry) PriceForModel(model string) (modelsdev.Price, bool) {
 	found := false
 	for _, m := range entries {
 		if !m.Price.Known {
-			continue
+			// 任一 provider 缺价就无法确认这份聚合对应哪张价目表。
+			return modelsdev.Price{}, false
 		}
 		if !found {
 			chosen, found = m.Price, true

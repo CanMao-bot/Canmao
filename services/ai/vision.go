@@ -76,6 +76,8 @@ func (s *Service) describeImages(ctx context.Context, imageDataURLs []string) st
 	defer cancel()
 	cctx = WithModelOverride(cctx, visionCfg.Model)
 	cctx = context.WithValue(cctx, endpointKey{}, requestEndpoint{baseURL, apiKey, visionCfg.Model, proxy, s.models.ContextWindowFor(visionCfg.Model), selected.Provider})
+	// 识图转述是辅助调用(常配小模型)，与主对话分开统计。
+	cctx = WithUsageCategory(cctx, core.UsageCategoryAux+"vision")
 	resp, err := vc.Complete(cctx, []Message{msg}, nil)
 	if err != nil {
 		log.Printf("[ai] 识图转述失败: %v", err)
