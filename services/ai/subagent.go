@@ -891,9 +891,9 @@ func (s *Service) registerSubagentTools() {
 			"compact":                {Type: "integer", Description: "可选，压缩阈值 token：0=继承配置，负数=关闭"},
 			"workdir":                {Type: "string", Description: "可选，子代理工作目录。主人/管理员可用绝对路径指向会话根之外的仓库（必须存在、是目录、不是符号链接、非空，且含 Cargo.toml/go.mod/package.json/.git 之一；确实要新目录从零建项目时再传 workdir_allow_unmarked=true）。普通用户只能是会话根内的相对路径，越界会被拒。显式指定的空目录一律拒绝派发。"},
 			"workdir_allow_unmarked": {Type: "boolean", Description: "可选（仅主人/管理员）：跳过“目录必须含项目标志文件”的检查，用于在空目录从零建项目；空目录本身仍会被拒绝"},
-			"task_mode":              {Type: "string", Description: "任务模式：normal（默认，做完即止）/ plan（只出计划，拒绝副作用工具）/ goal（程序按验收检查迭代到通过）", Enum: []string{"normal", "plan", "goal"}},
-			"goal":                   {Type: "string", Description: "仅 goal：验收条件文本（给模型读，不参与程序判定）"},
-			"goal_checks":            {Type: "array", Description: "仅 goal：程序侧验收命令（在 workdir 执行；最多 5 条；走 run_command 的风险与审批）", Items: map[string]interface{}{"type": "string"}},
+			"task_mode":              {Type: "string", Description: "任务模式：normal（默认，做完即止）/ plan（只出计划，拒绝副作用工具）/ goal（程序按验收检查迭代到通过）。只传 goal 参数而未传 task_mode 时，程序会自动按 goal 处理", Enum: []string{"normal", "plan", "goal"}},
+			"goal":                   {Type: "string", Description: "goal 验收条件文本（给模型读，不参与程序判定）。传了它但没传 task_mode 会自动按 goal 模式执行"},
+			"goal_checks":            {Type: "array", Description: "goal：程序侧验收命令（在 workdir 执行；最多 5 条；走 run_command 的风险与审批）", Items: map[string]interface{}{"type": "string"}},
 			"goal_max_iterations":    {Type: "integer", Description: "仅 goal：最大迭代轮次，默认 4，上限 10"},
 			"goal_token_budget":      {Type: "integer", Description: "仅 goal：token 预算（估算），默认 120000，上限 400000"},
 		}, []string{"task"}, s.spawnSubagentCallback)
@@ -945,21 +945,36 @@ func (s *Service) spawnSubagentCallback(ctx context.Context, args map[string]int
 	scope, gid, uid := s.sessionScope(ev)
 
 	taskModeRaw := strings.TrimSpace(strArg(args, "task_mode"))
-	taskMode, ok := subagent.NormalizeTaskMode(taskModeRaw)
-	if !ok {
-		return "未知的任务模式: " + taskModeRaw + "（可用: normal / plan / goal）", nil
-	}
 	goal := subagent.Goal{
 		Criteria:      strings.TrimSpace(strArg(args, "goal")),
 		Checks:        stringSliceArg(args, "goal_checks"),
 		MaxIterations: intArg(args, "goal_max_iterations"),
 		MaxTokens:     intArg(args, "goal_token_budget"),
 	}
+	// 参数依赖前置：真机 step 489/509/532 三个不同轮次都只传了 goal 却漏了
+	// task_mode，每次都被拒、每次都得重试。这里不再拒绝，直接按 goal 处理，
+	// 并在返回里说明，避免同一错误反复烧轮次。
+	autoGoal := false
+	taskMode := subagent.TaskModeNormal
+	if taskModeRaw == "" && !goal.IsZero() {
+		taskMode = subagent.TaskModeGoal
+		autoGoal = true
+	} else {
+		var ok bool
+		taskMode, ok = subagent.NormalizeTaskMode(taskModeRaw)
+		if !ok {
+			return "未知的任务模式: " + taskModeRaw + "（可用: normal / plan / goal）", nil
+		}
+	}
+	autoNote := ""
+	if autoGoal {
+		autoNote = "\n（已自动按 task_mode=goal 处理：收到 goal 参数但未指定 task_mode）"
+	}
 	if taskMode != subagent.TaskModeGoal && (goal.Criteria != "" || len(goal.Checks) > 0) {
 		return "goal 参数只能与 task_mode=goal 一起使用", nil
 	}
 	if taskMode == subagent.TaskModeGoal && len(goal.Checks) == 0 {
-		return "goal 模式需要至少一条可执行的验收检查（goal_checks）；没有检查就无法判定完成。", nil
+		return "goal 模式需要至少一条可执行的验收检查（goal_checks）；没有检查就无法判定完成。" + autoNote, nil
 	}
 
 	privileged := s.subagentCallerPrivileged(ctx)
@@ -1020,8 +1035,8 @@ func (s *Service) spawnSubagentCallback(ctx context.Context, args map[string]int
 		// 真机 run=89 第 19、20 步就是同一个 goal 又派了一遍。
 		var duplicate *subagent.DuplicateTaskError
 		if errors.As(err, &duplicate) {
-			return fmt.Sprintf("已存在相同任务，未重复派发。task_id=%s 当前状态=%s\n用 check_subagent 查看进度；不要再次 spawn 同一任务，也不要换措辞绕过。",
-				duplicate.Task.ID, duplicate.Task.Status), nil
+			return fmt.Sprintf("已存在相同任务，未重复派发。task_id=%s 当前状态=%s\n用 check_subagent 查看进度；不要再次 spawn 同一任务，也不要换措辞绕过。%s",
+				duplicate.Task.ID, duplicate.Task.Status, autoNote), nil
 		}
 		switch {
 		case errors.Is(err, subagent.ErrBadSpec):
@@ -1041,20 +1056,20 @@ func (s *Service) spawnSubagentCallback(ctx context.Context, args map[string]int
 		if taskMode != subagent.TaskModeNormal {
 			extra = " task_mode=" + string(taskMode)
 		}
-		return fmt.Sprintf("已受理，正在后台执行。task_id=%s 当前状态=%s%s\n现在请立刻回复用户“在办了”，不要等待结果；完成后会单独推送，推送失败也会写进当前会话记忆层。", task.ID, task.Status, extra), nil
+		return fmt.Sprintf("已受理，正在后台执行。task_id=%s 当前状态=%s%s\n现在请立刻回复用户“在办了”，不要等待结果；完成后会单独推送，推送失败也会写进当前会话记忆层。%s", task.ID, task.Status, extra, autoNote), nil
 	}
 
 	done, ok := s.subagents.Wait(ctx, task.ID, 90*time.Second)
 	if ok {
-		return formatSubagentTask(done, 4000), nil
+		return formatSubagentTask(done, 4000) + autoNote, nil
 	}
 	// 90 秒没等到：转后台，并确保结果一定会回投。
 	done, finished := s.subagents.EnableDelivery(task.ID)
 	if finished {
-		return formatSubagentTask(done, 4000), nil
+		return formatSubagentTask(done, 4000) + autoNote, nil
 	}
-	return fmt.Sprintf("已等待 90 秒仍未完成，已自动转为后台执行。task_id=%s 当前状态=%s。请先告诉用户在办了，结果稍后推送。",
-		done.ID, done.Status), nil
+	return fmt.Sprintf("已等待 90 秒仍未完成，已自动转为后台执行。task_id=%s 当前状态=%s。请先告诉用户在办了，结果稍后推送。%s",
+		done.ID, done.Status, autoNote), nil
 }
 
 func (s *Service) checkSubagentCallback(ctx context.Context, args map[string]interface{}) (string, error) {

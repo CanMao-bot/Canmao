@@ -138,8 +138,8 @@ func main() {
 			}
 			// 如实打印生效值：并发/全局/深度/超时/token 预算都来自调度器配置，
 			// 不再写死一行可能与配置不符的字符串。
-			log.Printf("[subagent] 内部子代理已启用 (同会话并发 %d, 构建类全局 %d, 队列 %d, 默认超时 %s, 嵌套 %s, goal 轮次上限 %d, goal token 预算 %d, 重复派发去重窗口 %s)",
-				limits.MaxPerSession, limits.MaxBuildGlobal, limits.QueueSize, limits.DefaultTimeout, nested, limits.GoalIterations, limits.GoalTokens, limits.DedupTTL)
+			log.Printf("[subagent] 内部子代理已启用 (同会话并发 %d, 构建类全局 %d, 队列 %d, 默认超时 %s, 嵌套 %s, goal 轮次上限 %d, goal token 预算 %d, 重复派发去重窗口 %s, 去重键策略 %s)",
+				limits.MaxPerSession, limits.MaxBuildGlobal, limits.QueueSize, limits.DefaultTimeout, nested, limits.GoalIterations, limits.GoalTokens, limits.DedupTTL, limits.DedupKeyMode)
 		} else {
 			log.Printf("[subagent] 内部子代理调度器未初始化")
 		}

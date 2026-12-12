@@ -253,6 +253,9 @@ type AIConfig struct {
 	// SubagentDedupTTL 是"同一 scope 同一 task/goal"的重复派发去重窗口（秒）。
 	// 窗口内重复 spawn 直接返回已有 task_id。0=默认 600。
 	SubagentDedupTTL int `yaml:"subagent_dedup_ttl"`
+	// SubagentDedupKey 是去重键策略（B23）：task（默认，scope+task+goal）/
+	// strict（再包含 workdir 与 task_mode）/ off（关闭去重）。未知值按 task。
+	SubagentDedupKey string `yaml:"subagent_dedup_key"`
 }
 
 // ModelsDevConfig 控制 models.dev 元数据目录。目录只用于补齐
@@ -472,6 +475,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.AI.SubagentDedupTTL <= 0 {
 		c.AI.SubagentDedupTTL = 600
+	}
+	switch c.AI.SubagentDedupKey {
+	case "strict", "off":
+	default:
+		// 空值与写错的值一律回到默认 task：不能在配置写错时悄悄关掉去重。
+		c.AI.SubagentDedupKey = "task"
 	}
 	// ai.context_window 已废弃(B21)：不再把未收录模型统一伪装成 64000。
 	// 未收录模型改用 default_context_window，来源显示为“默认”。

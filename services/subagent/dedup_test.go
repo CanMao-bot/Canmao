@@ -83,6 +83,68 @@ func TestSpawnDedupExpiresAfterTTL(t *testing.T) {
 	}
 }
 
+// B23 ③：去重键策略可配置。
+// strict 模式把 workdir 与 task_mode 并入键：同一句“继续开发”指向不同仓库时
+// 不是同一个任务，不能并掉。off 模式关闭去重（排障用）。
+func TestSpawnDedupKeyModeConfigurable(t *testing.T) {
+	scope := Scope{Kind: "private", UserID: "u1"}
+
+	t.Run("strict-separates-workdir", func(t *testing.T) {
+		r := newGateRunner()
+		m, _ := startManager(t, Config{DedupKeyMode: DedupKeyStrict})
+		m.SetRunner(r)
+
+		first, err := m.Spawn(Spec{Task: "继续开发", Scope: scope, WorkDir: "repo-a"}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitStarts(t, r.started, 1)
+		if _, err := m.Spawn(Spec{Task: "继续开发", Scope: scope, WorkDir: "repo-a"}, 0); !errors.Is(err, ErrDuplicateTask) {
+			t.Fatalf("同 workdir 应去重: %v", err)
+		}
+		second, err := m.Spawn(Spec{Task: "继续开发", Scope: scope, WorkDir: "repo-b"}, 0)
+		if err != nil {
+			t.Fatalf("不同 workdir 不应去重: %v", err)
+		}
+		if second.ID == first.ID {
+			t.Fatal("不同 workdir 复用了同一个 task_id")
+		}
+	})
+
+	t.Run("off-disables-dedup", func(t *testing.T) {
+		r := newGateRunner()
+		m, _ := startManager(t, Config{DedupKeyMode: DedupKeyOff})
+		m.SetRunner(r)
+
+		first, err := m.Spawn(Spec{Task: "继续开发", Scope: scope}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := m.Spawn(Spec{Task: "继续开发", Scope: scope}, 0)
+		if err != nil {
+			t.Fatalf("off 模式不应去重: %v", err)
+		}
+		if second.ID == first.ID {
+			t.Fatal("off 模式仍复用了同一个 task_id")
+		}
+		if stats := m.Stats(); stats.Submitted != 2 || stats.Deduplicated != 0 {
+			t.Fatalf("off 模式应创建 2 个任务且不记去重: %+v", stats)
+		}
+	})
+
+	t.Run("unknown-mode-falls-back-to-task", func(t *testing.T) {
+		if got := (Config{DedupKeyMode: "bogus"}).withDefaults().DedupKeyMode; got != DedupKeyTask {
+			t.Fatalf("未知策略应回落到 task, got %q", got)
+		}
+		if got := (Config{}).withDefaults().DedupKeyMode; got != DedupKeyTask {
+			t.Fatalf("空策略应为 task, got %q", got)
+		}
+		if got := (Config{DedupKeyMode: " STRICT "}).withDefaults().DedupKeyMode; got != DedupKeyStrict {
+			t.Fatalf("策略应大小写/空白归一, got %q", got)
+		}
+	})
+}
+
 // 拒绝重复派发不影响任务本身：已有任务仍然可以被查询与等待。
 func TestDeduplicatedSpawnKeepsExistingTaskUsable(t *testing.T) {
 	r := newGateRunner()

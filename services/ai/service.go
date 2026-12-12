@@ -123,7 +123,8 @@ func New(cfg *core.Config, p *perm.Store, s *session.Store, allowStore *allow.St
 	// 调度循环由 main 通过 bot.GoBackground(RunSubagents) 启动；未启动时工具会
 	// 明确报错而不是假装受理。
 	svc.subagents = subagent.New(subagent.Config{
-		DedupTTL: time.Duration(cfg.AI.SubagentDedupTTL) * time.Second,
+		DedupTTL:     time.Duration(cfg.AI.SubagentDedupTTL) * time.Second,
+		DedupKeyMode: cfg.AI.SubagentDedupKey,
 	})
 	svc.subagents.SetRunner(subagentRunner{svc: svc})
 	svc.subagents.SetDeliverer(subagentDelivery{svc: svc})

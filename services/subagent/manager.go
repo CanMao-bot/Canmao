@@ -46,8 +46,16 @@ type Config struct {
 	MaxDepth       int
 	// DedupTTL 是重复任务去重窗口，0 用 DefaultDedupTTL（10 分钟）。
 	DedupTTL time.Duration
-	Now      func() time.Time
-	Logf     func(format string, args ...interface{})
+	// DedupKeyMode 决定去重键包含哪些字段（B23）：
+	//   task   —— 默认：scope + 归一化 task + goal 摘要（B22 语义不变）；
+	//   strict —— 再带上 workdir 与 task_mode，用于同一句任务指向不同仓库的场景；
+	//   off    —— 完全关闭去重（排障用，正常运行不建议）。
+	// 未知值一律按 task 处理，避免配置写错把去重悄悄关掉。
+	DedupKeyMode string
+	// DedupKeyFunc 覆盖默认去重键生成；nil 时按 DedupKeyMode 生成。
+	DedupKeyFunc func(Spec) string
+	Now          func() time.Time
+	Logf         func(format string, args ...interface{})
 }
 
 func (c Config) withDefaults() Config {
@@ -74,6 +82,11 @@ func (c Config) withDefaults() Config {
 	}
 	if c.DedupTTL <= 0 {
 		c.DedupTTL = DefaultDedupTTL
+	}
+	if mode, ok := NormalizeDedupKeyMode(c.DedupKeyMode); ok {
+		c.DedupKeyMode = mode
+	} else {
+		c.DedupKeyMode = DedupKeyTask
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -263,6 +276,8 @@ type Limits struct {
 	GoalTokens     int
 	// DedupTTL 是重复派发去重窗口，启动日志要如实打印，否则运维看不出它生效值。
 	DedupTTL time.Duration
+	// DedupKeyMode 是去重键策略（task/strict/off），同样要如实打印。
+	DedupKeyMode string
 }
 
 // Limits 返回当前生效的预算。
@@ -276,6 +291,7 @@ func (m *Manager) Limits() Limits {
 		GoalIterations: GoalMaxIterations,
 		GoalTokens:     GoalDefaultTokens,
 		DedupTTL:       m.cfg.DedupTTL,
+		DedupKeyMode:   m.cfg.DedupKeyMode,
 	}
 }
 
@@ -368,12 +384,15 @@ func (m *Manager) Spawn(spec Spec, callerDepth int) (Task, error) {
 		return Task{}, fmt.Errorf("子代理执行器未配置")
 	}
 	now := m.cfg.Now()
-	key := DedupKey(spec.Scope, spec.Task, spec.Goal)
-	if existing := m.reusableLocked(key, now); existing != nil {
-		m.stats.dedup.Add(1)
-		snap := existing.snapshot()
-		m.warnf("spawn_dedup scope=%s task_id=%s status=%s", spec.Scope.Key(), snap.ID, snap.Status)
-		return snap, &DuplicateTaskError{Task: snap}
+	key := ""
+	if m.cfg.DedupKeyMode != DedupKeyOff {
+		key = m.dedupKey(spec)
+		if existing := m.reusableLocked(key, now); existing != nil {
+			m.stats.dedup.Add(1)
+			snap := existing.snapshot()
+			m.infof("spawn_dedup scope=%s task_id=%s status=%s mode=%s", spec.Scope.Key(), snap.ID, snap.Status, m.cfg.DedupKeyMode)
+			return snap, &DuplicateTaskError{Task: snap}
+		}
 	}
 	if len(m.queue) >= m.cfg.QueueSize {
 		m.stats.dropped.Add(1)
@@ -392,7 +411,9 @@ func (m *Manager) Spawn(spec Spec, callerDepth int) (Task, error) {
 	}
 	m.tasks[id] = t
 	m.queue = append(m.queue, t)
-	m.dedup[key] = dedupEntry{id: id, at: now}
+	if key != "" {
+		m.dedup[key] = dedupEntry{id: id, at: now}
+	}
 	m.stats.submitted.Add(1)
 	m.cond.Signal()
 	return t.snapshot(), nil
@@ -402,6 +423,40 @@ func (m *Manager) Spawn(spec Spec, callerDepth int) (Task, error) {
 type dedupEntry struct {
 	id string
 	at time.Time
+}
+
+// 去重键策略。默认 task 保持 B22 语义；strict 在键里再加 workdir 与 task_mode；
+// off 关闭去重（只用于排障）。
+const (
+	DedupKeyTask   = "task"
+	DedupKeyStrict = "strict"
+	DedupKeyOff    = "off"
+)
+
+// NormalizeDedupKeyMode 归一化去重键策略；空值按 task。
+func NormalizeDedupKeyMode(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", DedupKeyTask:
+		return DedupKeyTask, true
+	case DedupKeyStrict:
+		return DedupKeyStrict, true
+	case DedupKeyOff:
+		return DedupKeyOff, true
+	}
+	return "", false
+}
+
+// dedupKey 按当前配置生成去重键。显式注入的 DedupKeyFunc 优先级最高。
+func (m *Manager) dedupKey(spec Spec) string {
+	if m.cfg.DedupKeyFunc != nil {
+		return m.cfg.DedupKeyFunc(spec)
+	}
+	key := DedupKey(spec.Scope, spec.Task, spec.Goal)
+	if m.cfg.DedupKeyMode == DedupKeyStrict {
+		// 同一句"继续开发"指向不同仓库时不是同一个任务，不能并掉。
+		key += "\x1d" + normalizeDedupText(spec.WorkDir) + "\x1d" + string(spec.TaskMode)
+	}
+	return key
 }
 
 // DedupKey 把 scope + 归一化 task + goal 摘要压成一个去重键。
@@ -839,4 +894,9 @@ func (m *Manager) debugf(format string, args ...interface{}) {
 
 func (m *Manager) warnf(format string, args ...interface{}) {
 	m.cfg.Logf("WARN subagent: "+format, args...)
+}
+
+// infof 是命中重复派发这类“正常但需要留痕”的事件，不升级成 WARN。
+func (m *Manager) infof(format string, args ...interface{}) {
+	m.cfg.Logf("INFO subagent: "+format, args...)
 }
