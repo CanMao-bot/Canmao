@@ -225,7 +225,15 @@ type AIConfig struct {
 	SessionMode         string           `yaml:"session_mode"`          // group: merged=全群合并 / separate=按用户独立
 	MentionOnly         bool             `yaml:"mention_only"`          // 群内仅 @bot 时响应
 	ReplyProbability    *float64         `yaml:"reply_probability"`     // 群消息概率触发 AI(0~1, 0=禁用), nil=默认全触发
-	ContextWindow       int              `yaml:"context_window"`        // 模型上下文窗口 token 数
+	// Deprecated: B21 起不再参与上下文窗口解析。旧配置里的 context_window 曾把
+	// 所有未收录模型伪装成同一个值(默认 64000)，现已由 default_context_window
+	// 取代；仅保留字段以兼容旧文件，不再读取。
+	ContextWindow int `yaml:"context_window"`
+	// DefaultContextWindow 是未收录模型的上下文窗口默认值(来源标注为“默认”)。
+	// 主人 2026-12-12 告知：现在新模型一律 1M 上下文。
+	DefaultContextWindow int `yaml:"default_context_window"`
+	// ModelsDev 控制 models.dev 模型元数据目录的拉取与缓存。
+	ModelsDev           ModelsDevConfig  `yaml:"models_dev"`
 	MaxIterations       int              `yaml:"max_iterations"`        // Agent 工具调用最大轮数
 	ToolResultMax       int              `yaml:"tool_result_max"`       // 工具结果最大字符数(超出截断)
 	ModeDefault         string           `yaml:"mode_default"`          // 默认会话模式: work|code
@@ -239,6 +247,27 @@ type AIConfig struct {
 	// 排在历史消息之后，不写会话库。0 表示用默认值(15 条 / 30 分钟)。
 	GroupContextLimit         int `yaml:"group_context_limit"`
 	GroupContextWindowMinutes int `yaml:"group_context_window_minutes"`
+}
+
+// ModelsDevConfig 控制 models.dev 元数据目录。目录只用于补齐
+// “上下文窗口 / 输出上限 / 是否对话模型 / 公开牌价”，解析失败一律降级到
+// 内置表与默认值，绝不影响启动。
+type ModelsDevConfig struct {
+	Enabled *bool `yaml:"enabled"` // nil=开启；false 时完全不联网
+	// URL 允许指向镜像；默认 https://models.dev/api.json
+	URL string `yaml:"url"`
+	// Proxy 是显式代理(如 http://127.0.0.1:7890)。空=直连。
+	// 🔴 刻意不读 HTTP_PROXY/HTTPS_PROXY：本机那两个变量指向已失效端口。
+	Proxy string `yaml:"proxy"`
+	// TimeoutSeconds 单次拉取硬超时，默认 20 秒。
+	TimeoutSeconds int `yaml:"timeout_seconds"`
+	// RefreshHours 定时刷新间隔，默认 24 小时。
+	RefreshHours int `yaml:"refresh_hours"`
+	// Dir 是缓存目录；空值用 data.dir/modelsdev。
+	Dir string `yaml:"dir"`
+	// Providers 把本地 provider 名映射到 models.dev 的 provider key，
+	// 例如 token-plan: alibaba-token-plan。未列出的名字先按同名匹配，再全局查找。
+	Providers map[string]string `yaml:"providers"`
 }
 
 // ModeLockedGroups 支持 YAML 列表或逗号/空格分隔的字符串。
@@ -331,6 +360,9 @@ func LoadConfig(path string) (*Config, error) {
 		cfg.Skills.Dir = absDir(filepath.Dir(abs), cfg.Skills.Dir)
 		cfg.Plugin.Dir = absDir(filepath.Dir(abs), cfg.Plugin.Dir)
 		cfg.AI.PromptDir = absDir(filepath.Dir(abs), cfg.AI.PromptDir)
+		if cfg.AI.ModelsDev.Dir != "" {
+			cfg.AI.ModelsDev.Dir = absDir(filepath.Dir(abs), cfg.AI.ModelsDev.Dir)
+		}
 		if cfg.Workspace.Dir != "" {
 			cfg.Workspace.Dir = absDir(filepath.Dir(abs), cfg.Workspace.Dir)
 		}
@@ -429,8 +461,24 @@ func (c *Config) applyDefaults() {
 	if c.AI.ToolResultMax <= 0 {
 		c.AI.ToolResultMax = 3000
 	}
-	if c.AI.ContextWindow <= 0 {
-		c.AI.ContextWindow = 64000
+	// ai.context_window 已废弃(B21)：不再把未收录模型统一伪装成 64000。
+	// 未收录模型改用 default_context_window，来源显示为“默认”。
+	if c.AI.DefaultContextWindow <= 0 {
+		c.AI.DefaultContextWindow = 1048576
+	}
+	md := &c.AI.ModelsDev
+	if md.Enabled == nil {
+		on := true
+		md.Enabled = &on
+	}
+	if md.URL == "" {
+		md.URL = "https://models.dev/api.json"
+	}
+	if md.TimeoutSeconds <= 0 {
+		md.TimeoutSeconds = 20
+	}
+	if md.RefreshHours <= 0 {
+		md.RefreshHours = 24
 	}
 	if c.Skills.Dir == "" {
 		c.Skills.Dir = "skills"

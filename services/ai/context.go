@@ -68,15 +68,24 @@ func (s *Service) compactThreshold() int {
 }
 
 func (s *Service) inputBudget(ctx context.Context) int {
-	window := s.cfg.AI.ContextWindow
+	// 未收录模型不再落到写死的 64000：默认值与显示/运行时同源。
+	window := 0
+	if s.cfg.AI.DefaultContextWindow > 0 {
+		window = s.cfg.AI.DefaultContextWindow
+	} else {
+		window = 1048576
+	}
 	if s.models != nil {
 		window = s.models.ContextWindowFor(modelFromCtx(ctx))
 	}
-	if endpoint, ok := ctx.Value(endpointKey{}).(requestEndpoint); ok {
+	if endpoint, ok := ctx.Value(endpointKey{}).(requestEndpoint); ok && endpoint.Window > 0 {
 		window = endpoint.Window
 	}
 	if window <= 0 {
-		window = 64000
+		window = s.cfg.AI.DefaultContextWindow
+	}
+	if window <= 0 {
+		window = 1048576
 	}
 	output := s.cfg.AI.MaxTokens
 	if output <= 0 {
