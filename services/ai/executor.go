@@ -28,6 +28,18 @@ func (s *Service) requestTools(ctx context.Context) []Tool {
 	return s.toolsSnapshot()
 }
 
+// finalTools is the tool set for the "budget exhausted" final model call. An
+// exact request set must stay exact there too; otherwise a non-announced hook
+// could regain qq_send_message through the resident list.
+func (s *Service) finalTools(ctx context.Context) []Tool {
+	if tools, ok := ctx.Value(toolSetKey{}).([]Tool); ok {
+		if exact, _ := ctx.Value(exactToolSetKey{}).(bool); exact {
+			return tools
+		}
+	}
+	return s.residentTools
+}
+
 func (s *Service) runTrace(id int64) string {
 	steps, err := s.session.Steps(id)
 	if err != nil {

@@ -138,7 +138,17 @@ func (t *task) snapshot() Task {
 		Compact:       t.spec.Compact,
 		Verdict:       t.result.Verdict,
 		VerdictDetail: t.result.VerdictDetail,
+		Hook:          copyHook(t.spec.Hook),
+		UsageCategory: t.spec.UsageCategory,
 	}
+}
+
+func copyHook(h *HookTarget) *HookTarget {
+	if h == nil {
+		return nil
+	}
+	v := *h
+	return &v
 }
 
 type counters struct {
@@ -151,11 +161,19 @@ type counters struct {
 	dropped   atomic.Int64
 }
 
+// CompletionSink receives every terminal task that carries a HookTarget.
+// Implementations must be quick (a durable insert) and must not call back into
+// the manager synchronously.
+type CompletionSink interface {
+	TaskCompleted(Task)
+}
+
 // Manager 是子代理调度器。零值不可用，必须用 New 构造。
 type Manager struct {
 	cfg       Config
 	runner    Runner
 	deliverer Deliverer
+	completer CompletionSink
 
 	mu       sync.Mutex
 	cond     *sync.Cond
@@ -201,6 +219,13 @@ func (m *Manager) SetRunner(r Runner) {
 func (m *Manager) SetDeliverer(d Deliverer) {
 	m.mu.Lock()
 	m.deliverer = d
+	m.mu.Unlock()
+}
+
+// SetCompletionSink 注入完成钩子接收器。为空时钩子事件不会产生。
+func (m *Manager) SetCompletionSink(s CompletionSink) {
+	m.mu.Lock()
+	m.completer = s
 	m.mu.Unlock()
 }
 
@@ -306,6 +331,11 @@ func (m *Manager) Spawn(spec Spec, callerDepth int) (Task, error) {
 	}
 	if callerDepth > m.cfg.MaxDepth {
 		return Task{}, ErrDepthLimit
+	}
+	// Hooks are only allowed from the top-level caller. A subagent cannot set
+	// its own hook, climb generations, or point at a different conversation.
+	if spec.Hook != nil && callerDepth > 0 {
+		return Task{}, ErrHookScope
 	}
 
 	m.mu.Lock()
@@ -563,14 +593,15 @@ func (m *Manager) runTask(t *task) {
 		ActorID: t.spec.ActorID,
 		Depth:   t.depth,
 
-		Prompt:   t.spec.Prompt,
-		Model:    t.spec.Model,
-		Thinking: t.spec.Thinking,
-		Compact:  t.spec.Compact,
-		WorkDir:  t.spec.WorkDir,
-		TaskMode: t.spec.TaskMode,
-		Goal:     t.spec.Goal,
-		Timeout:  t.timeout,
+		Prompt:        t.spec.Prompt,
+		Model:         t.spec.Model,
+		Thinking:      t.spec.Thinking,
+		Compact:       t.spec.Compact,
+		WorkDir:       t.spec.WorkDir,
+		TaskMode:      t.spec.TaskMode,
+		Goal:          t.spec.Goal,
+		Timeout:       t.timeout,
+		UsageCategory: t.spec.UsageCategory,
 	}
 	res, err := m.runner.Run(t.ctx, req)
 
@@ -596,10 +627,23 @@ func (m *Manager) runTask(t *task) {
 	}
 	notify := t.notify
 	status := t.status
+	snap := t.snapshot()
+	sink := m.completer
 	m.mu.Unlock()
 
 	if notify && status != StatusCanceled {
 		m.deliver(t)
+	}
+	// 钩子只记录终态事件；真正的模型轮次由 hooks 服务合并后执行。
+	if sink != nil && snap.Hook != nil {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					m.warnf("hook_panic id=%s err=%v", snap.ID, r)
+				}
+			}()
+			sink.TaskCompleted(snap)
+		}()
 	}
 
 	m.mu.Lock()

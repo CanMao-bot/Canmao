@@ -70,6 +70,10 @@ func (s *Service) startProgress(ctx context.Context, ev *core.Event) (context.Co
 	if s == nil || s.cfg == nil || !core.FeatureOn(s.cfg.Progress.Enabled) || ev == nil || ev.UserID == "" {
 		return ctx, nil
 	}
+	// 钩子轮次默认不往群里说话，进度播报也必须一起静默。
+	if active, _ := ctx.Value(hookTurnKey{}).(bool); active {
+		return ctx, nil
+	}
 	target, err := qqMessageTargetFor(ev, nil)
 	if err != nil {
 		return ctx, nil

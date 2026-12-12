@@ -1,0 +1,453 @@
+// Package hooks turns durable task-completion events into one extra parent
+// conversation turn.
+//
+// Safety rules baked into this package:
+//   - the target is always the parent session recorded by the task; a hook
+//     cannot choose another session;
+//   - merges are bounded by a fixed window and a per-round cap;
+//   - per-session and global hourly turn caps plus a pending queue cap make a
+//     completion storm drop events instead of starting unlimited model calls;
+//   - deduplication lives in SQLite, so restarts and duplicate deliveries do
+//     not fire twice.
+package hooks
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"gobot/services/subagent"
+	hookstore "gobot/store/hooks"
+)
+
+// Runner runs one merged parent turn. Both this package and the AI service
+// share the request type; the AI implementation must still use authority for
+// permissions, the existing agent loop, and the existing approval boundary.
+type Runner interface {
+	RunHookTurn(ctx context.Context, req TurnRequest) (string, error)
+}
+
+// TurnRequest is one merged hook round.
+type TurnRequest struct {
+	ParentSession int64
+	Scope         string
+	GroupID       string
+	UserID        string
+	ActorID       string
+	Announce      bool
+	BatchID       string
+	Events        []hookstore.Event
+}
+
+// Validator checks that the parent session still exists and matches the saved
+// scope. It must not be used for permission levels; those go through
+// authority inside the AI turn.
+type Validator interface {
+	Valid(parentSession int64, scope, groupID, userID string) error
+}
+
+// ValidatorFunc adapts a function to Validator.
+type ValidatorFunc func(parentSession int64, scope, groupID, userID string) error
+
+func (f ValidatorFunc) Valid(parentSession int64, scope, groupID, userID string) error {
+	return f(parentSession, scope, groupID, userID)
+}
+
+// GroupAliveFunc reports whether a group still exists. An error means "unknown"
+// and is kept (unless DropOnGroupError is set) so a transient API failure does
+// not destroy pending work.
+type GroupAliveFunc func(groupID string) (bool, error)
+
+// Config is the storm-control budget. Zero values are replaced by defaults.
+type Config struct {
+	MergeWindow            time.Duration
+	Tick                   time.Duration
+	MaxBatch               int
+	MaxRoundsPerHour       int
+	MaxRoundsPerHourGlobal int
+	QueueLimit             int
+	MaxAttempts            int
+	MaxAge                 time.Duration
+	TurnTimeout            time.Duration
+	RetentionRows          int64
+	DropOnGroupError       bool
+	GroupAlive             GroupAliveFunc
+	Logf                   func(format string, args ...interface{})
+}
+
+func (c Config) withDefaults() Config {
+	if c.MergeWindow <= 0 {
+		c.MergeWindow = 2 * time.Second
+	}
+	if c.Tick <= 0 {
+		c.Tick = time.Second
+	}
+	if c.MaxBatch <= 0 {
+		c.MaxBatch = 10
+	}
+	if c.MaxRoundsPerHour <= 0 {
+		c.MaxRoundsPerHour = 6
+	}
+	if c.MaxRoundsPerHourGlobal <= 0 {
+		c.MaxRoundsPerHourGlobal = 30
+	}
+	if c.QueueLimit <= 0 {
+		c.QueueLimit = 64
+	}
+	if c.MaxAttempts <= 0 {
+		c.MaxAttempts = 3
+	}
+	if c.MaxAge <= 0 {
+		c.MaxAge = 24 * time.Hour
+	}
+	if c.TurnTimeout <= 0 {
+		c.TurnTimeout = 5 * time.Minute
+	}
+	if c.Logf == nil {
+		c.Logf = log.Printf
+	}
+	return c
+}
+
+// Stats exposes counters so operators can see drops instead of guessing.
+type Stats struct {
+	Accepted       int64
+	Duplicates     int64
+	DroppedQueue   int64
+	DroppedLimit   int64
+	DroppedStale   int64
+	DroppedInvalid int64
+	Rounds         int64
+	Fired          int64
+	Retried        int64
+	Failed         int64
+	Recovered      int64
+}
+
+type counters struct {
+	accepted, duplicates, droppedQueue, droppedLimit, droppedStale, droppedInvalid atomic.Int64
+	rounds, fired, retried, failed, recovered                                      atomic.Int64
+}
+
+// Service owns the merge loop and the outbox store.
+type Service struct {
+	store     *hookstore.Store
+	runner    Runner
+	validator Validator
+	cfg       Config
+	stats     counters
+	now       func() time.Time
+}
+
+// New builds a hook service. The caller wires stores and starts Run.
+func New(store *hookstore.Store, runner Runner, validator Validator, cfg Config) *Service {
+	return &Service{store: store, runner: runner, validator: validator, cfg: cfg.withDefaults(), now: time.Now}
+}
+
+// Name lets the service be mounted through bot.GoBackground.
+func (s *Service) Name() string { return "hooks" }
+
+// Run is the worker loop. It recovers once, then merges and fires on a ticker.
+func (s *Service) Run(ctx context.Context) {
+	if s == nil || s.store == nil || s.runner == nil {
+		return
+	}
+	s.recover(ctx)
+	ticker := time.NewTicker(s.cfg.Tick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.tick(ctx)
+		}
+	}
+}
+
+// TaskCompleted is the subagent CompletionSink. It writes only the durable
+// event; the model turn happens later in the merge loop.
+func (s *Service) TaskCompleted(t subagent.Task) {
+	if s == nil || t.Hook == nil {
+		return
+	}
+	if t.Hook.ParentSession <= 0 || !t.Scope.Valid() {
+		s.cfg.Logf("[hook] rejected task=%s reason=invalid_parent", t.ID)
+		return
+	}
+	// A hook may only be attached by the top-level caller. A subagent cannot
+	// create another generation that points at an arbitrary session.
+	if t.Depth > 1 {
+		s.cfg.Logf("[hook] rejected task=%s reason=cross_generation depth=%d", t.ID, t.Depth)
+		return
+	}
+	event := ""
+	switch t.Status {
+	case subagent.StatusSucceeded:
+		event = "finished"
+	case subagent.StatusFailed, subagent.StatusTimeout:
+		event = "failed"
+	case subagent.StatusCanceled:
+		event = "cancelled"
+	default:
+		return
+	}
+	payload := hookPayload(t)
+	e := hookstore.Event{
+		ParentSession: t.Hook.ParentSession,
+		Scope:         t.Scope.Kind,
+		GroupID:       t.Scope.GroupID,
+		UserID:        t.Scope.UserID,
+		ActorID:       t.ActorID,
+		TaskID:        t.ID,
+		Event:         event,
+		Announce:      t.Hook.Announce,
+		Status:        hookstore.StatusPending,
+		PayloadRef:    "subagent:" + t.ID,
+		Payload:       payload,
+	}
+	if err := s.Enqueue(e); err != nil {
+		s.cfg.Logf("[hook] enqueue_failed task=%s event=%s err=%v", t.ID, event, err)
+	}
+}
+
+// Enqueue stores one event. Duplicate (task_id, event) pairs are ignored.
+func (s *Service) Enqueue(e hookstore.Event) error {
+	if s == nil || s.store == nil {
+		return fmt.Errorf("钩子存储未初始化")
+	}
+	if e.DedupKey == "" {
+		e.DedupKey = e.TaskID + "\x00" + e.Event
+	}
+	id, inserted, err := s.store.Insert(e, s.cfg.QueueLimit)
+	if errors.Is(err, hookstore.ErrQueueFull) {
+		s.stats.droppedQueue.Add(1)
+		s.cfg.Logf("[hook] dropped task=%s event=%s parent=%d reason=queue_full", e.TaskID, e.Event, e.ParentSession)
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if !inserted {
+		s.stats.duplicates.Add(1)
+		return nil
+	}
+	s.stats.accepted.Add(1)
+	s.cfg.Logf("[hook] queued id=%d task=%s event=%s parent=%d", id, e.TaskID, e.Event, e.ParentSession)
+	return nil
+}
+
+// Stats returns the runtime counters.
+func (s *Service) Stats() Stats {
+	return Stats{
+		Accepted:       s.stats.accepted.Load(),
+		Duplicates:     s.stats.duplicates.Load(),
+		DroppedQueue:   s.stats.droppedQueue.Load(),
+		DroppedLimit:   s.stats.droppedLimit.Load(),
+		DroppedStale:   s.stats.droppedStale.Load(),
+		DroppedInvalid: s.stats.droppedInvalid.Load(),
+		Rounds:         s.stats.rounds.Load(),
+		Fired:          s.stats.fired.Load(),
+		Retried:        s.stats.retried.Load(),
+		Failed:         s.stats.failed.Load(),
+		Recovered:      s.stats.recovered.Load(),
+	}
+}
+
+// recover applies the restart policy before the first tick.
+func (s *Service) recover(ctx context.Context) {
+	reset, failed, err := s.store.Recover(s.cfg.MaxAttempts)
+	if err != nil {
+		s.cfg.Logf("[hook] recover_failed err=%v", err)
+	}
+	if reset > 0 || failed > 0 {
+		s.cfg.Logf("[hook] recovered reset=%d failed=%d", reset, failed)
+		s.stats.recovered.Add(reset)
+	}
+	rows, err := s.store.OpenRows(5000)
+	if err != nil {
+		s.cfg.Logf("[hook] recover_scan_failed err=%v", err)
+		return
+	}
+	now := s.now().Unix()
+	cutoff := now - int64(s.cfg.MaxAge/time.Second)
+	for _, e := range rows {
+		switch {
+		case e.CreatedAt < cutoff:
+			s.dropRow(e, "stale")
+		case s.validator != nil:
+			if err := s.validator.Valid(e.ParentSession, e.Scope, e.GroupID, e.UserID); err != nil {
+				s.dropRow(e, "parent_invalid")
+			}
+			// waiting rows that are still fresh and valid stay waiting: the
+			// task is assumed to still be running after the restart.
+		}
+	}
+	select {
+	case <-ctx.Done():
+	default:
+	}
+}
+
+func (s *Service) tick(ctx context.Context) {
+	if s == nil || s.store == nil || s.runner == nil {
+		return
+	}
+	now := s.now().Unix()
+	cutoff := now - int64(s.cfg.MergeWindow/time.Second)
+	if s.cfg.MergeWindow > 0 && s.cfg.MergeWindow < time.Second {
+		cutoff = now // sub-second windows are expressed by tests with zero; keep now
+	}
+	batches, err := s.store.ClaimBatches(cutoff, now, s.cfg.MaxBatch)
+	if err != nil {
+		s.cfg.Logf("[hook] claim_failed err=%v", err)
+		return
+	}
+	for _, batch := range batches {
+		s.runBatch(ctx, batch)
+	}
+}
+
+func (s *Service) runBatch(parent context.Context, b hookstore.Batch) {
+	if len(b.Events) == 0 {
+		return
+	}
+	first := b.Events[0]
+	if s.validator != nil {
+		if err := s.validator.Valid(b.ParentSession, first.Scope, first.GroupID, first.UserID); err != nil {
+			s.finishDropped(b, "parent_invalid")
+			return
+		}
+	}
+	now := s.now().Unix()
+	if first.CreatedAt < now-int64(s.cfg.MaxAge/time.Second) {
+		s.finishDropped(b, "stale")
+		return
+	}
+	if first.Scope == "group" && s.cfg.GroupAlive != nil {
+		alive, err := s.cfg.GroupAlive(first.GroupID)
+		if err != nil {
+			if s.cfg.DropOnGroupError {
+				s.finishDropped(b, "group_gone")
+				return
+			}
+			s.cfg.Logf("[hook] group_check_unknown group=%s err=%v", first.GroupID, err)
+		} else if !alive {
+			s.finishDropped(b, "group_gone")
+			return
+		}
+	}
+	since := now - 3600
+	if n, err := s.store.CountFiredSince(b.ParentSession, since); err == nil && n >= int64(s.cfg.MaxRoundsPerHour) {
+		s.finishDropped(b, "hourly_limit_session")
+		return
+	}
+	if n, err := s.store.CountFiredGlobalSince(since); err == nil && n >= int64(s.cfg.MaxRoundsPerHourGlobal) {
+		s.finishDropped(b, "hourly_limit_global")
+		return
+	}
+
+	announce := false
+	for _, e := range b.Events {
+		announce = announce || e.Announce
+	}
+	req := TurnRequest{
+		ParentSession: b.ParentSession,
+		Scope:         first.Scope,
+		GroupID:       first.GroupID,
+		UserID:        first.UserID,
+		ActorID:       first.ActorID,
+		Announce:      announce,
+		BatchID:       b.ID,
+		Events:        b.Events,
+	}
+	ctx, cancel := context.WithTimeout(parent, s.cfg.TurnTimeout)
+	_, err := s.runner.RunHookTurn(ctx, req)
+	cancel()
+	switch {
+	case err == nil, errors.Is(err, ErrAlreadyHandled):
+		if finishErr := s.store.FinishBatch(b.ID, hookstore.StatusFired, 0, ""); finishErr != nil {
+			s.cfg.Logf("[hook] finish_failed batch=%s err=%v", b.ID, finishErr)
+			return
+		}
+		s.stats.rounds.Add(1)
+		s.stats.fired.Add(int64(len(b.Events)))
+		for _, e := range b.Events {
+			s.cfg.Logf("[hook] fired task=%s event=%s parent=%d merged=%d", e.TaskID, e.Event, b.ParentSession, len(b.Events))
+		}
+	case errors.Is(err, ErrPermanent):
+		s.finishDropped(b, "permanent:"+err.Error())
+	case b.Events[0].Attempts >= s.cfg.MaxAttempts:
+		_ = s.store.FinishBatch(b.ID, hookstore.StatusFailed, 0, err.Error())
+		s.stats.failed.Add(int64(len(b.Events)))
+		s.cfg.Logf("[hook] failed batch=%s attempts=%d err=%v", b.ID, b.Events[0].Attempts, err)
+	default:
+		backoff := int64(b.Events[0].Attempts) * 5
+		_ = s.store.FinishBatch(b.ID, hookstore.StatusPending, s.now().Unix()+backoff, err.Error())
+		s.stats.retried.Add(1)
+		s.cfg.Logf("[hook] retry batch=%s attempts=%d err=%v", b.ID, b.Events[0].Attempts, err)
+	}
+}
+
+func (s *Service) finishDropped(b hookstore.Batch, reason string) {
+	_ = s.store.FinishBatch(b.ID, hookstore.StatusDropped, 0, reason)
+	n := int64(len(b.Events))
+	switch {
+	case strings.HasPrefix(reason, "parent_invalid"):
+		s.stats.droppedInvalid.Add(n)
+	case reason == "stale":
+		s.stats.droppedStale.Add(n)
+	default:
+		s.stats.droppedLimit.Add(n)
+	}
+	for _, e := range b.Events {
+		s.cfg.Logf("[hook] dropped task=%s event=%s parent=%d merged=%d reason=%s", e.TaskID, e.Event, b.ParentSession, len(b.Events), reason)
+	}
+}
+
+func (s *Service) dropRow(e hookstore.Event, reason string) {
+	if err := s.store.SetStatus(e.ID, hookstore.StatusDropped, reason); err != nil {
+		s.cfg.Logf("[hook] drop_failed id=%d err=%v", e.ID, err)
+		return
+	}
+	switch reason {
+	case "stale":
+		s.stats.droppedStale.Add(1)
+	default:
+		s.stats.droppedInvalid.Add(1)
+	}
+	s.cfg.Logf("[hook] dropped task=%s event=%s parent=%d reason=%s", e.TaskID, e.Event, e.ParentSession, reason)
+}
+
+// ErrPermanent marks an error that must not be retried.
+var ErrPermanent = errors.New("钩子触发被永久拒绝")
+
+// ErrAlreadyHandled means the parent turn was already injected for this batch.
+// It is a successful terminal result, not a duplicate side effect.
+var ErrAlreadyHandled = errors.New("钩子轮次已处理")
+
+func hookPayload(t subagent.Task) string {
+	var b strings.Builder
+	if t.Summary != "" {
+		b.WriteString("摘要: " + t.Summary + "\n")
+	}
+	if t.Error != "" {
+		b.WriteString("错误: " + t.Error + "\n")
+	}
+	if t.Output != "" {
+		b.WriteString("输出:\n" + t.Output)
+	}
+	return clamp(b.String(), 12000)
+}
+
+func clamp(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
+}

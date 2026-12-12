@@ -1055,11 +1055,12 @@ func (s *Service) runAgent(ctx context.Context, messages []Message, ev *core.Eve
 	}
 	// No further task operations after the budget; output remains available.
 	cur = append(cur, NewTextMessage("system", "本轮操作预算已用尽，请根据已有结果收尾。仍可用 qq_send_message 输出消息，但不得声称未执行的操作已完成。"))
-	if estimateRequestTokens(cur, s.residentTools) <= budget {
+	finalTools := s.finalTools(ctx)
+	if estimateRequestTokens(cur, finalTools) <= budget {
 		if err := s.checkRunGroupAI(ctx); err != nil {
 			return "", err
 		}
-		msg, err := s.client.Complete(ctx, cur, s.residentTools)
+		msg, err := s.client.Complete(ctx, cur, finalTools)
 		if err == nil && len(msg.ToolCalls) == 0 {
 			if err := s.checkRunGroupAI(ctx); err != nil {
 				return "", err

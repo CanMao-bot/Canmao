@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gobot/core"
+	"gobot/services/hooks"
 	"gobot/services/subagent"
 	"gobot/store/session"
 )
@@ -135,8 +136,16 @@ func (s *Service) runSubagentTask(ctx context.Context, req subagent.RunRequest) 
 	ctx = WithSessionMode(core.WithUsageSession(ctx, id), sessionMode)
 	ctx = context.WithValue(ctx, groupAIGuardKey{}, ev.IsGroup())
 	ctx = context.WithValue(ctx, subagentDepthKey{}, req.Depth)
-	// 子代理是独立对话，既不算主对话也不算辅助小调用。
-	ctx = WithUsageCategory(ctx, core.UsageCategorySubagent)
+	// 子代理是独立对话。默认 subagent 桶；定时任务显式覆盖为 aux:sched，
+	// 两者都由程序在发起处标注，绝不由模型填写。
+	category := strings.TrimSpace(req.UsageCategory)
+	if category == "" {
+		category = core.UsageCategorySubagent
+	}
+	ctx = WithUsageCategory(ctx, category)
+	if ev.IsGroup() && !s.groupAIEnabled(ev.GroupID) {
+		return subagent.RunResult{}, fmt.Errorf("%w: 本群 AI 已关闭，拒绝执行子代理", hooks.ErrPermanent)
+	}
 
 	taskMode := req.TaskMode
 	if taskMode == "" {

@@ -200,6 +200,18 @@ const (
 	MaxTimeout            = 30 * time.Minute
 )
 
+// HookTarget binds a completion hook to the exact parent conversation that
+// started the task. ParentSession is the session row id; the hook layer
+// re-checks its scope before injecting anything.
+type HookTarget struct {
+	ParentSession int64 `json:"parent_session"`
+	Announce      bool  `json:"announce,omitempty"`
+}
+
+// Valid reports whether the target is usable. A zero target is never a
+// wildcard and is rejected before the task is queued.
+func (h HookTarget) Valid() bool { return h.ParentSession > 0 }
+
 // Spec 是一次子代理任务的输入。
 type Spec struct {
 	Task    string // 任务描述（必填）
@@ -209,6 +221,13 @@ type Spec struct {
 	ActorID string // 发起人标识，用于工具权限/审批校验（不携带会话内容）
 	Timeout time.Duration
 	Notify  bool // 完成后是否主动推送结果；后台任务为 true，前台等待为 false
+
+	// Hook 为空时完全不创建钩子事件，既有调用方行为不变。
+	// 只有顶层调用方(主会话/定时任务)可以设置；子代理自设会被 Spawn 拒绝。
+	Hook *HookTarget `json:"hook,omitempty"`
+	// UsageCategory 覆盖 B21 的默认 subagent 类别。定时任务用它标 aux:sched，
+	// 空值保持 subagent，旧调用方行为不变。
+	UsageCategory string `json:"usage_category,omitempty"`
 
 	// B18 可配规格。全部为零值时行为与 B18 之前一致。
 	Prompt   PromptSpec `json:"prompt,omitempty"`
@@ -250,6 +269,9 @@ func NormalizeSpec(spec Spec) (Spec, error) {
 		default:
 			return Spec{}, fmt.Errorf("%w: 未知的提示词预设 %s（可用: work, code, subagent）", ErrBadSpec, p)
 		}
+	}
+	if spec.Hook != nil && !spec.Hook.Valid() {
+		return Spec{}, fmt.Errorf("%w: 钩子必须指向有效的父会话", ErrBadSpec)
 	}
 	spec.Prompt.Inline = strings.TrimSpace(spec.Prompt.Inline)
 	spec.Prompt.File = strings.TrimSpace(spec.Prompt.File)
@@ -332,14 +354,15 @@ type RunRequest struct {
 	ActorID string
 	Depth   int // 当前子代理层级；主会话为 0，第一层子代理为 1
 
-	Prompt   PromptSpec
-	Model    string
-	Thinking string
-	Compact  int
-	WorkDir  string
-	TaskMode TaskMode
-	Goal     Goal
-	Timeout  time.Duration
+	Prompt        PromptSpec
+	Model         string
+	Thinking      string
+	Compact       int
+	WorkDir       string
+	TaskMode      TaskMode
+	Goal          Goal
+	Timeout       time.Duration
+	UsageCategory string
 }
 
 // RunResult 是子代理的产出。
@@ -405,6 +428,10 @@ type Task struct {
 	Compact       int
 	Verdict       GoalVerdict
 	VerdictDetail string
+
+	// Hook 是完成事件的目标父会话；空表示本任务不触发钩子。
+	Hook          *HookTarget
+	UsageCategory string
 }
 
 // Brief 返回适合工具输出/日志的单行摘要。
@@ -456,6 +483,7 @@ var (
 	ErrStopped    = fmt.Errorf("子代理服务正在停止，不再接收新任务")
 	ErrQueueFull  = fmt.Errorf("子代理队列已满，请稍后再试")
 	ErrDepthLimit = fmt.Errorf("子代理不能再启动子代理（已达到嵌套深度上限）")
+	ErrHookScope  = fmt.Errorf("子代理不能设置钩子或指向其他会话")
 	ErrNotFound   = fmt.Errorf("找不到该子代理任务")
 	ErrBadSpec    = fmt.Errorf("子代理任务描述不能为空")
 )
