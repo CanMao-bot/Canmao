@@ -20,6 +20,15 @@ func NewShellTool() ai.Tool {
 }
 
 func NewShellToolWithWorkspace(workspaces *workspace.Store) ai.Tool {
+	return NewShellToolWithWorkspaceAndTimeout(workspaces, 0)
+}
+
+// NewShellToolWithWorkspaceAndTimeout 在装配处注入工具级硬超时。
+//
+// B22 之前 run_command 没有工具级超时：执行器只在 Tool.Timeout<=0 时兜底 2 分钟，
+// 真机出现过 elapsed_ms=67914 的挂起记录。超时值走 ai.tool_timeout（默认 120s），
+// 由 main 在注册工具时传入，避免把配置硬编码进这个包。
+func NewShellToolWithWorkspaceAndTimeout(workspaces *workspace.Store, toolTimeout time.Duration) ai.Tool {
 	t := ai.NewTool("run_command", "在运行机器上执行系统命令并返回输出。支持工作目录与超时。真实主人发起时免审核；其他用户按配置进行 AI 审核或人工审批。",
 		map[string]*ai.ToolParam{
 			"command": {Type: "string", Description: "要执行的 shell 命令"},
@@ -57,6 +66,9 @@ func NewShellToolWithWorkspace(workspaces *workspace.Store) ai.Tool {
 		})
 	// Keep the hard risk floor; the executor selects configured AI or manual review.
 	t.Risk = ai.RiskHigh
+	if toolTimeout > 0 {
+		t.Timeout = toolTimeout
+	}
 	if runtime.GOOS == "windows" {
 		t.Function.Description += " 当前机器是 Windows，实际使用 PowerShell。必须使用 PowerShell 语法（Get-ChildItem、Select-Object、Get-Random、$null），不要使用 /dev/null、head、shuf、bash heredoc、cmd 的 %变量% 或 & 连接符。调用 .NET 文件API时使用绝对路径或(Join-Path (Get-Location) '文件')，cd不会同步.NET当前目录。"
 	} else {
@@ -101,7 +113,9 @@ func runShell(ctx context.Context, cmdStr, workdir string, timeout int) (string,
 		out = string([]rune(out)[:maxLen]) + "\n...(输出过长已截断)"
 	}
 	if cctx.Err() == context.DeadlineExceeded {
-		return out, fmt.Errorf("命令执行超时(%d秒)", timeout)
+		// 包上 DeadlineExceeded，让执行器的 toolFailureReason 归到 timeout，
+		// 而不是兜底成 error（B22：真机 34 次失败全落 error，分不清超时和内部异常）。
+		return out, fmt.Errorf("命令执行超时(%d秒): %w", timeout, context.DeadlineExceeded)
 	}
 	if cctx.Err() != nil {
 		return strings.TrimSpace(out), cctx.Err()

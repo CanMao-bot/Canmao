@@ -130,6 +130,8 @@ func (s *Store) BeginRun(sessionID int64, requestKey, input string) (*Run, bool,
 func (s *Store) BeginStep(runID int64, callID, name, args string) (*Step, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// 入库前统一成合法 UTF-8（B22：GBK 控制台输出曾以非法字节直接进库）。
+	args = normalizeText(args)
 	var step Step
 	err := s.db.QueryRow(`SELECT id, name, args, status, result FROM agent_steps WHERE run_id=? AND call_id=?`, runID, callID).Scan(&step.ID, &step.Name, &step.Args, &step.Status, &step.Result)
 	if err == nil {
@@ -152,6 +154,7 @@ func (s *Store) BeginStep(runID int64, callID, name, args string) (*Step, bool, 
 func (s *Store) UpdateStep(id int64, status, result string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	result = normalizeText(result)
 	_, err := s.db.Exec(`UPDATE agent_steps SET status=?,result=?,updated_at=? WHERE id=?`, status, result, time.Now().Unix(), id)
 	return err
 }

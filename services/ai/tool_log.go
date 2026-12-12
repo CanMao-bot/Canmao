@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 )
 
 // 平台/模型错误里只提取固定的状态码, 不复制错误正文。凭据、聊天正文和
@@ -43,6 +44,14 @@ func toolFailureReason(err error) string {
 	var pathErr *os.PathError
 	if errors.As(err, &pathErr) {
 		return "os_" + pathErr.Op
+	}
+	// 退出码不是敏感信息，而且它是区分"命令真的失败了"和"内部异常"的唯一线索：
+	// B22 真机上 34 次失败全是兜底 error，看不出是不是非零退出。
+	var exitCoder interface{ ExitCode() int }
+	if errors.As(err, &exitCoder) {
+		if code := exitCoder.ExitCode(); code > 0 {
+			return "exit_" + strconv.Itoa(code)
+		}
 	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {

@@ -469,8 +469,8 @@ func main() {
 	log.Printf("[file] 注册 %d 个文件工具", len(fileMgr.Tools()))
 
 	// 系统命令工具 (run_command, 按 ai.command_review 进行 AI 审核或人工审批)
-	aiSvc.AddTool(shell.NewShellToolWithWorkspace(workspaces))
-	log.Printf("[shell] 注册系统命令工具 run_command")
+	aiSvc.AddTool(shell.NewShellToolWithWorkspaceAndTimeout(workspaces, time.Duration(cfg.AI.ToolTimeout)*time.Second))
+	log.Printf("[shell] 注册系统命令工具 run_command (工具级超时 %ds)", cfg.AI.ToolTimeout)
 
 	// 加载 .so 插件
 	pluginMgr := plugin.New(cfg.Plugin.Dir)

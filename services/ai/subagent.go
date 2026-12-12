@@ -278,6 +278,8 @@ func (s *Service) runSubagentGoal(ctx context.Context, req subagent.RunRequest, 
 	lastText := ""
 	verdict := subagent.GoalUndetermined
 	detail := "尚未运行验收检查"
+	// 本次任务里子代理自己写出的脚本。judgeGoal 引用到这些文件的检查一律不采信。
+	selfWritten := map[string]bool{}
 	threshold := s.subagentCompactThreshold(req.Compact)
 
 	for i := 0; i < maxIter; i++ {
@@ -310,6 +312,8 @@ func (s *Service) runSubagentGoal(ctx context.Context, req subagent.RunRequest, 
 			if totalCalls > maxIter*8 {
 				return subagent.RunResult{}, fmt.Errorf("子代理工具调用数超过预算(%d)", maxIter*8)
 			}
+			// 记录它自己写出的脚本：验收时引用这些文件一律判自评。
+			noteSelfWritten(selfWritten, tc)
 			result := s.subagentToolCall(ctx, tc)
 			messages = append(messages, Message{
 				Role:       "tool",
@@ -319,7 +323,7 @@ func (s *Service) runSubagentGoal(ctx context.Context, req subagent.RunRequest, 
 		}
 
 		// 每轮结束都由程序判定；模型的文字不参与。
-		verdict, detail = s.judgeGoal(ctx, goal)
+		verdict, detail = s.judgeGoal(ctx, goal, selfWritten)
 		if verdict == subagent.GoalSatisfied {
 			return goalResult(lastText, verdict, detail), nil
 		}
@@ -344,7 +348,7 @@ func hasGoalChecks(goal subagent.Goal) bool {
 	return false
 }
 
-func (s *Service) judgeGoal(ctx context.Context, goal subagent.Goal) (subagent.GoalVerdict, string) {
+func (s *Service) judgeGoal(ctx context.Context, goal subagent.Goal, selfWritten map[string]bool) (subagent.GoalVerdict, string) {
 	var checks []string
 	for _, command := range goal.Checks {
 		if command = strings.TrimSpace(command); command != "" {
@@ -355,6 +359,14 @@ func (s *Service) judgeGoal(ctx context.Context, goal subagent.Goal) (subagent.G
 		return subagent.GoalUndetermined, "未提供可执行的验收检查"
 	}
 	for i, command := range checks {
+		// 被验收方自己写的检查脚本一律判"自评，未采信"，连跑都不跑：
+		// 真机里 verify-003b.ps1 是子代理 step 12/16 自己 write_file 写的，
+		// step 13/17 又拿它当验收依据——自己出题自己答，goal 模式等于没有。
+		if origin, ok := selfAuthoredCheck(command, selfWritten); ok {
+			return subagent.GoalUndetermined, fmt.Sprintf(
+				"验收检查引用了被验收方自己写入的脚本（%s）: %s → 判定为自评，未采信。"+
+					"验收脚本必须由调用方提供，或作为 spawn 时的 goal_checks 传入。", origin, command)
+		}
 		raw, err := json.Marshal(map[string]string{"command": command})
 		if err != nil {
 			return subagent.GoalUndetermined, "验收检查参数编码失败: " + err.Error()
@@ -702,6 +714,7 @@ func subagentUserPrompt(task, summary string, mode subagent.TaskMode, goal subag
 		for _, check := range goal.Checks {
 			b.WriteString("- " + check + "\n")
 		}
+		b.WriteString("注意：验收检查由调用方提供。你自己写出的脚本被这些检查引用时，程序会判为自评并不采信，不要靠自写脚本通过验收。\n")
 		b.WriteString(fmt.Sprintf("预算：最多 %d 轮、约 %d token、墙钟以任务超时为准。", goal.MaxIterations, goal.MaxTokens))
 	}
 	return b.String()
