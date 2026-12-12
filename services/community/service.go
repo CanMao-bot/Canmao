@@ -24,6 +24,7 @@ type Service struct {
 	loc             *time.Location
 	now             func() time.Time
 	moderationSlots chan struct{}
+	agentTasks      *AgentTasks
 
 	// 菜单分页状态只活在本进程内: 用户手输「下一页」时需要知道当前页。
 	// key 是会话+用户, 存 category/page。不做持久化, 重启后从第一页开始。

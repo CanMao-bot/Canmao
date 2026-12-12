@@ -35,7 +35,7 @@ func (s *Service) management(ctx context.Context, ev *core.Event, text string) b
 	}
 	switch cmd {
 	case "运行状态":
-		msg := "群娱服务已运行（无需AI模型）\n娱乐数据范围：" + s.scope(ev)
+		msg := CommunityStatusLine + "\n娱乐数据范围：" + s.scope(ev)
 		if ev.IsGroup() {
 			g, e := s.perm.GroupAI(ev.GroupID)
 			on := e == nil && g.Enabled && g.EnabledBy == s.bot.Cfg.Bot.MasterID

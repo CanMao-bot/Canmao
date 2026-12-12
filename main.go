@@ -19,6 +19,7 @@ import (
 	"gobot/services/dashscope"
 	"gobot/services/file"
 	"gobot/services/groupreq"
+	"gobot/services/hooks"
 	"gobot/services/mcp"
 	"gobot/services/memory"
 	"gobot/services/plugin"
@@ -30,6 +31,7 @@ import (
 	"gobot/store/allow"
 	communitystore "gobot/store/community"
 	"gobot/store/group"
+	hookstore "gobot/store/hooks"
 	memfile "gobot/store/memfile"
 	memstore "gobot/store/memory"
 	"gobot/store/modelwin"
@@ -141,6 +143,52 @@ func main() {
 		} else {
 			log.Printf("[subagent] 内部子代理调度器未初始化")
 		}
+	}
+	// 完成钩子：任务终态先落库，再由合并窗口决定是否给父会话跑一轮。
+	// 目标只来自任务记录里的父会话；权限仍由 AI 层的 authority 判定。
+	hooksStore, err := hookstore.New(filepath.Join(cfg.Data.Dir, "hooks"), hookstore.Options{MaxRows: 10000})
+	if err != nil {
+		log.Fatalf("初始化钩子存储失败: %v", err)
+	}
+	defer hooksStore.Close()
+	hooksSvc := hooks.New(hooksStore, aiSvc, hooks.ValidatorFunc(func(parent int64, scope, gid, uid string) error {
+		se, err := sessStore.Get(parent)
+		if err != nil {
+			return err
+		}
+		if se == nil {
+			return fmt.Errorf("父会话不存在")
+		}
+		if se.Scope != scope {
+			return fmt.Errorf("父会话作用域不匹配")
+		}
+		if scope == "group" && se.GroupID != gid {
+			return fmt.Errorf("父会话群标识不匹配")
+		}
+		if scope == "private" && uid != "" && se.UserID != "" && se.UserID != uid {
+			return fmt.Errorf("父会话用户不匹配")
+		}
+		return nil
+	}), hooks.Config{
+		QueueLimit:       64,
+		DropOnGroupError: true,
+		GroupAlive: func(gid string) (bool, error) {
+			getter, ok := bot.Sender.(core.GroupInfoGetter)
+			if !ok {
+				return true, nil
+			}
+			if _, err := getter.GetGroupInfo(gid); err != nil {
+				// 无法区分“群解散”和“网络抖动”，交给 DropOnGroupError 决定。
+				return false, err
+			}
+			return true, nil
+		},
+	})
+	aiSvc.SetHookService(hooksSvc)
+	if bot.GoBackground(hooksSvc.Run) {
+		log.Printf("[hook] 完成钩子已启用 (合并窗口 2s, 每会话每小时 6 轮, 队列 64)")
+	} else {
+		log.Printf("[hook] 完成钩子未启动")
 	}
 	var workspaces *workspacestore.Store
 	if core.FeatureOn(cfg.Workspace.Enabled) {
@@ -309,13 +357,14 @@ func main() {
 	}
 
 	// Community policy precedes file/plugin/AI services and their control paths.
+	var communitySvc *community.Service
 	if core.FeatureOn(cfg.Community.Enabled) {
 		communityStore, err := communitystore.New(cfg.Data.Dir)
 		if err != nil {
 			log.Fatalf("初始化群娱存储失败: %v", err)
 		}
 		defer communityStore.Close()
-		communitySvc, err := community.New(bot, communityStore, permStore)
+		communitySvc, err = community.New(bot, communityStore, permStore)
 		if err != nil {
 			log.Fatalf("初始化群娱服务失败: %v", err)
 		}
@@ -324,17 +373,23 @@ func main() {
 
 	// 定时任务服务
 	var schedSvc *sched.Scheduler
+	var schedStore *schedstore.Store
 	if cfg.Sched.Enabled {
-		schedStore, err := schedstore.New(cfg.Data.Dir)
+		schedStore, err = schedstore.New(cfg.Data.Dir)
 		if err != nil {
 			log.Printf("[sched] 初始化定时存储失败: %v", err)
 		} else {
 			defer schedStore.Close()
 			aiSvc.SetSchedStore(schedStore)
 			schedSvc = sched.New(schedStore, bot)
+			schedSvc.SetAgentRunner(aiSvc)
 			bot.RegisterService(schedSvc)
-			log.Printf("[sched] 定时任务服务已启用 (scheduleTool=%v)", cfg.Sched.ScheduleTool)
+			log.Printf("[sched] 定时任务服务已启用 (scheduleTool=%v, agentAction=true)", cfg.Sched.ScheduleTool)
 		}
+	}
+	// 群娱 AI 任务的唯一注册入口：受群 AI 开关与每日频率上限约束。
+	if communitySvc != nil && schedStore != nil {
+		communitySvc.SetAgentTasks(community.NewAgentTasks(schedStore, sessStore, aiSvc.GroupAIEnabled, community.AgentTaskLimits{}))
 	}
 	// 注入 skill 系统提示
 	if len(skills) > 0 {

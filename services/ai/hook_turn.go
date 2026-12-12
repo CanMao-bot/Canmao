@@ -73,6 +73,9 @@ func (s *Service) RunHookTurn(ctx context.Context, req hooks.TurnRequest) (strin
 		return "", fmt.Errorf("%w: 钩子缺少发起人", hooks.ErrPermanent)
 	}
 
+	// 钩子不是入站消息，shouldRespond 的 @/概率分支在这里永远为假；真正要
+	// 保留的是它的授权事实（群 AI 开关、用户 AI 权限、黑名单）。发言开关只有
+	// 任务显式声明的 announce，未声明就只更新上下文、不向群里说话。
 	ev := &core.Event{Type: "message", DetailType: req.Scope, UserID: actor, GroupID: req.GroupID}
 	if req.Scope == "group" {
 		ev.SelfID = s.selfID()
