@@ -42,6 +42,9 @@ type Service struct {
 	backgroundStarted bool
 	skillContext      string
 	approvals         *ApprovalManager
+	// secretPermits 是主人发放的一次性敏感文件读取许可（B22 ①）。它不能变成
+	// 永久授权：grant 只在命令入口调用，consume 命中即删除。
+	secretPermits *secretPermits
 	asker             *Asker
 	models            *ModelRegistry
 	memory            *memory.Manager
@@ -106,6 +109,7 @@ func New(cfg *core.Config, p *perm.Store, s *session.Store, allowStore *allow.St
 	svc.client.usageScope = svc.usageScope
 	svc.approvals = NewApprovalManager(bot, 120*time.Second)
 	svc.approvals.SetAllowStore(allowStore)
+	svc.secretPermits = newSecretPermits()
 	svc.asker = NewAsker(bot, 300*time.Second)
 	svc.residentTools = []Tool{svc.newQQMessageTool()}
 	svc.backgroundJobs = make(chan backgroundJob, 32)
@@ -1012,7 +1016,7 @@ func (s *Service) runAgent(ctx context.Context, messages []Message, ev *core.Eve
 			return msg.TextContent(), nil
 		}
 
-		cur = append(cur, *msg)
+		cur = append(cur, *redactAssistantToolCalls(msg))
 		s.publishToolProgress(ctx, msg)
 		executed := false
 		for _, tc := range msg.ToolCalls {
@@ -1036,8 +1040,10 @@ func (s *Service) runAgent(ctx context.Context, messages []Message, ev *core.Eve
 			if progress != nil && tc.Function.Name != "progress_note" {
 				progress.ToolFinished(ctx, tc.Function.Name, result)
 			}
-			// 工具结果截断, 防止撑爆上下文
-			result = truncateRunes(result, s.cfg.AI.ToolResultMax)
+			// 边界①：工具结果拼进 messages 之前必须清洗。executeTool 的返回值
+			// 已经洗过一遍，这里再洗一次是有意的——调用方可能换成别的生产者，
+			// 而"进模型上下文"是最后一道能廉价拦住凭据的关口。
+			result = truncateRunes(redactForMessages(result), s.cfg.AI.ToolResultMax)
 			cur = append(cur, Message{Role: "tool", ToolCallID: tc.ID, Content: result})
 			executed = true
 		}

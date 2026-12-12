@@ -225,7 +225,7 @@ func (s *Service) runSubagentLoop(ctx context.Context, req subagent.RunRequest, 
 		if len(msg.ToolCalls) == 0 {
 			return msg.TextContent(), nil
 		}
-		messages = append(messages, *msg)
+		messages = append(messages, *redactAssistantToolCalls(msg))
 		for _, tc := range msg.ToolCalls {
 			totalCalls++
 			if totalCalls > maxIter*8 {
@@ -235,7 +235,7 @@ func (s *Service) runSubagentLoop(ctx context.Context, req subagent.RunRequest, 
 			messages = append(messages, Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
-				Content:    truncateRunes(result, s.cfg.AI.ToolResultMax),
+				Content:    truncateRunes(redactForMessages(result), s.cfg.AI.ToolResultMax),
 			})
 		}
 	}
@@ -304,7 +304,7 @@ func (s *Service) runSubagentGoal(ctx context.Context, req subagent.RunRequest, 
 		if text := strings.TrimSpace(msg.TextContent()); text != "" {
 			lastText = text
 		}
-		messages = append(messages, *msg)
+		messages = append(messages, *redactAssistantToolCalls(msg))
 		for _, tc := range msg.ToolCalls {
 			totalCalls++
 			if totalCalls > maxIter*8 {
@@ -314,7 +314,7 @@ func (s *Service) runSubagentGoal(ctx context.Context, req subagent.RunRequest, 
 			messages = append(messages, Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
-				Content:    truncateRunes(result, s.cfg.AI.ToolResultMax),
+				Content:    truncateRunes(redactForMessages(result), s.cfg.AI.ToolResultMax),
 			})
 		}
 

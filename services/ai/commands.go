@@ -24,6 +24,14 @@ func (s *Service) handleCommands(ctx context.Context, bot *core.Bot, ev *core.Ev
 	if cmd == "/usage" {
 		return true, s.handleUsage(ctx, bot, ev, arg)
 	}
+	// 敏感文件的一次性读取许可（B22 ①）。只能由主人用人类命令发放：
+	// 命令解析在模型调用之前，模型无法给自己开口子；许可 60 秒过期、单次使用。
+	if cmd == "/readsecret" {
+		if !isMaster {
+			return true, denyUnlessSilent(bot, ev, silent, "仅主人可发放一次性读取许可")
+		}
+		return true, s.handleReadSecret(bot, ev, arg)
+	}
 
 	if !ev.IsGroup() {
 		// 私聊也支持会话/压缩命令

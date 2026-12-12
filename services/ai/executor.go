@@ -204,6 +204,9 @@ func (s *Service) executeTool(ctx context.Context, tc ToolCall) (result string) 
 			log.Printf("[ai] 工具 %s panic: %v", tc.Function.Name, r)
 		}
 		if step != nil {
+			// 边界②：agent_steps.result 落库之前必须清洗。把脱敏放在这里而不是
+			// 调用方，是因为任何调用方（主循环、子代理、goal 验收）都会经过本函数。
+			result = redactForStore(result)
 			if err := s.session.UpdateStep(step.ID, status, result); err != nil {
 				log.Printf("[ai] 保存工具结果失败: %v", err)
 				result += "\n执行记录保存失败，请勿自动重试该操作"
@@ -246,7 +249,8 @@ func (s *Service) executeTool(ctx context.Context, tc ToolCall) (result string) 
 			return "工具调用缺少 ID"
 		}
 		var existing bool
-		step, existing, err = s.session.BeginStep(run.ID, tc.ID, tc.Function.Name, tc.Function.Arguments)
+		// 参数也要清洗后落库：write_file 的 content 里可能带着从别处复制的密钥。
+		step, existing, err = s.session.BeginStep(run.ID, tc.ID, tc.Function.Name, redactForStore(tc.Function.Arguments))
 		if err != nil {
 			return "记录工具调用失败: " + err.Error()
 		}
@@ -258,6 +262,12 @@ func (s *Service) executeTool(ctx context.Context, tc ToolCall) (result string) 
 			}
 			return "该调用已开始但结果尚不确定，不能重复执行"
 		}
+	}
+	// 敏感路径默认拒绝：独立于审批体系（审批可以被"以后都允许"永久放行），
+	// 放在执行记录建立之后，让拒绝本身也留在 trace 里。
+	if ok, message := s.sensitivePathDecision(t, args); !ok {
+		status = "rejected"
+		return message
 	}
 	update := func(state string) error {
 		if step == nil {
