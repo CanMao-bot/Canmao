@@ -32,6 +32,7 @@ import (
 	"gobot/store/group"
 	memfile "gobot/store/memfile"
 	memstore "gobot/store/memory"
+	"gobot/store/modelwin"
 	moodstore "gobot/store/mood"
 	"gobot/store/notewm"
 	"gobot/store/perm"
@@ -164,6 +165,20 @@ func main() {
 		log.Fatalf("初始化 provider 存储失败: %v", err)
 	}
 	aiSvc.SetProviderStore(provStore)
+	if cfg.AI.ContextWindow > 0 {
+		// 旧字段不再参与解析：它曾把所有未收录模型伪装成同一个值。
+		log.Printf("[ai] ai.context_window=%d 已废弃，未收录模型改用 ai.default_context_window=%d",
+			cfg.AI.ContextWindow, cfg.AI.DefaultContextWindow)
+	}
+	// 手动 per-model 窗口覆盖(/model ctx)的持久化；文件缺失不影响启动。
+	if winStore, err := modelwin.New(cfg.Data.Dir); err != nil {
+		log.Printf("[ai] 手动窗口覆盖存储初始化失败: %v", err)
+	} else {
+		aiSvc.ModelRegistry().SetWindowStore(winStore)
+	}
+	// models.dev 元数据：后台加载缓存并定时刷新，绝不阻塞启动。
+	// 代理只来自 ai.models_dev.proxy，不读 HTTP_PROXY/HTTPS_PROXY。
+	aiSvc.ModelRegistry().StartCatalog(ctx, cfg.AI.ModelsDev, cfg.Data.Dir)
 	if err := aiSvc.ModelRegistry().InitFromConfig(); err != nil {
 		log.Printf("[ai] 导入默认 provider 失败: %v", err)
 	}

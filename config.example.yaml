@@ -59,7 +59,24 @@ ai:
   session_mode: merged    # 群会话模式: merged=全群合并 / separate=按用户独立
   mention_only: false     # 全局触发默认值；主人可用 /ai mention on|off 分群覆盖
   reply_probability: 0   # 主人可用 /ai probability 0到1 分群覆盖
-  context_window: 65536   # 未知模型上下文窗口(token)，执行预留输出空间，提前压缩
+  # 已废弃(B21)：不再参与上下文窗口解析。旧配置里的值会被忽略并在启动时提示；
+  # 未收录模型改用下面的 default_context_window。
+  # context_window: 65536
+  default_context_window: 1048576  # 未收录模型的上下文窗口(显示来源为“默认”)
+  # models.dev 模型元数据目录：补齐上下文窗口/输出上限/是否对话模型/公开牌价。
+  # 只做后台缓存与定时刷新，不阻塞启动；失败自动降级到内置表与默认值。
+  models_dev:
+    enabled: true                  # false=完全不联网
+    url: "https://models.dev/api.json"
+    proxy: ""                      # 显式代理，如 http://127.0.0.1:7890；空=先复用当前 provider 的代理，再不行直连(不读 HTTP_PROXY)
+    timeout_seconds: 20            # 单次拉取硬超时
+    refresh_hours: 24              # 定时刷新间隔；也可用 /models refresh 手动刷新
+    dir: ""                        # 空=data.dir/modelsdev
+    providers:                     # 本地 provider 名 → models.dev provider key
+      token-plan: alibaba-token-plan
+      qwen: alibaba
+      moonshot: moonshotai
+      zhipu: z-ai
     group_context_limit: 15           # @ 回复时注入的群聊背景条数(0=默认15)
     group_context_window_minutes: 30  # 群聊背景的时间窗(0=默认30分钟)
   compact_token: 0        # 可降低自动压缩阈值；上限受实际请求预算约束，0=自动

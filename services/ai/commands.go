@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -48,7 +49,7 @@ func (s *Service) handleCommands(ctx context.Context, bot *core.Bot, ev *core.Ev
 		case "/clear", "/清除":
 			return true, s.handleClearSession(bot, ev)
 		case "/models", "/模型":
-			return true, s.handleListModels(ctx, bot, ev, level)
+			return true, s.handleListModels(ctx, bot, ev, level, arg)
 		case "/model":
 			return true, s.handleSwitchModel(ctx, bot, ev, arg, level)
 		case "/provider", "/providers", "/提供商":
@@ -112,7 +113,7 @@ func (s *Service) handleCommands(ctx context.Context, bot *core.Bot, ev *core.Ev
 			if level < levelSuper {
 				return true, denyUnlessSilent(bot, ev, silent, "仅群主/超管可查看模型列表")
 			}
-			return true, s.handleListModels(ctx, bot, ev, level)
+			return true, s.handleListModels(ctx, bot, ev, level, arg)
 		case "/model":
 			if level < levelSuper {
 				return true, denyUnlessSilent(bot, ev, silent, "仅群主/超管可切换模型")
@@ -352,10 +353,21 @@ func (s *Service) handleCompact(ctx context.Context, bot *core.Bot, ev *core.Eve
 
 // ---- 模型/提供商管理命令 ----
 
-func (s *Service) handleListModels(ctx context.Context, bot *core.Bot, ev *core.Event, level userLevel) bool {
+func (s *Service) handleListModels(ctx context.Context, bot *core.Bot, ev *core.Event, level userLevel, arg string) bool {
 	if level < levelSuper {
 		bot.Reply(ev, "仅群主/超管可查看模型列表")
 		return true
+	}
+	if strings.TrimSpace(arg) == "refresh" {
+		// 6.9 MB 的目录只在这里按需重拉；带 20s 硬超时，失败保留旧缓存。
+		bot.Reply(ev, "🔄 正在刷新 models.dev 元数据（超时 20s）...")
+		if err := s.models.RefreshCatalog(ctx); err != nil {
+			bot.Reply(ev, "刷新 models.dev 失败，继续使用现有缓存/内置表: "+err.Error())
+		} else {
+			bot.Reply(ev, "✅ models.dev 元数据已刷新\n"+s.models.catalogSummary())
+		}
+		// 同时让 provider 的模型列表重新拉一遍。
+		s.models.InvalidateModels()
 	}
 	bot.Reply(ev, "🔄 正在获取模型列表...")
 	if !s.models.HasFetched() {
@@ -377,7 +389,11 @@ func (s *Service) handleSwitchModel(ctx context.Context, bot *core.Bot, ev *core
 
 	// /model list — 列出可用模型
 	if sub == "list" || sub == "ls" {
-		return s.handleListModels(ctx, bot, ev, level)
+		return s.handleListModels(ctx, bot, ev, level, "")
+	}
+	// /model ctx <ID> <tokens> — 手动覆盖单个模型的上下文窗口(持久化)
+	if sub == "ctx" || sub == "context" {
+		return s.handleModelContext(ctx, bot, ev, subArg, level)
 	}
 	// /model group <组> <模型ID> — 为用户组设置默认模型
 	if sub == "group" || sub == "g" {
@@ -394,12 +410,20 @@ func (s *Service) handleSwitchModel(ctx context.Context, bot *core.Bot, ev *core
 	}
 	// /model (无参数) — 查看当前配置
 	if sub == "" {
-		bot.Reply(ev, "当前模型: "+s.models.Current()+"\n\n"+
+		p, _ := s.models.CurrentProvider()
+		win := "未知"
+		if p != nil {
+			win = s.models.DescribeWindow(p.Name, p.Model)
+		}
+		overrides := renderManualWindows(s.models.ManualWindows())
+		bot.Reply(ev, "当前模型: "+s.models.Current()+" — 上下文 "+win+"\n\n"+
 			"用法:\n"+
 			"  /model list — 列出可用模型\n"+
 			"  /model <ID> — 切换全局默认模型\n"+
+			"  /model ctx <ID> <tokens> — 手动指定该模型的上下文窗口(持久化)\n"+
 			"  /model groups — 查看用户组模型配置\n"+
-			"  /model group <组> <ID> — 为用户组设置模型")
+			"  /model group <组> <ID> — 为用户组设置模型\n"+
+			"  /models refresh — 刷新 models.dev 元数据"+overrides)
 		return true
 	}
 	id := sub
@@ -426,8 +450,55 @@ func (s *Service) handleSwitchModel(ctx context.Context, bot *core.Bot, ev *core
 		bot.Reply(ev, "切换失败: "+err.Error())
 		return true
 	}
-	bot.Reply(ev, fmt.Sprintf("✅ 已设置全局默认模型 %s (上下文 %d tokens)", id, s.models.ContextWindow()))
+	win := s.models.DescribeWindow("", id)
+	if p, err := s.models.CurrentProvider(); err == nil {
+		win = s.models.DescribeWindow(p.Name, id)
+	}
+	bot.Reply(ev, fmt.Sprintf("✅ 已设置全局默认模型 %s（上下文 %s）", id, win))
 	return true
+}
+
+// handleModelContext 处理 /model ctx <ID> <tokens>：仅主人/管理员。
+// 覆盖写入 model_windows.json，重启后仍在；列表标注“手动”。
+func (s *Service) handleModelContext(ctx context.Context, bot *core.Bot, ev *core.Event, arg string, level userLevel) bool {
+	if level < levelAdmin {
+		bot.Reply(ev, "仅主人/管理员可手动指定上下文窗口")
+		return true
+	}
+	fields := strings.Fields(arg)
+	if len(fields) != 2 {
+		bot.Reply(ev, "用法: /model ctx <模型ID> <tokens>（例如 /model ctx qwen3.8-flash 1000000）")
+		return true
+	}
+	id, raw := fields[0], fields[1]
+	tokens, err := strconv.Atoi(raw)
+	if err != nil || tokens <= 0 {
+		bot.Reply(ev, "tokens 必须是正整数")
+		return true
+	}
+	if err := s.models.SetManualWindow(id, tokens); err != nil {
+		bot.Reply(ev, "设置失败: "+err.Error())
+		return true
+	}
+	bot.Reply(ev, fmt.Sprintf("✅ 已为 %s 手动设置上下文 %d tokens（来源：手动，已持久化）", id, tokens))
+	return true
+}
+
+func renderManualWindows(m map[string]int) string {
+	if len(m) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString("\n\n手动窗口覆盖:")
+	for _, k := range keys {
+		fmt.Fprintf(&b, "\n  %s → %d tokens（手动）", k, m[k])
+	}
+	return b.String()
 }
 
 // handleSetGroupModel 为用户组设置默认模型: /model group <master|admin|member> <模型ID>
