@@ -74,6 +74,7 @@ func TestSelfWrittenVerifyScriptIsNotAccepted(t *testing.T) {
 }
 
 // 正对照：同一套装置，只要验收命令不引用子代理自己写的脚本，就照常判定通过。
+// B23 起“只有构建类检查”会被判检查过松，所以这里带一条内容断言，仍是外部检查。
 func TestExternalGoalCheckStillJudged(t *testing.T) {
 	s := securityFixture(t)
 	s.AddTool(NewTool("run_command", "test", map[string]*ToolParam{"command": {Type: "string"}}, []string{"command"},
@@ -81,7 +82,10 @@ func TestExternalGoalCheckStillJudged(t *testing.T) {
 
 	ctx := core.WithEvent(context.Background(), securityEvent("1", "", "构建"))
 	ctx = context.WithValue(ctx, subagentTaskModeKey{}, subagent.TaskModeGoal)
-	goal := subagent.Goal{Checks: []string{"cargo build -p la-model"}}
+	goal := subagent.Goal{Checks: []string{
+		"cargo build -p la-model",
+		`grep -c "pub struct LaModel" crates/la-model/src/lib.rs`,
+	}}
 
 	verdict, detail := s.judgeGoal(ctx, goal, map[string]bool{"verify-003b.ps1": true})
 	if verdict != subagent.GoalSatisfied {

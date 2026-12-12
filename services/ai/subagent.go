@@ -364,7 +364,11 @@ func (s *Service) judgeGoal(ctx context.Context, goal subagent.Goal, selfWritten
 	if len(checks) == 0 {
 		return subagent.GoalUndetermined, "未提供可执行的验收检查"
 	}
-	for i, command := range checks {
+	// B23 ④：全部只是构建/编译类命令时，成功也只证明“能编译”。
+	// 空壳 crate 的 cargo build 同样返回 0，不能据此报验收通过。
+	onlyBuild := goalChecksOnlyBuild(checks)
+	passed := make([]string, 0, len(checks))
+	for _, command := range checks {
 		// 被验收方自己写的检查脚本一律判"自评，未采信"，连跑都不跑：
 		// 真机里 verify-003b.ps1 是子代理 step 12/16 自己 write_file 写的，
 		// step 13/17 又拿它当验收依据——自己出题自己答，goal 模式等于没有。
@@ -377,7 +381,7 @@ func (s *Service) judgeGoal(ctx context.Context, goal subagent.Goal, selfWritten
 		if err != nil {
 			return subagent.GoalUndetermined, "验收检查参数编码失败: " + err.Error()
 		}
-		call := ToolCall{ID: fmt.Sprintf("goal-check-%d", i+1), Type: "function"}
+		call := ToolCall{ID: fmt.Sprintf("goal-check-%d", len(passed)+1), Type: "function"}
 		call.Function.Name = "run_command"
 		call.Function.Arguments = string(raw)
 		result := s.subagentToolCall(ctx, call)
@@ -387,16 +391,16 @@ func (s *Service) judgeGoal(ctx context.Context, goal subagent.Goal, selfWritten
 		case strings.HasPrefix(result, toolFailurePrefix):
 			return subagent.GoalFailed, fmt.Sprintf("验收检查失败: %s → %s", command, truncateRunes(result, 800))
 		default:
-			detail := fmt.Sprintf("验收检查通过: %s", command)
-			if out := strings.TrimSpace(result); out != "" {
-				detail += "；输出: " + truncateRunes(out, 300)
-			}
-			if i == len(goal.Checks)-1 {
-				return subagent.GoalSatisfied, detail
-			}
+			passed = append(passed, command)
 		}
 	}
-	return subagent.GoalSatisfied, "全部验收检查通过"
+	if onlyBuild {
+		return subagent.GoalUndetermined, fmt.Sprintf(
+			"验收检查全部是构建/编译类命令（%s），没有任何内容断言（行数、符号/文本存在等）→ 判定为检查过松，不足以证明完成；"+
+				"空壳 crate 的 cargo build 同样返回 0，不能据此报验收通过。请补充可验证产出的检查。",
+			strings.Join(passed, "；"))
+	}
+	return subagent.GoalSatisfied, "全部验收检查通过: " + strings.Join(passed, "；")
 }
 
 func (s *Service) subagentToolCall(ctx context.Context, tc ToolCall) string {
@@ -893,7 +897,7 @@ func (s *Service) registerSubagentTools() {
 			"workdir_allow_unmarked": {Type: "boolean", Description: "可选（仅主人/管理员）：跳过“目录必须含项目标志文件”的检查，用于在空目录从零建项目；空目录本身仍会被拒绝"},
 			"task_mode":              {Type: "string", Description: "任务模式：normal（默认，做完即止）/ plan（只出计划，拒绝副作用工具）/ goal（程序按验收检查迭代到通过）。只传 goal 参数而未传 task_mode 时，程序会自动按 goal 处理", Enum: []string{"normal", "plan", "goal"}},
 			"goal":                   {Type: "string", Description: "goal 验收条件文本（给模型读，不参与程序判定）。传了它但没传 task_mode 会自动按 goal 模式执行"},
-			"goal_checks":            {Type: "array", Description: "goal：程序侧验收命令（在 workdir 执行；最多 5 条；走 run_command 的风险与审批）", Items: map[string]interface{}{"type": "string"}},
+			"goal_checks":            {Type: "array", Description: "goal：程序侧验收命令（在 workdir 执行；最多 5 条；走 run_command 的风险与审批）。只有构建/编译类检查（无行数、符号/文本存在等内容断言）会被判“检查过松”，不算完成", Items: map[string]interface{}{"type": "string"}},
 			"goal_max_iterations":    {Type: "integer", Description: "仅 goal：最大迭代轮次，默认 4，上限 10"},
 			"goal_token_budget":      {Type: "integer", Description: "仅 goal：token 预算（估算），默认 120000，上限 400000"},
 		}, []string{"task"}, s.spawnSubagentCallback)
