@@ -651,7 +651,7 @@ func (m *Manager) writeFileTool() ai.Tool {
 		},
 		[]string{"path", "content"},
 		func(ctx context.Context, args map[string]interface{}) (string, error) {
-			if !m.isOwner(core.EventFrom(ctx)) {
+			if !m.fullAccess(core.EventFrom(ctx)) {
 				return "", fmt.Errorf("服务器文件写入仅限主人")
 			}
 			path, _ := args["path"].(string)
@@ -673,7 +673,7 @@ func (m *Manager) writeFileTool() ai.Tool {
 		})
 	t.Risk = ai.RiskCritical
 	t.Authorize = func(ctx context.Context, _ map[string]interface{}) error {
-		if !m.isOwner(core.EventFrom(ctx)) {
+		if !m.fullAccess(core.EventFrom(ctx)) {
 			return fmt.Errorf("服务器文件写入仅限主人")
 		}
 		return nil

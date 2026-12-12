@@ -51,8 +51,12 @@ func (s *Service) SetACPClient(c *acp.Client) {
 
 			log.Printf("[acp] opencode 任务: %s (cwd=%s)", truncate(task, 60), cwd)
 			ev := core.EventFrom(ctx)
-			owner := ev != nil && ev.UserID != "" && s.bot.Cfg.Bot.MasterID == ev.UserID
-			reply, err := c.RunTaskWithOptions(cctx, cwd, task, timeout, acp.TaskOptions{AutoApprove: owner})
+			autoApprove := ev != nil && ev.UserID != "" && s.bot.Cfg.Bot.MasterID == ev.UserID
+			if !autoApprove && ev != nil && s.cfg.Privilege.OwnerExemptApproval {
+				// 与 executor 的免审批开关保持一致, 默认关闭。
+				autoApprove = s.levelOf(s.bot, ev, false) >= levelSuper
+			}
+			reply, err := c.RunTaskWithOptions(cctx, cwd, task, timeout, acp.TaskOptions{AutoApprove: autoApprove})
 			if err != nil {
 				return reply, fmt.Errorf("opencode 任务未正常完成: %w", err)
 			}

@@ -21,6 +21,22 @@ func strArg(args map[string]interface{}, key string) string {
 	return strings.TrimSpace(fmt.Sprint(value))
 }
 
+// moderationTargetError 统一群管目标的保护边界: 主人、群主、配置管理员与
+// QQ 管理员都不能被群管工具处置。目标身份实时查询, 不接受调用参数里的自称。
+func (s *Service) moderationTargetError(groupID, userID string) string {
+	if userID == "" {
+		return ""
+	}
+	if self := s.selfID(); self != "" && userID == self {
+		return "不能处置机器人自身"
+	}
+	target := &core.Event{DetailType: "group", GroupID: groupID, UserID: userID}
+	if s.levelOf(s.bot, target, s.bot.Cfg.Bot.MasterID == userID) >= levelGroupAdmin {
+		return "不能处置主人、群主或管理员"
+	}
+	return ""
+}
+
 // registerAdminTools 注册群管理工具。
 // 这些工具由"用户要求"触发, 全部为高风险, 走人工审批流程;
 // 而心情驱动下 AI 自主执行的禁言由 MoodManager.MaybePunishAggressor
@@ -60,6 +76,9 @@ func (s *Service) registerAdminTools() {
 			if uid == "" {
 				return "禁言失败: 请提供有效的 user_id", nil
 			}
+			if msg := s.moderationTargetError(gid, uid); msg != "" {
+				return "禁言失败: " + msg, nil
+			}
 			dur := int(int64From(args["duration_sec"]))
 			if err := g.SetGroupBan(gid, uid, dur); err != nil {
 				return "禁言失败: " + err.Error(), nil
@@ -92,6 +111,9 @@ func (s *Service) registerAdminTools() {
 			uid := strArg(args, "user_id")
 			if uid == "" {
 				return "移出失败: 请提供有效的 user_id", nil
+			}
+			if msg := s.moderationTargetError(gid, uid); msg != "" {
+				return "移出失败: " + msg, nil
 			}
 			if err := g.SetGroupKick(gid, uid); err != nil {
 				return "移出失败: " + err.Error(), nil

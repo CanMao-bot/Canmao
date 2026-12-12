@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gobot/core"
+	"gobot/services/authority"
 	"gobot/store/allow"
 )
 
@@ -309,11 +310,30 @@ func (m *ApprovalManager) approverHint(req *ApprovalRequest, ev *core.Event) str
 	}
 }
 
+// superAuthorized 返回配置管理员或当前群的 QQ 群主。群主身份实时查询。
+func (m *ApprovalManager) superAuthorized(ev *core.Event) bool {
+	if ev == nil || ev.UserID == "" {
+		return false
+	}
+	if m.bot.Cfg.Bot.MasterID == ev.UserID || isAdmin(m.bot, ev.UserID) {
+		return true
+	}
+	if ev.IsGroup() {
+		role, ok := authority.FetchGroupRole(m.bot, ev.GroupID, ev.UserID)
+		return ok && authority.RoleLevel(role) >= authority.LevelOwner
+	}
+	return false
+}
+
 // canApprove 判断当前回复者是否有权批准
 func (m *ApprovalManager) canApprove(req *ApprovalRequest, ev *core.Event) (string, error) {
 	isMaster := m.bot.Cfg.Bot.MasterID == ev.UserID
-	// 极危: 仅主人
+	super := m.superAuthorized(ev)
+	// 极危: 默认仅主人; 配置显式打开后才允许群主/超管。
 	if req.Risk >= RiskCritical && !isMaster {
+		if m.bot.Cfg.Privilege.OwnerCriticalApproval && super {
+			return "超管", nil
+		}
 		return "", errNoPermission("该操作仅主人可批准")
 	}
 	// 中风险: 发起人即可
@@ -323,14 +343,14 @@ func (m *ApprovalManager) canApprove(req *ApprovalRequest, ev *core.Event) (stri
 		}
 		return "", errNoPermission("仅发起人可批准")
 	}
-	// 高风险只能由主人或配置的管理员批准，发起人身份不授予审批权。
+	// 高风险只能由主人/群主/超管批准，发起人身份不授予审批权。
 	if isMaster {
 		return "主人", nil
 	}
-	if isAdmin(m.bot, ev.UserID) {
+	if super {
 		return "管理员", nil
 	}
-	return "", errNoPermission("仅主人/管理员可批准")
+	return "", errNoPermission("仅主人/群主/超管可批准")
 }
 
 type permError string

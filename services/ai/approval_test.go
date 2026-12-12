@@ -246,6 +246,40 @@ func TestCanApprove(t *testing.T) {
 	}
 }
 
+// 群主作为审批人: RiskHigh 与配置超管同权; RiskCritical 默认仍仅主人,
+// 只有 privilege.owner_critical_approval 显式打开才放开。
+func TestCanApproveOwnerLiveIdentity(t *testing.T) {
+	bot := core.NewBot(&core.Config{Bot: core.BotConfig{MasterID: "10000", AdminIDs: []string{"30000"}}})
+	rs := newRoleSender(&securitySender{sent: make(chan string, 1)})
+	rs.setRole("G", "40000", "owner")
+	rs.setRole("G", "50000", "admin")
+	bot.SetSender(rs)
+	m := NewApprovalManager(bot, 10)
+
+	groupEv := func(uid string) *core.Event {
+		return &core.Event{Type: "message", DetailType: "group", GroupID: "G", UserID: uid}
+	}
+	high := &ApprovalRequest{Risk: RiskHigh, Requester: "20000"}
+	if _, err := m.canApprove(high, groupEv("40000")); err != nil {
+		t.Fatalf("QQ 群主应可批准 RiskHigh: %v", err)
+	}
+	if _, err := m.canApprove(high, groupEv("50000")); err == nil {
+		t.Fatal("QQ 群管理不应获得 RiskHigh 审批权")
+	}
+
+	critical := &ApprovalRequest{Risk: RiskCritical, Requester: "20000"}
+	if _, err := m.canApprove(critical, groupEv("40000")); err == nil {
+		t.Fatal("RiskCritical 默认不得由群主批准")
+	}
+	bot.Cfg.Privilege.OwnerCriticalApproval = true
+	if _, err := m.canApprove(critical, groupEv("40000")); err != nil {
+		t.Fatalf("开关打开后群主应可批准 RiskCritical: %v", err)
+	}
+	if _, err := m.canApprove(critical, groupEv("50000")); err == nil {
+		t.Fatal("QQ 群管理不应获得 RiskCritical 审批权")
+	}
+}
+
 // 默认风险: 未显式标注的工具默认中风险(需发起人确认)
 func TestRiskForToolDefault(t *testing.T) {
 	if riskForTool(Tool{}) != RiskMedium {

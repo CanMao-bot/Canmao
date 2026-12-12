@@ -101,6 +101,27 @@ func TestOwnerLevelIsReadLiveNotCached(t *testing.T) {
 	}
 }
 
+// 群管处置目标保护: 主人/群主/QQ 管理/配置管理员都不能被禁言或移出。
+func TestModerationTargetProtectionIncludesOwnerAndGroupAdmin(t *testing.T) {
+	s := securityFixture(t)
+	base := s.bot.Sender.(*securitySender)
+	rs := newRoleSender(base)
+	s.bot.SetSender(rs)
+	defer s.bot.SetSender(base)
+
+	rs.setRole("G", "owner", "owner")
+	rs.setRole("G", "qq-admin", "admin")
+	rs.setRole("G", "member", "member")
+	for _, uid := range []string{"1", "2", "owner", "qq-admin"} {
+		if got := s.moderationTargetError("G", uid); got == "" {
+			t.Fatalf("受保护目标 %s 未被拦截", uid)
+		}
+	}
+	if got := s.moderationTargetError("G", "member"); got != "" {
+		t.Fatalf("普通成员不应被目标保护拦截: %s", got)
+	}
+}
+
 // QQ 群管理员按 community 口径是 20 档, 不能因为以前叫 admin 就当成超管。
 func TestQQGroupAdminIsNotSuper(t *testing.T) {
 	s := securityFixture(t)

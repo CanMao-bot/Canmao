@@ -7,6 +7,14 @@ bot:
   prefix: "/"
   timezone_name: "Asia/Shanghai"  # 时间表述与计算使用的 IANA 时区；默认北京时间
 
+# 群主/超管与主人同权后的四项安全开关。全部默认 false 表示仍仅主人可用；
+# 只有明确改成 true 才会把这些能力交给群主与配置超管。
+privilege:
+  owner_provider_admin: false    # /provider 增删改 API 密钥/端点
+  owner_exempt_approval: false   # 工具免人工审批
+  owner_file_access: false       # 工作区外全盘文件访问
+  owner_critical_approval: false # RiskCritical(极危)操作批准权
+
 # QQ 官方机器人开放平台(q.qq.com)的接入凭据, 不再依赖 NapCat/OneBot。
 qqbot:
   app_id: "YOUR_QQ_BOT_APP_ID"     # 机器人 AppID

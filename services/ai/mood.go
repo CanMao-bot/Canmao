@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gobot/core"
+	"gobot/services/authority"
 	"gobot/store/mood"
 )
 
@@ -120,6 +121,10 @@ func (m *MoodManager) MaybePunishAggressor(groupID string) (bool, string) {
 		if a == aggressor {
 			return false, "管理员不可惩罚"
 		}
+	}
+	// QQ 群主/群管理同样是受保护身份, 身份实时查询。
+	if role, ok := authority.FetchGroupRole(m.bot, groupID, aggressor); ok && authority.RoleLevel(role) >= authority.LevelGroupAdmin {
+		return false, "群主/管理员不可惩罚"
 	}
 	// 进入惩罚: 占位冷却, 防止并发/快速重复
 	m.mu.Lock()

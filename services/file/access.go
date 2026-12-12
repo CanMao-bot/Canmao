@@ -7,11 +7,25 @@ import (
 	"path/filepath"
 
 	"gobot/core"
+	"gobot/services/authority"
 	"gobot/store/workspace"
 )
 
 func (m *Manager) isOwner(ev *core.Event) bool {
 	return ev != nil && ev.UserID != "" && m.bot.Cfg.Bot.MasterID == ev.UserID
+}
+
+// fullAccess 决定是否允许越过会话文件目录。主人永远可以; 群主/超管只有
+// 在 privilege.owner_file_access 显式打开时才获得同一能力(默认关闭)。
+func (m *Manager) fullAccess(ev *core.Event) bool {
+	if m.isOwner(ev) {
+		return true
+	}
+	if ev == nil || !ev.IsGroup() || m.bot == nil || m.bot.Cfg == nil || !m.bot.Cfg.Privilege.OwnerFileAccess {
+		return false
+	}
+	level, _ := authority.LevelOf(m.bot, m.perm, ev, false)
+	return level >= authority.LevelSuper
 }
 
 func validSource(source string) bool { return workspace.ValidScope(source) }
@@ -39,7 +53,7 @@ func (m *Manager) SaveMedia(ctx context.Context, name string, data []byte) (stri
 // OpenRoot 在打开文件时执行目录约束，阻止 ..、符号链接和路径替换逃逸。
 func (m *Manager) openFile(ctx context.Context, path string) (*os.File, error) {
 	ev := core.EventFrom(ctx)
-	if m.isOwner(ev) {
+	if m.fullAccess(ev) {
 		if path == "" {
 			path = m.dir
 		}
@@ -73,7 +87,7 @@ func (m *Manager) openFile(ctx context.Context, path string) (*os.File, error) {
 
 func (m *Manager) listFor(ev *core.Event) []FileItem {
 	items := m.List()
-	if m.isOwner(ev) {
+	if m.fullAccess(ev) {
 		return items
 	}
 	if ev == nil {
@@ -95,7 +109,7 @@ func (m *Manager) resolveFor(ctx context.Context, ref string) (string, error) {
 		}
 	}
 	ev := core.EventFrom(ctx)
-	if m.isOwner(ev) {
+	if m.fullAccess(ev) {
 		// 主人的裸文件名也要能落到当前会话范围目录: 与下面非主人分支的
 		// filepath.Join(root, path) 对齐, 而不是只按进程 cwd 和文件根找。
 		scopeRoot := ""
