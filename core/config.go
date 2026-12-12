@@ -247,6 +247,12 @@ type AIConfig struct {
 	// 排在历史消息之后，不写会话库。0 表示用默认值(15 条 / 30 分钟)。
 	GroupContextLimit         int `yaml:"group_context_limit"`
 	GroupContextWindowMinutes int `yaml:"group_context_window_minutes"`
+	// ToolTimeout 是单个工具调用的默认硬超时（秒）。B22 之前 run_command 只有
+	// 执行器兜底的 2 分钟，真机出现过 elapsed_ms=67914 的挂起记录。0=默认 120。
+	ToolTimeout int `yaml:"tool_timeout"`
+	// SubagentDedupTTL 是"同一 scope 同一 task/goal"的重复派发去重窗口（秒）。
+	// 窗口内重复 spawn 直接返回已有 task_id。0=默认 600。
+	SubagentDedupTTL int `yaml:"subagent_dedup_ttl"`
 }
 
 // ModelsDevConfig 控制 models.dev 元数据目录。目录只用于补齐
@@ -460,6 +466,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.AI.ToolResultMax <= 0 {
 		c.AI.ToolResultMax = 3000
+	}
+	if c.AI.ToolTimeout <= 0 {
+		c.AI.ToolTimeout = 120
+	}
+	if c.AI.SubagentDedupTTL <= 0 {
+		c.AI.SubagentDedupTTL = 600
 	}
 	// ai.context_window 已废弃(B21)：不再把未收录模型统一伪装成 64000。
 	// 未收录模型改用 default_context_window，来源显示为“默认”。

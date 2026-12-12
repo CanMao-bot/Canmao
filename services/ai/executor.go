@@ -241,6 +241,15 @@ func (s *Service) executeTool(ctx context.Context, tc ToolCall) (result string) 
 		status = "rejected"
 		return "规划模式(plan)只允许只读工具，已拒绝执行: " + t.Function.Name
 	}
+	// 符号消息（「？」「🤔」「。」这类催办/确认）那一轮只允许只读工具。
+	// 输入侧已经把它标成 [用户发送了标点或符号消息…]，但识别不等于拦住：
+	// 真机 run=89 就是「？」起了 20 步（cargo test、写脚本、连发 spawn）。
+	if isSparseTurn(ctx) && !sparseTurnToolAllowed(t.Function.Name) {
+		status = "rejected"
+		log.Printf("[ai] sparse_turn decision=blocked tool=%s", t.Function.Name)
+		return "本轮输入是标点/表情（催办或确认），不开启新工作，已拒绝: " + t.Function.Name +
+			"。请用 check_subagent 查看在办任务进度并简短汇报；需要新任务时等用户明确指令。"
+	}
 	if err = s.authorizeTool(ctx, t, args); err != nil {
 		return toolNoPermissionPrefix + err.Error()
 	}

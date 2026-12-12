@@ -3,6 +3,7 @@ package subagent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -93,7 +94,9 @@ func TestPerSessionConcurrencyLimitQueuesInsteadOfFailing(t *testing.T) {
 
 	var ids []string
 	for i := 0; i < 3; i++ {
-		task, err := m.Spawn(Spec{Task: "任务", Scope: scope}, 0)
+		// B22 ② 之后同一 scope 的相同 task 会被去重，这里要测的是并发上限与排队，
+		// 所以三个任务必须真的不同（断言未改动：第 3 个仍应排队而不是报错）。
+		task, err := m.Spawn(Spec{Task: fmt.Sprintf("任务-%d", i), Scope: scope}, 0)
 		if err != nil {
 			t.Fatalf("第 %d 个任务不应报错（应排队）: %v", i+1, err)
 		}

@@ -486,4 +486,20 @@ var (
 	ErrHookScope  = fmt.Errorf("子代理不能设置钩子或指向其他会话")
 	ErrNotFound   = fmt.Errorf("找不到该子代理任务")
 	ErrBadSpec    = fmt.Errorf("子代理任务描述不能为空")
+	// ErrDuplicateTask 表示同一 scope 内已有等价任务，Spawn 返回的是已有任务。
+	// 调用方应当把已有 task_id 原样告诉模型，而不是换个措辞再派一次。
+	ErrDuplicateTask = fmt.Errorf("同一作用域已有等价任务，未重复派发")
 )
+
+// DuplicateTaskError 携带被复用的任务快照，方便工具层直接回一句
+// "已存在相同任务 task_id=… 状态=…"。
+type DuplicateTaskError struct {
+	Task Task
+}
+
+func (e *DuplicateTaskError) Error() string {
+	return fmt.Sprintf("%v: %s", ErrDuplicateTask, e.Task.ID)
+}
+
+// Is 让 errors.Is(err, ErrDuplicateTask) 也能匹配。
+func (e *DuplicateTaskError) Is(target error) bool { return target == ErrDuplicateTask }

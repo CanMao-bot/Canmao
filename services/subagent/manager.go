@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,6 +30,10 @@ const (
 	DefaultMaxDepth = 0
 	// maxConfiguredDepth 是硬上限，配置再大也不接受。
 	maxConfiguredDepth = 1
+	// DefaultDedupTTL 是"同一 scope 同一任务"去重窗口。真机 run=89 在一步之内
+	// 连发 3 次 spawn，其中两次 goal 文本完全相同——重复派发只会重复烧 token。
+	// 窗口内同一任务只存在一个 task，再 spawn 直接返回已有 task_id。
+	DefaultDedupTTL = 10 * time.Minute
 )
 
 // Config 是 Manager 的配置。零值由 withDefaults 补齐。
@@ -39,8 +44,10 @@ type Config struct {
 	DefaultTimeout time.Duration
 	StopTimeout    time.Duration
 	MaxDepth       int
-	Now            func() time.Time
-	Logf           func(format string, args ...interface{})
+	// DedupTTL 是重复任务去重窗口，0 用 DefaultDedupTTL（10 分钟）。
+	DedupTTL time.Duration
+	Now      func() time.Time
+	Logf     func(format string, args ...interface{})
 }
 
 func (c Config) withDefaults() Config {
@@ -65,6 +72,9 @@ func (c Config) withDefaults() Config {
 	if c.MaxDepth > maxConfiguredDepth {
 		c.MaxDepth = maxConfiguredDepth
 	}
+	if c.DedupTTL <= 0 {
+		c.DedupTTL = DefaultDedupTTL
+	}
 	if c.Now == nil {
 		c.Now = time.Now
 	}
@@ -83,6 +93,9 @@ type Stats struct {
 	TimedOut  int64
 	Failed    int64
 	Dropped   int64
+	// Deduplicated 是"同一任务重复派发被挡下"的次数。真机 run=89 那种
+	// 一步连发三次 spawn 的行为会直接体现在这个计数上。
+	Deduplicated int64
 }
 
 type task struct {
@@ -159,6 +172,7 @@ type counters struct {
 	timedOut  atomic.Int64
 	failed    atomic.Int64
 	dropped   atomic.Int64
+	dedup     atomic.Int64
 }
 
 // CompletionSink receives every terminal task that carries a HookTarget.
@@ -181,6 +195,7 @@ type Manager struct {
 	queue    []*task
 	sessions map[string]int // scope key -> running
 	builds   int            // running build-mode tasks
+	dedup    map[string]dedupEntry
 
 	seq atomic.Int64
 
@@ -201,6 +216,7 @@ func New(cfg Config) *Manager {
 		cfg:      cfg,
 		tasks:    map[string]*task{},
 		sessions: map[string]int{},
+		dedup:    map[string]dedupEntry{},
 		stopCh:   make(chan struct{}),
 		done:     make(chan struct{}),
 	}
@@ -245,6 +261,8 @@ type Limits struct {
 	QueueSize      int
 	GoalIterations int
 	GoalTokens     int
+	// DedupTTL 是重复派发去重窗口，启动日志要如实打印，否则运维看不出它生效值。
+	DedupTTL time.Duration
 }
 
 // Limits 返回当前生效的预算。
@@ -257,6 +275,7 @@ func (m *Manager) Limits() Limits {
 		QueueSize:      m.cfg.QueueSize,
 		GoalIterations: GoalMaxIterations,
 		GoalTokens:     GoalDefaultTokens,
+		DedupTTL:       m.cfg.DedupTTL,
 	}
 }
 
@@ -317,7 +336,6 @@ func (m *Manager) beginStop() {
 }
 
 // Spawn 入队一个子代理任务。
-//
 // callerDepth 是调用方所在层级：主会话为 0，第一层子代理为 1。
 // 配置 MaxDepth=0 时，子代理（callerDepth>=1）再 spawn 会被 ErrDepthLimit 拒绝。
 func (m *Manager) Spawn(spec Spec, callerDepth int) (Task, error) {
@@ -349,6 +367,14 @@ func (m *Manager) Spawn(spec Spec, callerDepth int) (Task, error) {
 	if m.runner == nil {
 		return Task{}, fmt.Errorf("子代理执行器未配置")
 	}
+	now := m.cfg.Now()
+	key := DedupKey(spec.Scope, spec.Task, spec.Goal)
+	if existing := m.reusableLocked(key, now); existing != nil {
+		m.stats.dedup.Add(1)
+		snap := existing.snapshot()
+		m.warnf("spawn_dedup scope=%s task_id=%s status=%s", spec.Scope.Key(), snap.ID, snap.Status)
+		return snap, &DuplicateTaskError{Task: snap}
+	}
 	if len(m.queue) >= m.cfg.QueueSize {
 		m.stats.dropped.Add(1)
 		return Task{}, ErrQueueFull
@@ -360,15 +386,71 @@ func (m *Manager) Spawn(spec Spec, callerDepth int) (Task, error) {
 		depth:    callerDepth + 1,
 		timeout:  spec.Timeout,
 		status:   StatusQueued,
-		queuedAt: m.cfg.Now(),
+		queuedAt: now,
 		notify:   spec.Notify,
 		done:     make(chan struct{}),
 	}
 	m.tasks[id] = t
 	m.queue = append(m.queue, t)
+	m.dedup[key] = dedupEntry{id: id, at: now}
 	m.stats.submitted.Add(1)
 	m.cond.Signal()
 	return t.snapshot(), nil
+}
+
+// dedupEntry 记录"这个任务键最近一次派发"。
+type dedupEntry struct {
+	id string
+	at time.Time
+}
+
+// DedupKey 把 scope + 归一化 task + goal 摘要压成一个去重键。
+// 归一化只做大小写与空白折叠：中文任务描述没有可靠的分词，过度归一化会把
+// 不同任务并成一个，那比重复派发更糟。
+func DedupKey(scope Scope, task string, goal Goal) string {
+	key := scope.Key() + "\x1f" + normalizeDedupText(task)
+	if strings.TrimSpace(goal.Criteria) != "" || len(goal.Checks) > 0 {
+		key += "\x1e" + normalizeDedupText(goal.Criteria) + "\x1e" + normalizeDedupText(strings.Join(goal.Checks, "\n"))
+	}
+	return key
+}
+
+func normalizeDedupText(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(s))), " ")
+}
+
+// reusableLocked 判断这个任务键是否还在"不该重复派发"的窗口里：
+//
+//   - 排队/执行中：重复派发只是浪费队列位，直接返回已有 task_id；
+//   - 已完成但结果还没回投（notify 后台任务、delivery 未产生）：重复派发会让
+//     用户收到两份结论，也返回已有 task_id；
+//   - 没有 notify 的任务是前台 Wait 的，调用方已经拿到结果，允许重新派发。
+//
+// 同时顺手清理过期条目，避免 map 随进程运行无限增长。
+func (m *Manager) reusableLocked(key string, now time.Time) *task {
+	for k, entry := range m.dedup {
+		if now.Sub(entry.at) > m.cfg.DedupTTL {
+			delete(m.dedup, k)
+		}
+	}
+	entry, ok := m.dedup[key]
+	if !ok {
+		return nil
+	}
+	t := m.tasks[entry.id]
+	if t == nil {
+		delete(m.dedup, key)
+		return nil
+	}
+	switch t.status {
+	case StatusQueued, StatusRunning:
+		return t
+	case StatusSucceeded:
+		if t.notify && t.delivery == (Delivery{}) {
+			return t
+		}
+	}
+	return nil
 }
 
 // Check 返回任务快照。
@@ -512,6 +594,8 @@ func (m *Manager) Stats() Stats {
 		TimedOut:  m.stats.timedOut.Load(),
 		Failed:    m.stats.failed.Load(),
 		Dropped:   m.stats.dropped.Load(),
+
+		Deduplicated: m.stats.dedup.Load(),
 	}
 }
 

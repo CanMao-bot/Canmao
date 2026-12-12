@@ -122,7 +122,9 @@ func New(cfg *core.Config, p *perm.Store, s *session.Store, allowStore *allow.St
 	// 内部子代理：默认 15 分钟超时、同会话 2 并发、构建类全局 1、默认禁止嵌套。
 	// 调度循环由 main 通过 bot.GoBackground(RunSubagents) 启动；未启动时工具会
 	// 明确报错而不是假装受理。
-	svc.subagents = subagent.New(subagent.Config{})
+	svc.subagents = subagent.New(subagent.Config{
+		DedupTTL: time.Duration(cfg.AI.SubagentDedupTTL) * time.Second,
+	})
 	svc.subagents.SetRunner(subagentRunner{svc: svc})
 	svc.subagents.SetDeliverer(subagentDelivery{svc: svc})
 	svc.registerBuiltinTools()
@@ -636,6 +638,11 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 	}
 
 	// 群内合并会话时, 消息加上发送者标识让 AI 区分用户
+	// 符号消息/单字回复（「？」「🤔」「a」）只是催办或确认：标记进上下文，
+	// 执行器据此只放行只读工具；正常多字输入不受影响。
+	if isNudgeInput(userContent) {
+		ctx = withSparseTurn(ctx)
+	}
 	userContent = describeSparseInput(userContent)
 	if strings.TrimSpace(userContent) == "" && len(quoteImages) == 0 && !eventHasImage(ev) {
 		if !ev.IsGroup() || s.groupAIEnabled(ev.GroupID) {

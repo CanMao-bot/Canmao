@@ -848,6 +848,13 @@ func (s *Service) spawnSubagentCallback(ctx context.Context, args map[string]int
 	}
 	task, err := s.subagents.Spawn(spec, depth)
 	if err != nil {
+		// 同一 scope、同一 task/goal：不再派一次，把已有 task_id 原样交回去。
+		// 真机 run=89 第 19、20 步就是同一个 goal 又派了一遍。
+		var duplicate *subagent.DuplicateTaskError
+		if errors.As(err, &duplicate) {
+			return fmt.Sprintf("已存在相同任务，未重复派发。task_id=%s 当前状态=%s\n用 check_subagent 查看进度；不要再次 spawn 同一任务，也不要换措辞绕过。",
+				duplicate.Task.ID, duplicate.Task.Status), nil
+		}
 		switch {
 		case errors.Is(err, subagent.ErrBadSpec):
 			return "任务规格无效: " + err.Error(), nil
