@@ -184,7 +184,7 @@ func TestPublicToolTextIsImmediateAndFinalIsNotRepeated(t *testing.T) {
 		if msg != "正在查询" {
 			t.Fatal(msg)
 		}
-	default:
+	case <-time.After(2 * time.Second):
 		t.Fatal("公开正文被工具等待吞掉")
 	}
 	close(release)

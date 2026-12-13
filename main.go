@@ -503,6 +503,9 @@ func main() {
 		log.Printf("等待进行中的任务退出: %v", err)
 	}
 	stopWaiting()
+	// 后台工具是进程内的 goroutine：进程退出即丢失。这里只如实记录仍在
+	// 运行的数量，执行记录里的 background 状态保留，不伪造完成。
+	aiSvc.StopBackgroundTools()
 	mcpMgr.Close()
 	pluginMgr.Close()
 	fileMgr.Close()

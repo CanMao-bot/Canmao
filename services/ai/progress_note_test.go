@@ -21,6 +21,7 @@ func TestProgressNoteQuotaIsStricterInGroups(t *testing.T) {
 	if ok, _ := group.Note(context.Background(), "第一步"); !ok {
 		t.Fatal("群聊第一条播报应发送")
 	}
+	group.waitIdle() // 发送与配额判定已解耦；等 worker 真正发完再断言。
 	if ok, _ := group.Note(context.Background(), "第二步"); ok {
 		t.Fatal("群聊每轮只允许 1 条普通播报")
 	}

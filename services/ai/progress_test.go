@@ -52,6 +52,7 @@ func TestProgressTrackerRespectsMaxAndThrottle(t *testing.T) {
 
 	for i := 0; i < 10; i++ {
 		tracker.ToolStarted(context.Background(), "run_command", map[string]interface{}{"command": "go test ./..."})
+		tracker.waitIdle() // 本用例断言发送时间间隔，需让每条真的发完再推进时钟。
 		clock.Add(9 * time.Second)
 	}
 	if len(sentAt) != 3 {
@@ -101,6 +102,7 @@ func TestProgressFailureBypassesThrottleButHonorsMax(t *testing.T) {
 	tracker.ToolFinished(context.Background(), "run_command", "操作被拒绝: 用户拒绝")
 	tracker.ToolFinished(context.Background(), "run_command", "工具执行失败: exit status 1")
 	tracker.ToolFinished(context.Background(), "run_command", "工具执行失败: 再来一次")
+	tracker.waitIdle()
 
 	if len(texts) != 3 {
 		t.Fatalf("失败播报应绕过节流且不超过 max=3, got %d: %+v", len(texts), texts)
@@ -172,6 +174,7 @@ func TestProgressBroadcastTextNeverContainsToolLogs(t *testing.T) {
 		t.Fatal("模型把工具日志抄回来时不应播报")
 	}
 	tracker.timerTick()
+	tracker.waitIdle()
 
 	if len(texts) == 0 {
 		t.Fatal("测试场景没有产生任何播报, 断言会空跑")

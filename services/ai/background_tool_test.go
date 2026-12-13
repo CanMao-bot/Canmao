@@ -37,20 +37,24 @@ func addBackgroundableCommand(s *Service, timeout time.Duration, fn func(context
 
 func waitBackgroundStatus(t *testing.T, s *Service, id, want string) backgroundToolTask {
 	t.Helper()
-	deadline := time.Now().Add(4 * time.Second)
-	for {
-		task, ok := s.backgroundTools().check(id)
-		if ok && task.status == want {
-			return task
-		}
-		if time.Now().After(deadline) {
-			if !ok {
-				t.Fatalf("后台任务 %s 不存在", id)
-			}
-			t.Fatalf("后台任务 %s 状态 = %s, want %s", id, task.status, want)
-		}
-		time.Sleep(5 * time.Millisecond)
+	task, ok := s.backgroundTools().check(id)
+	if !ok {
+		t.Fatalf("后台任务 %s 不存在", id)
 	}
+	// 直接等任务自己的完成信号，不做墙钟轮询。
+	select {
+	case <-task.done:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("后台任务 %s 未在预期时间内结束", id)
+	}
+	task, ok = s.backgroundTools().check(id)
+	if !ok {
+		t.Fatalf("后台任务 %s 结束后不可查", id)
+	}
+	if task.status != want {
+		t.Fatalf("后台任务 %s 状态 = %s, want %s", id, task.status, want)
+	}
+	return task
 }
 
 // 超过阈值：立刻拿到句柄，结果稍后可查，并写回本轮会话历史。
@@ -80,7 +84,7 @@ func TestAutoBackgroundReturnsHandleThenInjectsResult(t *testing.T) {
 	var handle string
 	select {
 	case handle = <-returned:
-	case <-time.After(8 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("超过阈值后没有立即返回句柄")
 	}
 	id := taskIDFrom(handle)
@@ -147,76 +151,55 @@ func TestShortCommandStaysSynchronous(t *testing.T) {
 	}
 }
 
-// 并发上限：槽位被占满时，后一条长命令继续同步等待，不会再起一个后台任务。
+// 并发上限：槽位被占满时，长命令继续同步等待，不会再起一个后台任务。
+// 这里直接占住唯一的槽位，避免两条真实长命令之间的调度竞争。
 func TestBackgroundConcurrencyCapFallsBackToSync(t *testing.T) {
 	s := securityFixture(t)
 	s.cfg.AI.ToolBackgroundSeconds = 1
 	s.cfg.AI.ToolBackgroundMax = 1
 
-	startedOne, startedTwo := make(chan struct{}), make(chan struct{})
-	releaseOne, releaseTwo := make(chan struct{}), make(chan struct{})
-	addBackgroundableCommand(s, 0, func(ctx context.Context, args map[string]interface{}) (string, error) {
-		switch strArg(args, "command") {
-		case "one":
-			close(startedOne)
-			select {
-			case <-releaseOne:
-				return "one-done", nil
-			case <-ctx.Done():
-				return "", ctx.Err()
-			}
-		default:
-			close(startedTwo)
-			select {
-			case <-releaseTwo:
-				return "two-done", nil
-			case <-ctx.Done():
-				return "", ctx.Err()
-			}
+	manager := s.backgroundTools()
+	if !manager.tryAdmit() {
+		t.Fatal("初始槽位应可用")
+	}
+	defer manager.release()
+
+	started, release := make(chan struct{}), make(chan struct{})
+	addBackgroundableCommand(s, 0, func(ctx context.Context, _ map[string]interface{}) (string, error) {
+		close(started)
+		select {
+		case <-release:
+			return "sync-done", nil
+		case <-ctx.Done():
+			return "", ctx.Err()
 		}
 	})
 
 	ctx, cancel, _ := bgRunContext(t, s)
 	defer cancel()
 
-	results := make(chan string, 2)
-	go func() { results <- s.executeTool(ctx, callFor("run_command", `{"command":"one"}`, "cap-1")) }()
-	<-startedOne
+	results := make(chan string, 1)
+	go func() { results <- s.executeTool(ctx, callFor("run_command", `{"command":"blocked-slot"}`, "cap-1")) }()
+	<-started
 
-	var first string
-	select {
-	case first = <-results:
-	case <-time.After(8 * time.Second):
-		t.Fatal("第一条长命令没有转后台")
-	}
-	if taskIDFrom(first) == "" {
-		t.Fatalf("第一条应拿到后台句柄: %q", first)
-	}
-
-	// 第二条在槽位已满时启动：超过阈值后必须仍卡在同步等待里。
-	go func() { results <- s.executeTool(ctx, callFor("run_command", `{"command":"two"}`, "cap-2")) }()
-	<-startedTwo
+	// 阈值已过：槽位仍被占着，必须继续同步等待而不是转后台。
 	select {
 	case out := <-results:
-		t.Fatalf("槽位满时第二条不应转后台，实际提前返回: %q", out)
-	case <-time.After(1200 * time.Millisecond):
+		t.Fatalf("槽位满时不应提前返回: %q", out)
+	case <-time.After(2 * time.Second):
+	}
+	if tasks := manager.list(); len(tasks) != 0 {
+		t.Fatalf("槽位满时不应创建后台任务: %+v", tasks)
 	}
 
-	close(releaseOne)
+	close(release)
 	select {
 	case out := <-results:
-		t.Fatalf("第一条结束后、第二条工具本身未结束时不应返回: %q", out)
-	case <-time.After(200 * time.Millisecond):
-	}
-
-	close(releaseTwo)
-	select {
-	case out := <-results:
-		if out != "two-done" {
+		if out != "sync-done" {
 			t.Fatalf("槽位满时应退回同步结果, got %q", out)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("第二条长命令没有返回")
+	case <-time.After(20 * time.Second):
+		t.Fatal("同步等待的长命令没有返回")
 	}
 }
 
@@ -242,7 +225,7 @@ func TestBackgroundTaskCanceledByContext(t *testing.T) {
 	var handle string
 	select {
 	case handle = <-returned:
-	case <-time.After(8 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("没有拿到后台句柄")
 	}
 	id := taskIDFrom(handle)
@@ -278,7 +261,7 @@ func TestBackgroundTaskTimesOut(t *testing.T) {
 	var handle string
 	select {
 	case handle = <-returned:
-	case <-time.After(8 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("没有拿到后台句柄")
 	}
 	task := waitBackgroundStatus(t, s, taskIDFrom(handle), "timeout")

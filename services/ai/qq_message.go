@@ -201,6 +201,11 @@ func (s *Service) publishToolProgress(ctx context.Context, msg *Message) {
 	if err != nil {
 		return
 	}
+	// 本轮启用了播报器时，公开正文也走同一个发送 worker：既不在模型循环里
+	// 等网络，也与进度播报共用 sendMu，msg_seq 不会因并发而乱序。
+	if tracker := progressFrom(ctx); tracker != nil && tracker.enqueueRaw(ctx, text) {
+		return
+	}
 	sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if _, err := s.sendQQMessage(sendCtx, target, text); err != nil {
