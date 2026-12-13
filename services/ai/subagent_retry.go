@@ -155,16 +155,30 @@ func subagentRetryDecision(err error, base time.Duration, attempt int) (bool, ti
 	return false, 0, "other"
 }
 
+// retryBackoff 是子代理的退避曲线：基数翻倍，8s 封顶。
+// B24b：HTTP 边界的 429/5xx 复用它，只把封顶值换成自己的预算，不再复制第二份。
 func retryBackoff(base time.Duration, attempt int) time.Duration {
+	return retryBackoffCapped(base, attempt, 8*time.Second)
+}
+
+// retryBackoffCapped 是唯一的指数退避实现：第 attempt 次重试等
+// base<<attempt，封顶 max。
+func retryBackoffCapped(base time.Duration, attempt int, max time.Duration) time.Duration {
 	if base <= 0 {
 		base = 10 * time.Millisecond
+	}
+	if max <= 0 {
+		max = 8 * time.Second
 	}
 	delay := base
 	for i := 0; i < attempt; i++ {
 		delay *= 2
-		if delay >= 8*time.Second {
-			return 8 * time.Second
+		if delay >= max {
+			return max
 		}
+	}
+	if delay > max {
+		delay = max
 	}
 	if delay < 10*time.Millisecond {
 		delay = 10 * time.Millisecond
@@ -175,8 +189,14 @@ func retryBackoff(base time.Duration, attempt int) time.Duration {
 func subagentFailureText(err error) string {
 	var failure *subagentModelFailure
 	if errors.As(err, &failure) {
-		return fmt.Sprintf("%s（已尝试 %d 次）: %s",
-			subagentFailureClassLabel(failure.Class), failure.Attempts, truncateRunes(failure.Err.Error(), 300))
+		// 限流是唯一“等一会儿就能继续”的失败，partial 文案必须点明原因，
+		// 让主人知道不是任务本身做不下去，也不是额度全丢。
+		prefix := ""
+		if failure.Class == "http_429" {
+			prefix = "因限流中断，"
+		}
+		return fmt.Sprintf("%s%s（已尝试 %d 次）: %s",
+			prefix, subagentFailureClassLabel(failure.Class), failure.Attempts, truncateRunes(failure.Err.Error(), 300))
 	}
 	return "模型调用失败: " + truncateRunes(err.Error(), 300)
 }

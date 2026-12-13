@@ -231,7 +231,8 @@ func TestModelListRecoversFromConnectionEOF(t *testing.T) {
 }
 
 func TestModelDoesNotRetryHTTPRejectionOrInvalidJSON(t *testing.T) {
-	for _, status := range []int{400, 401, 429, 500, 200} {
+	// B24b：429/5xx 改为退避重试，其余 HTTP 拒绝仍然只发一次。
+	for _, status := range []int{400, 401, 403} {
 		client := NewClient(&core.AIConfig{BaseURL: "http://model.invalid", Model: "test", Timeout: 3})
 		calls := 0
 		client.http.Transport = modelTransportFunc(func(*http.Request) (*http.Response, error) {
@@ -242,6 +243,17 @@ func TestModelDoesNotRetryHTTPRejectionOrInvalidJSON(t *testing.T) {
 		if err == nil || calls != 1 {
 			t.Fatalf("status=%d calls=%d err=%v", status, calls, err)
 		}
+	}
+	// 200 但正文是完整非法 JSON：不是瞬时故障，重试没有意义。
+	client := NewClient(&core.AIConfig{BaseURL: "http://model.invalid", Model: "test", Timeout: 3})
+	calls := 0
+	client.http.Transport = modelTransportFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("invalid"))}, nil
+	})
+	_, err := client.Complete(context.Background(), []Message{NewTextMessage("user", "hello")}, nil)
+	if err == nil || calls != 1 {
+		t.Fatalf("200/invalid calls=%d err=%v", calls, err)
 	}
 }
 

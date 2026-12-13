@@ -116,6 +116,9 @@ func main() {
 
 	// AI 服务
 	aiSvc := ai.New(cfg, permStore, sessStore, allowStore, bot)
+	// B24b：上一进程遗留的“运行中”后台工具在这里判失败并留痕。后台任务是
+	// 进程内 goroutine，重启后不会复活；不处置就会永远停在 background。
+	aiSvc.RecoverBackgroundTools()
 	usageStore, err := usage.New(cfg.Data.Dir, usage.Options{MaxRows: cfg.AI.UsageMaxRows})
 	if err != nil {
 		log.Fatalf("初始化用量存储失败: %v", err)

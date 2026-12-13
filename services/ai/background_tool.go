@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +49,9 @@ type backgroundToolTask struct {
 	status   string // running / succeeded / failed / canceled / timeout
 	result   string
 	errText  string
+	// exitCode 是子进程退出码（"0"/"1"…）；工具没给出退出码时留空，
+	// 由展示层写“未知”，绝不默认猜 0。
+	exitCode string
 
 	startedAt  time.Time
 	finishedAt time.Time
@@ -252,12 +256,13 @@ func (m *toolBackgroundManager) complete(s *Service, task *backgroundToolTask, o
 	task.status = status
 	task.result = result
 	task.errText = errText
+	task.exitCode = backgroundExitCode(out)
 	task.finishedAt = now
 	m.release()
 	m.mu.Unlock()
 
-	log.Printf("[ai] tool_background_done id=%s name=%s elapsed_ms=%d status=%s reason=%s",
-		task.id, task.tool, task.elapsed().Milliseconds(), status, reason)
+	log.Printf("[ai] tool_background_done id=%s name=%s elapsed_ms=%d status=%s reason=%s exit=%s",
+		task.id, task.tool, task.elapsed().Milliseconds(), status, reason, exitLabel(task.exitCode))
 
 	// 执行记录：把 executing/background 的 step 收尾成终态，重复调用保护
 	// 才能在下一次拿回真实结果而不是“结果尚不确定”。
@@ -312,6 +317,11 @@ func (s *Service) injectBackgroundToolResult(task *backgroundToolTask) {
 
 // hooksEventForBackground 只为“继续处理”排一个事件；完整结果已经在历史里，
 // 事件正文只提示模型去读历史，避免同一段输出出现两次。
+//
+// Announce 刻意保持 false：后台工具没有“允许主动发言”的声明入口，按 B19
+// “未声明就不向群里说话”处理——群内仍会注入并跑一轮更新上下文，但出站
+// 工具与最终回复都被 RunHookTurn 的既有过滤拦住；私聊不受 announce 影响，
+// 完成后照常接着回复。要群里播报请用 spawn_subagent(announce=true)。
 func hooksEventForBackground(task *backgroundToolTask) hooks.Event {
 	return hooks.Event{
 		ParentSession: task.sessionID,
@@ -320,12 +330,12 @@ func hooksEventForBackground(task *backgroundToolTask) hooks.Event {
 		UserID:        task.userID,
 		ActorID:       task.actorID,
 		TaskID:        task.id,
-		Event:         "tool_background",
-		Announce:      true,
+		Event:         hooks.EventToolBackground,
+		Announce:      false,
 		Status:        hooks.StatusPending,
 		PayloadRef:    "tool_background:" + task.id,
-		Payload: fmt.Sprintf("后台任务 %s（%s）已结束，状态=%s，耗时 %s。完整结果已作为系统记录写入本会话历史，请据此继续处理并回复用户。",
-			task.id, humanToolLabel(task.tool), backgroundStatusLabel(task.status), task.elapsed().Round(time.Second)),
+		Payload: fmt.Sprintf("后台任务 %s（%s）已结束，状态=%s，退出码=%s，耗时 %s。完整结果已作为系统记录写入本会话历史，请据此继续处理。",
+			task.id, humanToolLabel(task.tool), backgroundStatusLabel(task.status), exitLabel(task.exitCode), task.elapsed().Round(time.Second)),
 	}
 }
 
@@ -345,24 +355,77 @@ func backgroundStatusLabel(status string) string {
 	return status
 }
 
+// formatBackgroundInjection 生成写回会话历史的程序记录。它必须“可读且不撑爆
+// 上下文”：命令、退出码、输出摘要（头+尾），而不是把整段原始输出灌进去。
+// 完整输出仍留在后台任务里，模型需要细节时用 check_background_task 取。
 func formatBackgroundInjection(task *backgroundToolTask) string {
 	var b strings.Builder
 	b.WriteString(backgroundResultMark)
 	fmt.Fprintf(&b, "后台任务 %s（%s）%s（耗时 %s）", task.id, humanToolLabel(task.tool), backgroundStatusLabel(task.status), task.elapsed().Round(time.Second))
 	if task.argsNote != "" {
-		b.WriteString("\n调用参数: " + truncateRunes(redactForStore(task.argsNote), 300))
+		if cmd, ok := strings.CutPrefix(task.argsNote, "command="); ok {
+			b.WriteString("\n命令: " + truncateRunes(redactForStore(cmd), 300))
+		} else {
+			b.WriteString("\n调用参数: " + truncateRunes(redactForStore(task.argsNote), 300))
+		}
 	}
+	b.WriteString("\n退出码: " + exitLabel(task.exitCode))
 	if task.errText != "" {
-		b.WriteString("\n错误: " + truncateRunes(task.errText, 600))
+		b.WriteString("\n错误: " + truncateRunes(task.errText, 400))
 	}
 	if task.result != "" {
-		b.WriteString("\n结果:\n" + truncateRunes(task.result, 8000))
+		b.WriteString("\n输出摘要:\n" + summarizeBackgroundOutput(task.result, 20, 15, 900, 600))
 	} else if task.status == "succeeded" {
-		b.WriteString("\n结果: （工具未返回正文）")
+		b.WriteString("\n输出摘要: （工具未返回正文）")
 	}
-	b.WriteString("\n说明: 这是程序记录的后台结果，不是用户发言；需要更多细节可用 check_background_task 查询。")
+	b.WriteString("\n说明: 这是程序记录的后台结果，不是用户发言；完整输出可用 check_background_task 查询。")
 	return b.String()
 }
+
+// summarizeBackgroundOutput 保留开头（命令在做什么）与结尾（构建/测试的错误
+// 通常在最后），中间只写省略了多少行。行数和字符数双重封顶：短行日志不会
+// 因为按字符截断而塞进几百行，长行日志也不会撑爆上下文。
+func summarizeBackgroundOutput(text string, headLines, tailLines, headRunes, tailRunes int) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	if headLines < 0 {
+		headLines = 0
+	}
+	if tailLines < 0 {
+		tailLines = 0
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) <= headLines+tailLines {
+		return truncateRunes(text, headRunes+tailRunes)
+	}
+	head := truncateRunes(strings.Join(lines[:headLines], "\n"), headRunes)
+	tail := truncateRunes(strings.Join(lines[len(lines)-tailLines:], "\n"), tailRunes)
+	return head + fmt.Sprintf("\n…（中间省略 %d 行）…\n", len(lines)-headLines-tailLines) + tail
+}
+
+// exitLabel 把空退出码显示成“未知”，避免把“没拿到”说成 0。
+func exitLabel(code string) string {
+	if strings.TrimSpace(code) == "" {
+		return "未知"
+	}
+	return code
+}
+
+// backgroundExitCode 从工具错误里取子进程退出码。工具成功返回时就是 0；
+// 取不到（超时/取消/内部错误）留空，交给展示层说“未知”。
+func backgroundExitCode(out toolExecOutcome) string {
+	if out.err == nil {
+		return "0"
+	}
+	if m := exitStatusPattern.FindStringSubmatch(out.err.Error()); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+var exitStatusPattern = regexp.MustCompile(`(?i)exit\s*status\s+(-?\d+)`)
 
 func formatBackgroundHandle(task *backgroundToolTask, threshold time.Duration) string {
 	return fmt.Sprintf("已转入后台执行：task_id=%s 工具=%s（已运行超过 %s 阈值）。\n"+
@@ -434,6 +497,31 @@ func (s *Service) StopBackgroundTools() {
 	log.Printf("[ai] tool_background_shutdown running=%d (进程退出后这些任务不再恢复；执行记录保留 background 状态)", mg.runningCount())
 }
 
+// backgroundInterruptedNote 是重启恢复写进执行记录的原因，也是人能看到
+// “这条命令可能已经跑过”的唯一证据。
+const backgroundInterruptedNote = "[进程重启] 后台任务随进程退出中断，结果未知；命令可能已执行，请先核对再决定是否重跑。"
+
+// RecoverBackgroundTools 在启动时清理上一进程遗留的后台工具步骤。进程内
+// 任务表不会跨重启存在，留下的只有 agent_steps 里的 background 状态；
+// 不处置它们就会永远显示“运行中”。
+func (s *Service) RecoverBackgroundTools() {
+	if s == nil || s.session == nil {
+		return
+	}
+	recovered, err := s.session.RecoverBackgroundSteps(backgroundInterruptedNote)
+	if err != nil {
+		log.Printf("[ai] tool_background_recover_failed err=%v", err)
+		return
+	}
+	for _, st := range recovered {
+		log.Printf("[ai] tool_background_orphan step=%d run=%d session=%d name=%s (进程重启，已判失败并留痕)",
+			st.ID, st.RunID, st.SessionID, st.Name)
+	}
+	if len(recovered) > 0 {
+		log.Printf("[ai] tool_background_recover_done count=%d", len(recovered))
+	}
+}
+
 // registerBackgroundTool 注册查询入口。取回结果不是“再执行一次”，
 // 只是读取已经落库/留在进程内的终态。
 func (s *Service) registerBackgroundTool() {
@@ -476,6 +564,9 @@ func formatBackgroundTask(task backgroundToolTask, maxOutput int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "后台任务 %s：%s（%s）\n", task.id, humanToolLabel(task.tool), backgroundStatusLabel(task.status))
 	fmt.Fprintf(&b, "耗时: %s\n", task.elapsed().Round(time.Second))
+	if task.status != "running" {
+		fmt.Fprintf(&b, "退出码: %s\n", exitLabel(task.exitCode))
+	}
 	if task.argsNote != "" {
 		b.WriteString("调用参数: " + truncateRunes(redactForStore(task.argsNote), 300) + "\n")
 	}

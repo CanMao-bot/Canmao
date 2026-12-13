@@ -95,7 +95,7 @@ func TestSubagentConsecutiveFailuresReturnPartialWithProgress(t *testing.T) {
 	if res.Outcome != subagent.StatusPartial {
 		t.Fatalf("连续失败后终态应为 partial, got %q", res.Outcome)
 	}
-	for _, want := range []string{"部分完成", "429", "已完成 1 轮", "1 次工具调用", "缺：", "TOOL-RESULT-MARKER"} {
+	for _, want := range []string{"部分完成", "因限流中断", "429", "已完成 1 轮", "1 次工具调用", "缺：", "TOOL-RESULT-MARKER"} {
 		if !strings.Contains(res.Summary+"\n"+res.Output, want) {
 			t.Fatalf("部分完成结论缺少 %q:\nsummary=%q\noutput=%s", want, res.Summary, res.Output)
 		}

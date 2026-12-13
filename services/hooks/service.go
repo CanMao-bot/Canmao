@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"gobot/core"
 	"gobot/services/subagent"
 	hookstore "gobot/store/hooks"
 )
@@ -41,6 +42,10 @@ type TurnRequest struct {
 	Announce      bool
 	BatchID       string
 	Events        []hookstore.Event
+	// UsageCategory 由本包按整批事件推导（B21 分桶）：后台工具完成记
+	// aux:bgtool，其余仍是 aux:hook。runner 只负责把它挂到本轮的每个
+	// 模型调用上，不能自己另判。
+	UsageCategory string
 }
 
 // Validator checks that the parent session still exists and matches the saved
@@ -299,6 +304,11 @@ func (s *Service) recover(ctx context.Context) {
 	}
 }
 
+// RunOnce 处理一轮“当前就绪”的批次后返回。常驻循环每 tick 调用的就是它；
+// 之所以导出，是为了让启动补偿和跨包测试能显式驱动一轮，而不用靠墙钟等待。
+// 它不创建队列、不并发、不改变任何合并/限额语义。
+func (s *Service) RunOnce(ctx context.Context) { s.tick(ctx) }
+
 func (s *Service) tick(ctx context.Context) {
 	if s == nil || s.store == nil || s.runner == nil {
 		return
@@ -370,6 +380,7 @@ func (s *Service) runBatch(parent context.Context, b hookstore.Batch) {
 		Announce:      announce,
 		BatchID:       b.ID,
 		Events:        b.Events,
+		UsageCategory: hookUsageCategory(b.Events),
 	}
 	ctx, cancel := context.WithTimeout(parent, s.cfg.TurnTimeout)
 	_, err := s.runner.RunHookTurn(ctx, req)
@@ -427,6 +438,21 @@ func (s *Service) dropRow(e hookstore.Event, reason string) {
 		s.stats.droppedInvalid.Add(1)
 	}
 	s.cfg.Logf("[hook] dropped task=%s event=%s parent=%d reason=%s", e.TaskID, e.Event, e.ParentSession, reason)
+}
+
+// hookUsageCategory 给整批事件选一个用量桶。只有当这一批全是“后台工具
+// 完成”时才记 aux:bgtool；混入子代理/定时任务事件时仍记 aux:hook，
+// 避免把别人的成本算到后台工具头上。
+func hookUsageCategory(events []hookstore.Event) string {
+	if len(events) == 0 {
+		return core.UsageCategoryAux + "hook"
+	}
+	for _, e := range events {
+		if e.Event != hookstore.EventToolBackground {
+			return core.UsageCategoryAux + "hook"
+		}
+	}
+	return core.UsageCategoryAux + "bgtool"
 }
 
 // ErrPermanent marks an error that must not be retried.

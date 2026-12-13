@@ -127,6 +127,59 @@ func (s *Store) BeginRun(sessionID int64, requestKey, input string) (*Run, bool,
 	return &Run{ID: id, SessionID: sessionID, Status: "running", Input: input}, false, nil
 }
 
+// RecoveredStep 是重启后被判定为中断的后台工具步骤。
+type RecoveredStep struct {
+	ID, RunID, SessionID int64
+	Name                 string
+}
+
+// RecoverBackgroundSteps 处置进程重启后遗留的 status='background' 工具步骤。
+//
+// 后台工具是进程内 goroutine，重启后不可能再有人写回结果；如果不管，这些
+// 步骤会永远停在 background，模型查到的就是“还在跑”。这里把它们判为 failed
+// 并写明“结果未知”，让执行记录里有一个诚实的终态。刻意不注入对话、不跑轮：
+// 重启往往正好发生在限流/崩溃之后，启动即触发模型调用会放大风暴；需要补做
+// 时由人看到这条记录后再决定。
+func (s *Store) RecoverBackgroundSteps(note string) ([]RecoveredStep, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(`SELECT st.id, st.run_id, r.session_id, st.name
+		FROM agent_steps st JOIN agent_runs r ON r.id = st.run_id
+		WHERE st.status='background' ORDER BY st.id`)
+	if err != nil {
+		return nil, err
+	}
+	var pending []RecoveredStep
+	for rows.Next() {
+		var rec RecoveredStep
+		if err := rows.Scan(&rec.ID, &rec.RunID, &rec.SessionID, &rec.Name); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		pending = append(pending, rec)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	var out []RecoveredStep
+	for _, rec := range pending {
+		res, err := s.db.Exec(`UPDATE agent_steps SET status='failed', result=?, updated_at=? WHERE id=? AND status='background'`,
+			normalizeText(note), now, rec.ID)
+		if err != nil {
+			return out, err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			// 已由另一个恢复例程处理过，不重复计数。
+			continue
+		}
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
 func (s *Store) BeginStep(runID int64, callID, name, args string) (*Step, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

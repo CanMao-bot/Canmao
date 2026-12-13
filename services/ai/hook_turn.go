@@ -166,8 +166,14 @@ func (s *Service) RunHookTurn(ctx context.Context, req hooks.TurnRequest) (strin
 	ctx = context.WithValue(ctx, hookTurnKey{}, true)
 	ctx = WithSessionMode(ctx, s.modeForSession(ses))
 	ctx = core.WithUsageSession(ctx, ses.ID)
-	// B21: hook 轮次有自己的桶，不能污染 main 或 subagent。
-	ctx = WithUsageCategory(ctx, core.UsageCategoryAux+"hook")
+	// B21: 钩子轮次有自己的桶，不能污染 main 或 subagent。后台工具完成由
+	// 本包（hooks.Service）整批推导成 aux:bgtool；子代理/定时任务仍是
+	// aux:hook。这里只接受 aux:* 标签，别的一律回落，防止把任意文本写进聚合维度。
+	category := strings.TrimSpace(req.UsageCategory)
+	if !strings.HasPrefix(category, core.UsageCategoryAux) {
+		category = core.UsageCategoryAux + "hook"
+	}
+	ctx = WithUsageCategory(ctx, category)
 	ctx = context.WithValue(ctx, runContextKey{}, run)
 	ctx = context.WithValue(ctx, qqOutputKey{}, &qqOutputState{sent: map[qqMessageTarget]map[string]bool{}})
 

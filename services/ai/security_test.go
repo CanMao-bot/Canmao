@@ -424,6 +424,8 @@ func TestContextFitsBeforeExecutionAndUsesSelectedModel(t *testing.T) {
 
 func TestToolEffectIsRecordedWhenModelFailsAndMessageIsDeduplicated(t *testing.T) {
 	s := securityFixture(t)
+	// B24b：5xx 会退避重试，把退避压到毫秒级，断言仍然精确到“几次调用”。
+	fastModelRetryBudget(t)
 	calls, effects := 0, 0
 	installTestModel(t, s, func(w http.ResponseWriter, r *http.Request) {
 		calls++
@@ -453,7 +455,7 @@ func TestToolEffectIsRecordedWhenModelFailsAndMessageIsDeduplicated(t *testing.T
 		t.Fatalf("副作用没有留存: %s", history)
 	}
 	s.Handle(context.Background(), s.bot, ev)
-	if effects != 1 || calls != 2 {
+	if effects != 1 || calls != 1+modelRequestAttempts {
 		t.Fatalf("同一消息不能重复执行 effects=%d calls=%d", effects, calls)
 	}
 }

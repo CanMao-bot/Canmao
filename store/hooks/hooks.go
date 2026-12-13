@@ -49,6 +49,11 @@ const createSQL = `CREATE TABLE IF NOT EXISTS hook_events (
 // Status is the durable lifecycle of a hook event.
 type Status string
 
+// EventToolBackground 是“后台工具完成”这一类事件的名字。它和子代理的
+// finished/failed 共用一张 outbox 与同一套合并/限额，但归类不同：
+// 这一批事件只跑一轮时要记在 aux:bgtool 桶里。
+const EventToolBackground = "tool_background"
+
 const (
 	// StatusWaiting is registered before the background task finishes.
 	// Restart compensation keeps it while it is fresh; stale rows are dropped.
