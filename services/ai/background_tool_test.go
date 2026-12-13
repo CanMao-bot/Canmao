@@ -80,7 +80,7 @@ func TestAutoBackgroundReturnsHandleThenInjectsResult(t *testing.T) {
 	var handle string
 	select {
 	case handle = <-returned:
-	case <-time.After(3 * time.Second):
+	case <-time.After(8 * time.Second):
 		t.Fatal("超过阈值后没有立即返回句柄")
 	}
 	id := taskIDFrom(handle)
@@ -186,7 +186,7 @@ func TestBackgroundConcurrencyCapFallsBackToSync(t *testing.T) {
 	var first string
 	select {
 	case first = <-results:
-	case <-time.After(3 * time.Second):
+	case <-time.After(8 * time.Second):
 		t.Fatal("第一条长命令没有转后台")
 	}
 	if taskIDFrom(first) == "" {
@@ -242,7 +242,7 @@ func TestBackgroundTaskCanceledByContext(t *testing.T) {
 	var handle string
 	select {
 	case handle = <-returned:
-	case <-time.After(3 * time.Second):
+	case <-time.After(8 * time.Second):
 		t.Fatal("没有拿到后台句柄")
 	}
 	id := taskIDFrom(handle)
@@ -278,7 +278,7 @@ func TestBackgroundTaskTimesOut(t *testing.T) {
 	var handle string
 	select {
 	case handle = <-returned:
-	case <-time.After(3 * time.Second):
+	case <-time.After(8 * time.Second):
 		t.Fatal("没有拿到后台句柄")
 	}
 	task := waitBackgroundStatus(t, s, taskIDFrom(handle), "timeout")

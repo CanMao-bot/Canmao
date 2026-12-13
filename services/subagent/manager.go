@@ -102,10 +102,14 @@ type Stats struct {
 	Submitted int64
 	Started   int64
 	Completed int64
-	Canceled  int64
-	TimedOut  int64
-	Failed    int64
-	Dropped   int64
+	// Partial / Undetermined 是 B24 新增的两类终态：前者保住了已有进展，
+	// 后者完全没有可确认的进展。两者都不等于 succeeded。
+	Partial      int64
+	Undetermined int64
+	Canceled     int64
+	TimedOut     int64
+	Failed       int64
+	Dropped      int64
 	// Deduplicated 是"同一任务重复派发被挡下"的次数。真机 run=89 那种
 	// 一步连发三次 spawn 的行为会直接体现在这个计数上。
 	Deduplicated int64
@@ -178,14 +182,16 @@ func copyHook(h *HookTarget) *HookTarget {
 }
 
 type counters struct {
-	submitted atomic.Int64
-	started   atomic.Int64
-	completed atomic.Int64
-	canceled  atomic.Int64
-	timedOut  atomic.Int64
-	failed    atomic.Int64
-	dropped   atomic.Int64
-	dedup     atomic.Int64
+	submitted    atomic.Int64
+	started      atomic.Int64
+	completed    atomic.Int64
+	partial      atomic.Int64
+	undetermined atomic.Int64
+	canceled     atomic.Int64
+	timedOut     atomic.Int64
+	failed       atomic.Int64
+	dropped      atomic.Int64
+	dedup        atomic.Int64
 }
 
 // CompletionSink receives every terminal task that carries a HookTarget.
@@ -500,7 +506,7 @@ func (m *Manager) reusableLocked(key string, now time.Time) *task {
 	switch t.status {
 	case StatusQueued, StatusRunning:
 		return t
-	case StatusSucceeded:
+	case StatusSucceeded, StatusPartial, StatusUndetermined:
 		if t.notify && t.delivery == (Delivery{}) {
 			return t
 		}
@@ -645,10 +651,13 @@ func (m *Manager) Stats() Stats {
 		Submitted: m.stats.submitted.Load(),
 		Started:   m.stats.started.Load(),
 		Completed: m.stats.completed.Load(),
-		Canceled:  m.stats.canceled.Load(),
-		TimedOut:  m.stats.timedOut.Load(),
-		Failed:    m.stats.failed.Load(),
-		Dropped:   m.stats.dropped.Load(),
+
+		Partial:      m.stats.partial.Load(),
+		Undetermined: m.stats.undetermined.Load(),
+		Canceled:     m.stats.canceled.Load(),
+		TimedOut:     m.stats.timedOut.Load(),
+		Failed:       m.stats.failed.Load(),
+		Dropped:      m.stats.dropped.Load(),
 
 		Deduplicated: m.stats.dedup.Load(),
 	}
@@ -752,8 +761,19 @@ func (m *Manager) runTask(t *task) {
 	t.finishedAt = m.cfg.Now()
 	switch {
 	case err == nil:
-		t.status = StatusSucceeded
-		m.stats.completed.Add(1)
+		switch res.Outcome {
+		case StatusPartial:
+			t.status = StatusPartial
+			m.stats.partial.Add(1)
+			m.warnf("task_partial id=%s depth=%d summary=%s", t.id, t.depth, clampRunes(res.Summary, 200))
+		case StatusUndetermined:
+			t.status = StatusUndetermined
+			m.stats.undetermined.Add(1)
+			m.warnf("task_undetermined id=%s depth=%d summary=%s", t.id, t.depth, clampRunes(res.Summary, 200))
+		default:
+			t.status = StatusSucceeded
+			m.stats.completed.Add(1)
+		}
 	case errors.Is(t.ctx.Err(), context.DeadlineExceeded):
 		t.status = StatusTimeout
 		m.stats.timedOut.Add(1)

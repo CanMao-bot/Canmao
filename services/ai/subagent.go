@@ -198,17 +198,14 @@ func (s *Service) runSubagentTask(ctx context.Context, req subagent.RunRequest) 
 		{Role: "user", Content: subagentUserPrompt(req.Task, req.Summary, taskMode, req.Goal)},
 	}
 
+	prog := &subagentProgress{}
 	if taskMode == subagent.TaskModeGoal {
-		return s.runSubagentGoal(ctx, req, messages, tools)
+		return s.runSubagentGoal(ctx, req, messages, tools, prog)
 	}
-	text, err := s.runSubagentLoop(ctx, req, messages, tools)
-	if err != nil {
-		return subagent.RunResult{}, err
-	}
-	return subagentResult(text), nil
+	return s.runSubagentLoop(ctx, req, messages, tools, prog)
 }
 
-func (s *Service) runSubagentLoop(ctx context.Context, req subagent.RunRequest, messages []Message, tools []Tool) (string, error) {
+func (s *Service) runSubagentLoop(ctx context.Context, req subagent.RunRequest, messages []Message, tools []Tool, prog *subagentProgress) (subagent.RunResult, error) {
 	maxIter := s.cfg.AI.MaxIterations
 	if maxIter <= 0 {
 		maxIter = 8
@@ -217,31 +214,45 @@ func (s *Service) runSubagentLoop(ctx context.Context, req subagent.RunRequest, 
 	threshold := s.subagentCompactThreshold(req.Compact)
 	for i := 0; i < maxIter; i++ {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return subagent.RunResult{}, err
 		}
-		prepared, err := s.prepareSubagentContext(ctx, messages, threshold)
+		prepared, notes, err := s.prepareSubagentContext(ctx, messages, threshold)
+		prog.addNotes(notes)
 		if err != nil {
-			return "", err
+			if errors.Is(err, errSubagentContextOverflow) {
+				// 截断与压缩都做过仍放不下：这是唯一允许因上下文终止的路径。
+				return partialSubagentResult(prog, "上下文超限且无法再压缩: "+err.Error()), nil
+			}
+			return subagent.RunResult{}, err
 		}
 		messages = prepared
-		msg, err := s.client.Complete(ctx, messages, tools)
+		msg, err := s.completeSubagent(ctx, messages, tools)
 		if err != nil {
-			return "", err
+			if ctx.Err() != nil {
+				return subagent.RunResult{}, ctx.Err()
+			}
+			// 单次模型调用失败不再作废任务：保留已有轮次，输出部分完成。
+			return partialSubagentResult(prog, subagentFailureText(err)), nil
+		}
+		prog.iterations++
+		if text := strings.TrimSpace(msg.TextContent()); text != "" {
+			prog.lastText = text
 		}
 		if len(msg.ToolCalls) == 0 {
-			return msg.TextContent(), nil
+			return successSubagentResult(prog, msg.TextContent()), nil
 		}
 		messages = append(messages, *redactAssistantToolCalls(msg))
 		for _, tc := range msg.ToolCalls {
 			totalCalls++
 			if totalCalls > maxIter*8 {
-				return "", fmt.Errorf("子代理工具调用数超过预算(%d)", maxIter*8)
+				return partialSubagentResult(prog, fmt.Sprintf("工具调用数超过预算(%d)，任务未收尾", maxIter*8)), nil
 			}
 			result := s.subagentToolCall(ctx, tc)
+			prog.noteTool(tc.Function.Name, result)
 			messages = append(messages, Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
-				Content:    truncateRunes(redactForMessages(result), s.cfg.AI.ToolResultMax),
+				Content:    truncateSubagentToolResult(redactForMessages(result), s.cfg.AI.ToolResultMax),
 			})
 		}
 	}
@@ -249,14 +260,21 @@ func (s *Service) runSubagentLoop(ctx context.Context, req subagent.RunRequest, 
 	// 轮数用尽：再给一次不带工具的收尾机会，避免把中间过程当结论。
 	messages = append(messages, NewTextMessage("system",
 		"工具轮数已用尽，请根据已有结果输出最终结论；不要声称未执行的操作已经完成。"))
-	msg, err := s.client.Complete(ctx, messages, nil)
+	msg, err := s.completeSubagent(ctx, messages, nil)
 	if err != nil {
-		return "", err
+		if ctx.Err() != nil {
+			return subagent.RunResult{}, ctx.Err()
+		}
+		return partialSubagentResult(prog, "轮数用尽后的收尾调用失败: "+subagentFailureText(err)), nil
+	}
+	prog.iterations++
+	if text := strings.TrimSpace(msg.TextContent()); text != "" {
+		prog.lastText = text
 	}
 	if len(msg.ToolCalls) > 0 {
-		return "", fmt.Errorf("子代理达到最大工具轮数(%d)", maxIter)
+		return partialSubagentResult(prog, fmt.Sprintf("达到最大工具轮数(%d)，模型仍要求继续调用工具", maxIter)), nil
 	}
-	return msg.TextContent(), nil
+	return successSubagentResult(prog, msg.TextContent()), nil
 }
 
 // runSubagentGoal 迭代执行，直到程序侧验收检查通过或预算耗尽。
@@ -264,7 +282,7 @@ func (s *Service) runSubagentLoop(ctx context.Context, req subagent.RunRequest, 
 // 完成判定完全在程序侧：模型不调用工具、或自述“已完成”，都不会结束任务；
 // 每轮结束都必须由 judgeGoal 运行验收命令。Checks 为空时直接如实报告
 // “无法判定”，不会让模型自说自话地算完成。
-func (s *Service) runSubagentGoal(ctx context.Context, req subagent.RunRequest, messages []Message, tools []Tool) (subagent.RunResult, error) {
+func (s *Service) runSubagentGoal(ctx context.Context, req subagent.RunRequest, messages []Message, tools []Tool, prog *subagentProgress) (subagent.RunResult, error) {
 	goal := req.Goal
 	maxIter := goal.MaxIterations
 	if maxIter <= 0 {
@@ -290,48 +308,58 @@ func (s *Service) runSubagentGoal(ctx context.Context, req subagent.RunRequest, 
 
 	for i := 0; i < maxIter; i++ {
 		if err := ctx.Err(); err != nil {
-			return goalResult(lastText, subagent.GoalUndetermined,
-				"墙钟预算耗尽: "+err.Error()), nil
+			return annotateDegradations(goalResult(lastText, subagent.GoalUndetermined,
+				"墙钟预算耗尽: "+err.Error()), prog), nil
 		}
-		prepared, err := s.prepareSubagentContext(ctx, messages, threshold)
+		prepared, notes, err := s.prepareSubagentContext(ctx, messages, threshold)
+		prog.addNotes(notes)
 		if err != nil {
+			if errors.Is(err, errSubagentContextOverflow) {
+				return goalPartialResult(prog, "上下文超限且无法再压缩: "+err.Error()), nil
+			}
 			return subagent.RunResult{}, err
 		}
 		messages = prepared
 		estimate := estimateRequestTokens(messages, tools)
 		if usedTokens+estimate > maxTokens {
-			return goalResult(lastText, subagent.GoalUndetermined,
-				fmt.Sprintf("token 预算耗尽（估算 %d > 上限 %d）", usedTokens+estimate, maxTokens)), nil
+			return annotateDegradations(goalResult(lastText, subagent.GoalUndetermined,
+				fmt.Sprintf("token 预算耗尽（估算 %d > 上限 %d）", usedTokens+estimate, maxTokens)), prog), nil
 		}
 		usedTokens += estimate
 
-		msg, err := s.client.Complete(ctx, messages, tools)
+		msg, err := s.completeSubagent(ctx, messages, tools)
 		if err != nil {
-			return subagent.RunResult{}, err
+			if ctx.Err() != nil {
+				return subagent.RunResult{}, ctx.Err()
+			}
+			return goalPartialResult(prog, subagentFailureText(err)), nil
 		}
+		prog.iterations++
 		if text := strings.TrimSpace(msg.TextContent()); text != "" {
 			lastText = text
+			prog.lastText = text
 		}
 		messages = append(messages, *redactAssistantToolCalls(msg))
 		for _, tc := range msg.ToolCalls {
 			totalCalls++
 			if totalCalls > maxIter*8 {
-				return subagent.RunResult{}, fmt.Errorf("子代理工具调用数超过预算(%d)", maxIter*8)
+				return goalPartialResult(prog, fmt.Sprintf("工具调用数超过预算(%d)，任务未收尾", maxIter*8)), nil
 			}
 			// 记录它自己写出的脚本：验收时引用这些文件一律判自评。
 			noteSelfWritten(selfWritten, tc)
 			result := s.subagentToolCall(ctx, tc)
+			prog.noteTool(tc.Function.Name, result)
 			messages = append(messages, Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
-				Content:    truncateRunes(redactForMessages(result), s.cfg.AI.ToolResultMax),
+				Content:    truncateSubagentToolResult(redactForMessages(result), s.cfg.AI.ToolResultMax),
 			})
 		}
 
 		// 每轮结束都由程序判定；模型的文字不参与。
 		verdict, detail = s.judgeGoal(ctx, goal, selfWritten)
 		if verdict == subagent.GoalSatisfied {
-			return goalResult(lastText, verdict, detail), nil
+			return annotateDegradations(goalResult(lastText, verdict, detail), prog), nil
 		}
 		if i == maxIter-1 {
 			break
@@ -339,8 +367,8 @@ func (s *Service) runSubagentGoal(ctx context.Context, req subagent.RunRequest, 
 		messages = append(messages, NewTextMessage("system",
 			fmt.Sprintf("第 %d 轮验收未通过。程序判定: %s\n请根据检查输出继续推进；不要声称已完成，也不要重复同一步骤。", i+1, detail)))
 	}
-	return goalResult(lastText, verdict,
-		fmt.Sprintf("%s；已用尽 %d 轮", detail, maxIter)), nil
+	return annotateDegradations(goalResult(lastText, verdict,
+		fmt.Sprintf("%s；已用尽 %d 轮", detail, maxIter)), prog), nil
 }
 
 // judgeGoal 是 goal 的唯一完成判定入口。验收命令复用 run_command 的执行路径，
@@ -425,19 +453,114 @@ func (s *Service) subagentCompactThreshold(compact int) int {
 
 // prepareSubagentContext 在超出阈值时压缩中间步骤。压缩复用 s.summarize
 // （handleCompact/Compact 的同一实现），不复制另一份摘要提示词。
-func (s *Service) prepareSubagentContext(ctx context.Context, messages []Message, threshold int) ([]Message, error) {
+// errSubagentContextOverflow 表示“截断工具结果 + 压缩历史”都做完后仍然超预算。
+// 只有这一种上下文错误允许终止任务，其它情况一律降级继续。
+var errSubagentContextOverflow = errors.New("子代理上下文超限")
+
+// prepareSubagentContext 按“先压缩到阈值、再截断工具结果、再压缩、仍超限才
+// 终止”的顺序降级。每一步都返回可读的留痕，最终写进结果与日志。
+func (s *Service) prepareSubagentContext(ctx context.Context, messages []Message, threshold int) ([]Message, []string, error) {
 	budget := s.inputBudget(ctx)
+	var notes []string
 	if threshold > 0 && estimateMessageListTokens(messages) > threshold {
 		compacted, err := s.compactSubagentMessages(ctx, messages)
 		if err != nil {
-			return nil, err
+			// 压缩本身也可能撞上 429：不能因为压缩失败就把任务作废。
+			log.Printf("[subagent] context_compact_failed err=%v", err)
+			notes = append(notes, "历史压缩失败（"+truncateRunes(err.Error(), 120)+"），改为截断工具结果")
+		} else if len(compacted) < len(messages) {
+			notes = append(notes, fmt.Sprintf("已压缩历史（%d 条 → %d 条）", len(messages), len(compacted)))
+			log.Printf("[subagent] context_compact before=%d after=%d tokens=%d threshold=%d",
+				len(messages), len(compacted), estimateMessageListTokens(compacted), threshold)
+			messages = compacted
 		}
+	}
+	est := estimateMessageListTokens(messages)
+	if est <= budget {
+		return messages, notes, nil
+	}
+
+	// ① 截断工具结果（单条结果过大不再直接终止）。
+	truncated, truncNotes := truncateSubagentToolMessages(messages, budget)
+	if len(truncNotes) > 0 {
+		messages = truncated
+		notes = append(notes, truncNotes...)
+		est = estimateMessageListTokens(messages)
+		log.Printf("[subagent] context_truncate tokens=%d budget=%d notes=%s", est, budget, strings.Join(truncNotes, "; "))
+		if est <= budget {
+			return messages, notes, nil
+		}
+	}
+
+	// ② 再压缩一次历史（即使阈值没到，也要为预算让路）。
+	if compacted, err := s.compactSubagentMessages(ctx, messages); err != nil {
+		log.Printf("[subagent] context_compact_failed_after_truncate err=%v", err)
+		notes = append(notes, "超限后压缩历史失败（"+truncateRunes(err.Error(), 120)+"）")
+	} else if len(compacted) < len(messages) {
+		notes = append(notes, fmt.Sprintf("超限后再次压缩历史（%d 条 → %d 条）", len(messages), len(compacted)))
+		log.Printf("[subagent] context_compact_after_truncate before=%d after=%d tokens=%d budget=%d",
+			len(messages), len(compacted), estimateMessageListTokens(compacted), budget)
 		messages = compacted
+		est = estimateMessageListTokens(messages)
+		if est <= budget {
+			return messages, notes, nil
+		}
 	}
-	if est := estimateMessageListTokens(messages); est > budget {
-		return nil, fmt.Errorf("子代理上下文超限(%d tokens)，请缩小任务或降低工作目录扫描范围", est)
+
+	// ③ 仍超限：这是唯一允许因上下文终止的路径。
+	log.Printf("[subagent] context_overflow tokens=%d budget=%d", est, budget)
+	return messages, notes, fmt.Errorf("%w（%d tokens > 上限 %d；已截断工具结果并压缩历史）", errSubagentContextOverflow, est, budget)
+}
+
+// truncateSubagentToolMessages 只截断 tool 消息，并保留“原长度”标注。
+// 单条上限取预算的 1/8（夹在 128~2000 之间），避免一条输出挤掉全部历史。
+func truncateSubagentToolMessages(messages []Message, budget int) ([]Message, []string) {
+	if budget <= 0 {
+		return messages, nil
 	}
-	return messages, nil
+	capRunes := budget / 8
+	if capRunes < 128 {
+		capRunes = 128
+	}
+	if capRunes > 2000 {
+		capRunes = 2000
+	}
+	out := append([]Message(nil), messages...)
+	count := 0
+	maxOrig := 0
+	for i := range out {
+		if out[i].Role != "tool" {
+			continue
+		}
+		text := out[i].TextContent()
+		size := len([]rune(text))
+		if size <= capRunes {
+			continue
+		}
+		if size > maxOrig {
+			maxOrig = size
+		}
+		out[i].Content = truncateSubagentToolResult(text, capRunes)
+		count++
+	}
+	if count == 0 {
+		return messages, nil
+	}
+	note := fmt.Sprintf("已截断 %d 条工具结果（最长原长度 %d 字符，每条保留前 %d 字符）", count, maxOrig, capRunes)
+	return out, []string{note}
+}
+
+// truncateSubagentToolResult 是子代理专用的结果截断：保留原长度，
+// 让模型与报告都能看出这里发生过降级。
+func truncateSubagentToolResult(text string, max int) string {
+	if max <= 0 {
+		return text
+	}
+	r := []rune(text)
+	if len(r) <= max {
+		return text
+	}
+	return string(r[:max]) + fmt.Sprintf("\n...(已截断, 原长度 %d 字符, 保留前 %d)", len(r), max)
 }
 
 func (s *Service) compactSubagentMessages(ctx context.Context, messages []Message) ([]Message, error) {
@@ -477,6 +600,129 @@ func (s *Service) compactSubagentMessages(ctx context.Context, messages []Messag
 	}
 	out = append(out, messages[start:]...)
 	return out, nil
+}
+
+// subagentProgress 是“部分完成”结论的事实来源：已跑到哪一轮、调过哪些
+// 工具、工具结果是什么（已脱敏截断）、上下文做过哪些降级。
+type subagentProgress struct {
+	iterations   int
+	toolCalls    int
+	toolFailures int
+	lastText     string
+	lastTool     string
+	recent       []string // 最近 3 条工具结果摘要
+	degradations []string // 截断/压缩留痕
+}
+
+func (p *subagentProgress) addNotes(notes []string) {
+	for _, note := range notes {
+		note = strings.TrimSpace(note)
+		if note == "" {
+			continue
+		}
+		p.degradations = append(p.degradations, note)
+		// 每次降级都留日志，不依赖最终是否 partial。
+		log.Printf("[subagent] context_degrade %s", note)
+	}
+}
+
+func (p *subagentProgress) noteTool(name, result string) {
+	p.toolCalls++
+	p.lastTool = humanToolLabel(name)
+	if toolResultDenied(result) || strings.HasPrefix(result, toolFailurePrefix) {
+		p.toolFailures++
+	}
+	snippet := oneLine(redactForStore(result))
+	if snippet != "" {
+		snippet = truncateRunes(snippet, 120)
+		p.recent = append(p.recent, humanToolLabel(name)+": "+snippet)
+		if len(p.recent) > 3 {
+			p.recent = p.recent[len(p.recent)-3:]
+		}
+	}
+}
+
+func (p *subagentProgress) describe() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "已完成 %d 轮、%d 次工具调用", p.iterations, p.toolCalls)
+	if p.lastTool != "" {
+		b.WriteString("（最近一步：" + p.lastTool + "）")
+	}
+	if p.toolCalls > 0 && p.toolFailures == p.toolCalls {
+		b.WriteString("；工具调用全部失败")
+	} else if p.toolFailures > 0 {
+		fmt.Fprintf(&b, "；其中 %d 次失败/被拒", p.toolFailures)
+	}
+	if len(p.recent) > 0 {
+		b.WriteString("\n已有工具结果：\n- " + strings.Join(p.recent, "\n- "))
+	}
+	if len(p.degradations) > 0 {
+		b.WriteString("\n上下文处理：" + strings.Join(p.degradations, "；"))
+	}
+	return b.String()
+}
+
+func (p *subagentProgress) degradationLine() string {
+	if len(p.degradations) == 0 {
+		return ""
+	}
+	return "【上下文处理】" + strings.Join(p.degradations, "；")
+}
+
+// partialSubagentResult 保住已有轮次与产出，明确写清停在哪一步、已有什么、
+// 缺什么。完全没有进展时用 undetermined，而不是把“没开始”说成“做了一部分”。
+func partialSubagentResult(prog *subagentProgress, reason string) subagent.RunResult {
+	reason = strings.TrimSpace(reason)
+	desc := prog.describe()
+	label := "部分完成"
+	outcome := subagent.StatusPartial
+	if prog.iterations == 0 && prog.toolCalls == 0 {
+		label = "无法判定"
+		outcome = subagent.StatusUndetermined
+	}
+	summary := label + "：" + truncateRunes(reason, 240)
+	var b strings.Builder
+	b.WriteString("【" + label + "】\n")
+	b.WriteString("停在哪一步：" + reason + "\n")
+	b.WriteString(desc + "\n")
+	b.WriteString("缺：任务未收尾（" + truncateRunes(reason, 160) + "）；以上进展已保留，可据此续做。")
+	if text := strings.TrimSpace(prog.lastText); text != "" {
+		b.WriteString("\n\n最后一段模型输出：\n" + text)
+	}
+	return subagent.RunResult{
+		Summary: summary,
+		Output:  strings.TrimSpace(b.String()),
+		Outcome: outcome,
+	}
+}
+
+// goalPartialResult 在 goal 模式保留已完成的检查/工具进展；判定仍是
+// undetermined（程序没有跑完验收，不能声称达成）。
+func goalPartialResult(prog *subagentProgress, reason string) subagent.RunResult {
+	res := partialSubagentResult(prog, reason)
+	res.Verdict = subagent.GoalUndetermined
+	res.VerdictDetail = "部分完成，验收未完成：" + truncateRunes(reason, 240)
+	return res
+}
+
+func successSubagentResult(prog *subagentProgress, text string) subagent.RunResult {
+	res := subagentResult(text)
+	res.Outcome = subagent.StatusSucceeded
+	return annotateDegradations(res, prog)
+}
+
+// annotateDegradations 让“成功但做过截断/压缩”的结果也留下证据。
+func annotateDegradations(res subagent.RunResult, prog *subagentProgress) subagent.RunResult {
+	line := prog.degradationLine()
+	if line == "" {
+		return res
+	}
+	if strings.TrimSpace(res.Output) == "" {
+		res.Output = line
+	} else {
+		res.Output = line + "\n\n" + res.Output
+	}
+	return res
 }
 
 func subagentResult(text string) subagent.RunResult {
@@ -1122,6 +1368,10 @@ func (s *Service) cancelSubagentCallback(ctx context.Context, args map[string]in
 func formatSubagentTask(t subagent.Task, maxOutput int) string {
 	label := "完成"
 	switch t.Status {
+	case subagent.StatusPartial:
+		label = "部分完成"
+	case subagent.StatusUndetermined:
+		label = "无法判定"
 	case subagent.StatusFailed:
 		label = "失败"
 	case subagent.StatusTimeout:
@@ -1156,7 +1406,7 @@ func formatSubagentTask(t subagent.Task, maxOutput int) string {
 	if t.Error != "" {
 		b.WriteString("\n错误: " + truncateRunes(t.Error, 600))
 	}
-	if t.Output != "" && t.Status == subagent.StatusSucceeded {
+	if t.Output != "" && (t.Status == subagent.StatusSucceeded || t.Status == subagent.StatusPartial || t.Status == subagent.StatusUndetermined) {
 		b.WriteString("\n输出:\n" + truncateRunes(t.Output, maxOutput))
 	}
 	if len(t.Files) > 0 {

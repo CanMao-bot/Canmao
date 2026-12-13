@@ -122,7 +122,13 @@ func (d subagentDelivery) saveFallback(ctx context.Context, t subagent.Task) (st
 	}
 	scope := autonote.Scope{Kind: t.Scope.Kind, GroupID: t.Scope.GroupID, UserID: t.Scope.UserID}
 	title := "后台子代理任务结果 " + t.ID
-	if t.Status != subagent.StatusSucceeded {
+	switch t.Status {
+	case subagent.StatusSucceeded:
+	case subagent.StatusPartial:
+		title = "后台子代理任务部分完成 " + t.ID
+	case subagent.StatusUndetermined:
+		title = "后台子代理任务无法判定 " + t.ID
+	default:
 		title = "后台子代理任务未成功 " + t.ID
 	}
 	return d.svc.notes.RecordNotice(ctx, scope, title, formatSubagentDelivery(t, 6000))
@@ -140,7 +146,7 @@ func subagentDeliverySummary(t subagent.Task) string {
 		}
 	}
 	switch {
-	case t.Status == subagent.StatusSucceeded && t.Summary != "":
+	case (t.Status == subagent.StatusSucceeded || t.Status == subagent.StatusPartial || t.Status == subagent.StatusUndetermined) && t.Summary != "":
 		b.WriteString("\n结论: " + truncateRunes(t.Summary, 500))
 	case t.Error != "":
 		b.WriteString("\n原因: " + truncateRunes(t.Error, 500))
@@ -154,6 +160,12 @@ func subagentDeliverySummary(t subagent.Task) string {
 // subagentTaskLabel 把“执行完成但目标未达成”与真正成功区分开，
 // 避免推送标题让人以为 goal 已经通过。
 func subagentTaskLabel(t subagent.Task) string {
+	switch t.Status {
+	case subagent.StatusPartial:
+		return "部分完成"
+	case subagent.StatusUndetermined:
+		return "无法判定"
+	}
 	if t.Status == subagent.StatusSucceeded {
 		switch t.Verdict {
 		case subagent.GoalFailed:
@@ -167,6 +179,10 @@ func subagentTaskLabel(t subagent.Task) string {
 
 func subagentStatusLabel(status subagent.Status) string {
 	switch status {
+	case subagent.StatusPartial:
+		return "部分完成"
+	case subagent.StatusUndetermined:
+		return "无法判定"
 	case subagent.StatusFailed:
 		return "失败"
 	case subagent.StatusTimeout:
@@ -189,7 +205,7 @@ func formatSubagentDelivery(t subagent.Task, maxOutput int) string {
 			b.WriteString(" — " + truncateRunes(t.VerdictDetail, 500))
 		}
 	}
-	if t.Status == subagent.StatusSucceeded {
+	if t.Status == subagent.StatusSucceeded || t.Status == subagent.StatusPartial || t.Status == subagent.StatusUndetermined {
 		if t.Summary != "" {
 			b.WriteString("\n结论: " + truncateRunes(t.Summary, 500))
 		}

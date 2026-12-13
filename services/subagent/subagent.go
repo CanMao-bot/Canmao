@@ -39,15 +39,21 @@ const (
 	StatusQueued    Status = "queued"
 	StatusRunning   Status = "running"
 	StatusSucceeded Status = "succeeded"
-	StatusFailed    Status = "failed"
-	StatusCanceled  Status = "canceled"
-	StatusTimeout   Status = "timeout"
+	// StatusPartial 表示任务在预算/连续失败前保住了已有进展：结论必须写清
+	// 已完成什么、缺什么。它不是“失败”，也不能被当成完成。
+	StatusPartial Status = "partial"
+	// StatusUndetermined 表示任务提前结束且没有任何可确认的进展（例如第一次
+	// 模型调用就连续失败）。用于和“做了一部分”区分开。
+	StatusUndetermined Status = "undetermined"
+	StatusFailed       Status = "failed"
+	StatusCanceled     Status = "canceled"
+	StatusTimeout      Status = "timeout"
 )
 
 // Terminal 表示任务是否已经结束。
 func (s Status) Terminal() bool {
 	switch s {
-	case StatusSucceeded, StatusFailed, StatusCanceled, StatusTimeout:
+	case StatusSucceeded, StatusPartial, StatusUndetermined, StatusFailed, StatusCanceled, StatusTimeout:
 		return true
 	}
 	return false
@@ -375,6 +381,10 @@ type RunResult struct {
 	Summary string   // 一句话结论，用于推送标题/摘要
 	Output  string   // 完整输出，推送失败时写入记忆层
 	Files   []string // 产出文件路径（可选）
+
+	// Outcome 为空表示 succeeded（兼容旧 Runner）。partial/undetermined
+	// 用来保留“做到哪一步”而不是只报一句失败；其余值由 Manager 归一。
+	Outcome Status
 
 	// goal 任务的程序侧判定。非 goal 任务保持空值。
 	Verdict       GoalVerdict

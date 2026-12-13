@@ -189,6 +189,12 @@ func (s *Service) TaskCompleted(t subagent.Task) {
 	switch t.Status {
 	case subagent.StatusSucceeded:
 		event = "finished"
+	case subagent.StatusPartial:
+		// 部分完成保留已有进展；事件名必须与真正成功区分，父轮次才知道
+		// 还有收尾工作没做完。
+		event = "partial"
+	case subagent.StatusUndetermined:
+		event = "undetermined"
 	case subagent.StatusFailed, subagent.StatusTimeout:
 		event = "failed"
 	case subagent.StatusCanceled:

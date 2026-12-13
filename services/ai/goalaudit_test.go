@@ -58,7 +58,7 @@ func TestSelfWrittenVerifyScriptIsNotAccepted(t *testing.T) {
 	}
 	tools := s.toolsSnapshot()
 
-	res, err := s.runSubagentGoal(ctx, req, messages, tools)
+	res, err := s.runSubagentGoal(ctx, req, messages, tools, &subagentProgress{})
 	if err != nil {
 		t.Fatal(err)
 	}
