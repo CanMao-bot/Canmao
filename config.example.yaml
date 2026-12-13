@@ -82,6 +82,11 @@ ai:
   compact_token: 0        # 可降低自动压缩阈值；上限受实际请求预算约束，0=自动
   max_iterations: 200     # Agent 工具调用最大轮数
   tool_result_max: 3000   # 工具结果最大字符数(超出截断)
+  tool_timeout: 120       # 单个工具调用的硬超时(秒)
+  tool_background_seconds: 20  # run_command 超过该秒数自动转后台并立刻返回 task_id；负数=关闭
+  tool_background_max: 4       # 同时运行的后台工具上限；槽位满时该次调用继续同步等待
+  subagent_retry_attempts: 2   # 子代理单次模型调用失败后的重试次数(429/5xx/网络/空正文)
+  subagent_retry_base_ms: 800  # 重试退避基数(毫秒)；429 用更长固定倍数，5xx 指数退避
   report_file_threshold: 500  # 最终回复超过该字符数(或20行)写成工作区 reports/*.md 附件; 0=默认500
   report_file_ext: md     # 报告扩展名 md|txt, 默认 md(历史偏好曾是 txt, B9 起改回 md)
   usage_max_rows: 0       # 用量默认不清理；正数按时间保留最新 N 次调用，含失败样本

@@ -208,23 +208,23 @@ type DataConfig struct {
 }
 
 type AIConfig struct {
-	BaseURL             string           `yaml:"base_url"`
-	APIKey              string           `yaml:"api_key"`
-	Model               string           `yaml:"model"`
-	ReasoningEffort     string           `yaml:"reasoning_effort"` // 按提供商协议传递；空值不发送
-	ThinkingEnabled     *bool            `yaml:"thinking_enabled"` // nil省略；兼容thinking.type=enabled/disabled
-	CommandReview       string           `yaml:"command_review"`   // manual=人工审批 / ai=独立模型审核命令
-	ImageMode           string           `yaml:"image_mode"`       // native=原图交给当前模型 / caption=独立模型转述
-	SystemPrompt        string           `yaml:"system_prompt"`
-	MaxTokens           int              `yaml:"max_tokens"`
-	Temperature         float64          `yaml:"temperature"`
-	Timeout             int              `yaml:"timeout"`
-	DefaultOn           bool             `yaml:"default_on"`
-	MaxHistory          int              `yaml:"max_history"`
-	CompactToken        int              `yaml:"compact_token"`
-	SessionMode         string           `yaml:"session_mode"`          // group: merged=全群合并 / separate=按用户独立
-	MentionOnly         bool             `yaml:"mention_only"`          // 群内仅 @bot 时响应
-	ReplyProbability    *float64         `yaml:"reply_probability"`     // 群消息概率触发 AI(0~1, 0=禁用), nil=默认全触发
+	BaseURL          string   `yaml:"base_url"`
+	APIKey           string   `yaml:"api_key"`
+	Model            string   `yaml:"model"`
+	ReasoningEffort  string   `yaml:"reasoning_effort"` // 按提供商协议传递；空值不发送
+	ThinkingEnabled  *bool    `yaml:"thinking_enabled"` // nil省略；兼容thinking.type=enabled/disabled
+	CommandReview    string   `yaml:"command_review"`   // manual=人工审批 / ai=独立模型审核命令
+	ImageMode        string   `yaml:"image_mode"`       // native=原图交给当前模型 / caption=独立模型转述
+	SystemPrompt     string   `yaml:"system_prompt"`
+	MaxTokens        int      `yaml:"max_tokens"`
+	Temperature      float64  `yaml:"temperature"`
+	Timeout          int      `yaml:"timeout"`
+	DefaultOn        bool     `yaml:"default_on"`
+	MaxHistory       int      `yaml:"max_history"`
+	CompactToken     int      `yaml:"compact_token"`
+	SessionMode      string   `yaml:"session_mode"`      // group: merged=全群合并 / separate=按用户独立
+	MentionOnly      bool     `yaml:"mention_only"`      // 群内仅 @bot 时响应
+	ReplyProbability *float64 `yaml:"reply_probability"` // 群消息概率触发 AI(0~1, 0=禁用), nil=默认全触发
 	// Deprecated: B21 起不再参与上下文窗口解析。旧配置里的 context_window 曾把
 	// 所有未收录模型伪装成同一个值(默认 64000)，现已由 default_context_window
 	// 取代；仅保留字段以兼容旧文件，不再读取。
@@ -250,6 +250,19 @@ type AIConfig struct {
 	// ToolTimeout 是单个工具调用的默认硬超时（秒）。B22 之前 run_command 只有
 	// 执行器兜底的 2 分钟，真机出现过 elapsed_ms=67914 的挂起记录。0=默认 120。
 	ToolTimeout int `yaml:"tool_timeout"`
+	// ToolBackgroundSeconds 是“长工具自动转后台”的阈值（秒）。B24 起
+	// run_command 超过该值立刻返回句柄，结果稍后回投会话。0=默认 20，
+	// 负数=关闭自动后台化（短命令永远是同步返回，不受此项影响）。
+	ToolBackgroundSeconds int `yaml:"tool_background_seconds"`
+	// ToolBackgroundMax 是同时运行的后台工具上限。槽位满时该次调用继续
+	// 同步等待，不排队、不无界增长。0=默认 4。
+	ToolBackgroundMax int `yaml:"tool_background_max"`
+	// SubagentRetryAttempts 是子代理单次模型调用失败后的重试次数（不含首次）。
+	// 429 / 5xx / 网络 / 空正文走这一层；取消与超时（任务级）不重试。0=默认 2。
+	SubagentRetryAttempts int `yaml:"subagent_retry_attempts"`
+	// SubagentRetryBaseMS 是重试退避基数（毫秒）。429 用更长的固定倍数，
+	// 5xx/网络/空正文用指数退避。0=默认 800。
+	SubagentRetryBaseMS int `yaml:"subagent_retry_base_ms"`
 	// SubagentDedupTTL 是"同一 scope 同一 task/goal"的重复派发去重窗口（秒）。
 	// 窗口内重复 spawn 直接返回已有 task_id。0=默认 600。
 	SubagentDedupTTL int `yaml:"subagent_dedup_ttl"`
@@ -472,6 +485,19 @@ func (c *Config) applyDefaults() {
 	}
 	if c.AI.ToolTimeout <= 0 {
 		c.AI.ToolTimeout = 120
+	}
+	if c.AI.ToolBackgroundMax <= 0 {
+		c.AI.ToolBackgroundMax = 4
+	}
+	// 0 表示默认 20 秒；负数保留原值表示关闭。applyDefaults 不把负数改成默认。
+	if c.AI.ToolBackgroundSeconds == 0 {
+		c.AI.ToolBackgroundSeconds = 20
+	}
+	if c.AI.SubagentRetryAttempts <= 0 {
+		c.AI.SubagentRetryAttempts = 2
+	}
+	if c.AI.SubagentRetryBaseMS <= 0 {
+		c.AI.SubagentRetryBaseMS = 800
 	}
 	if c.AI.SubagentDedupTTL <= 0 {
 		c.AI.SubagentDedupTTL = 600

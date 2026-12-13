@@ -358,14 +358,73 @@ func (s *Service) executeTool(ctx context.Context, tc ToolCall) (result string) 
 		timeout = 2 * time.Minute
 	}
 	toolCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	// 转后台后所有权交给后台任务，不能在 executeTool 返回时取消它。
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			cancel()
+		}
+	}()
 	started := time.Now()
 	var toolErr error
 	defer func() {
 		reason := toolFailureReason(toolErr)
 		log.Print(toolTimingLine(t.Function.Name, time.Since(started).Milliseconds(), status, reason))
 	}()
-	result, err = t.Callback(toolCtx, args)
+
+	if s.canAutoBackground(ctx, t.Function.Name) {
+		// 长工具先跑在独立 goroutine 里，最多等阈值；到点立刻把句柄交回
+		// 模型循环，而不是让整轮对话被一条 60 秒命令卡住。
+		threshold := time.Duration(s.autoBackgroundSeconds()) * time.Second
+		done := make(chan toolExecOutcome, 1)
+		go func() {
+			out := toolExecOutcome{}
+			defer func() {
+				if r := recover(); r != nil {
+					out = toolExecOutcome{err: fmt.Errorf("工具执行异常，已隔离: %v", r)}
+				}
+				done <- out
+			}()
+			out.result, out.err = t.Callback(toolCtx, args)
+		}()
+		timer := time.NewTimer(threshold)
+		select {
+		case out := <-done:
+			timer.Stop()
+			result, err = out.result, out.err
+		case <-timer.C:
+			manager := s.backgroundTools()
+			if !manager.tryAdmit() {
+				// 上限是硬约束：槽位满时宁可继续同步等，也不无界起后台任务。
+				log.Printf("[ai] tool_background capacity=full name=%s, waiting synchronously", t.Function.Name)
+				out := <-done
+				result, err = out.result, out.err
+				break
+			}
+			handedOff = true
+			status = "background"
+			task := manager.register(s.backgroundTaskSpec(ctx, t.Function.Name, args, step))
+			handle := formatBackgroundHandle(task, threshold)
+			if step != nil && s.session != nil {
+				if updateErr := s.session.UpdateStep(step.ID, "background", handle); updateErr != nil {
+					log.Printf("[ai] tool_background_step_failed id=%s err=%v", task.id, updateErr)
+				}
+			}
+			// defer 不能再覆盖刚写下的 background 状态。
+			step = nil
+			go func() {
+				out := <-done
+				manager.complete(s, task, out, cancel)
+			}()
+			return handle
+		case <-ctx.Done():
+			timer.Stop()
+			cancel()
+			return "请求已取消: " + ctx.Err().Error()
+		}
+	} else {
+		result, err = t.Callback(toolCtx, args)
+	}
 	toolErr = err
 	if err != nil {
 		if result != "" {

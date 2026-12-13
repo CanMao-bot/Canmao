@@ -15,9 +15,15 @@ import (
 // chatter: a hook must never turn into an extra stream of group messages.
 type hookTurnKey struct{}
 
-// SetHookService wires the durable hook outbox to subagent completion.
+// SetHookService wires the durable hook outbox to subagent completion and
+// background tool completion. The AI service keeps its own reference too:
+// auto-backgrounded tools need the same durable outbox to resume a turn.
 func (s *Service) SetHookService(h *hooks.Service) {
-	if s == nil || s.subagents == nil {
+	if s == nil {
+		return
+	}
+	s.hookSvc = h
+	if s.subagents == nil {
 		return
 	}
 	s.subagents.SetCompletionSink(h)

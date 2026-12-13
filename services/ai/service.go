@@ -16,6 +16,7 @@ import (
 
 	"gobot/core"
 	"gobot/services/autonote"
+	"gobot/services/hooks"
 	"gobot/services/memory"
 	"gobot/services/subagent"
 	"gobot/store/allow"
@@ -45,21 +46,24 @@ type Service struct {
 	// secretPermits 是主人发放的一次性敏感文件读取许可（B22 ①）。它不能变成
 	// 永久授权：grant 只在命令入口调用，consume 命中即删除。
 	secretPermits *secretPermits
-	asker             *Asker
-	models            *ModelRegistry
-	memory            *memory.Manager
-	notes             *autonote.Service
-	subagents         *subagent.Manager
-	interjections     *interjectionScheduler
-	moodMgr           *MoodManager
-	personaMgr        *PersonaManager
-	prompts           *PromptStore
-	sched             *sched.Store
-	fileSaver         func(context.Context, string, []byte) (string, error)
-	workspaces        *workspace.Store
-	groupMu           sync.Mutex
-	groupNames        map[string]cachedGroupName // 群名缓存
-	groupMetas        map[string]cachedGroupMeta // 群 meta(身份/头衔/管理名单)缓存
+	asker         *Asker
+	models        *ModelRegistry
+	memory        *memory.Manager
+	notes         *autonote.Service
+	subagents     *subagent.Manager
+	hookSvc       *hooks.Service
+	toolBG        *toolBackgroundManager
+	toolBGOnce    sync.Once
+	interjections *interjectionScheduler
+	moodMgr       *MoodManager
+	personaMgr    *PersonaManager
+	prompts       *PromptStore
+	sched         *sched.Store
+	fileSaver     func(context.Context, string, []byte) (string, error)
+	workspaces    *workspace.Store
+	groupMu       sync.Mutex
+	groupNames    map[string]cachedGroupName // 群名缓存
+	groupMetas    map[string]cachedGroupMeta // 群 meta(身份/头衔/管理名单)缓存
 	// 最近群消息环形缓冲(供主动发言取上下文, 与 session 解耦:
 	// session 只存触发回复的对话, 不足以代表"最近话题")
 	recentMu      sync.Mutex
@@ -129,6 +133,7 @@ func New(cfg *core.Config, p *perm.Store, s *session.Store, allowStore *allow.St
 	svc.subagents.SetRunner(subagentRunner{svc: svc})
 	svc.subagents.SetDeliverer(subagentDelivery{svc: svc})
 	svc.registerBuiltinTools()
+	svc.registerBackgroundTool()
 	// 启动时检查 ai.system_prompt 是否符合收窄后的语义(规则行会被忽略并 WARN)。
 	svc.promptOverride()
 	return svc
