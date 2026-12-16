@@ -168,6 +168,8 @@ func (t *task) snapshot() Task {
 		Compact:       t.spec.Compact,
 		Verdict:       t.result.Verdict,
 		VerdictDetail: t.result.VerdictDetail,
+		ErrorKind:     t.result.ErrorKind,
+		Progress:      t.result.Progress,
 		Hook:          copyHook(t.spec.Hook),
 		UsageCategory: t.spec.UsageCategory,
 	}
@@ -581,6 +583,38 @@ func (m *Manager) EnableDelivery(id string) (Task, bool) {
 	return snap, finished
 }
 
+// EnableDeliveryWithHook 是 EnableDelivery 的 B24c 版本：前台等待超时、转为
+// 后台的**同一步**补绑完成钩子，让终态（含失败/超时）去唤醒父会话跑一轮。
+//
+// 只在转后台这一刻绑是有意的：
+//   - 前台窗口内完成的任务不绑钩子——主 agent 本来就在跑，再触发一轮就是一次
+//     任务花两份钱，还可能自问自答；
+//   - 转后台之后完成的任务必须绑——否则结果只有一条推送，模型不被唤醒。
+//
+// 若任务在转换瞬间已经终态，则不绑钩子、返回 finished=true，由调用方把结果
+// 直接交给模型：同样只产生一次对外输出。h 为空时与 EnableDelivery 完全一致。
+func (m *Manager) EnableDeliveryWithHook(id string, h *HookTarget) (Task, bool) {
+	if h == nil || !h.Valid() {
+		return m.EnableDelivery(id)
+	}
+	m.mu.Lock()
+	t := m.tasks[id]
+	if t == nil {
+		m.mu.Unlock()
+		return Task{}, false
+	}
+	if t.status.Terminal() {
+		snap := t.snapshot()
+		m.mu.Unlock()
+		return snap, true
+	}
+	t.spec.Hook = copyHook(h)
+	t.notify = true
+	snap := t.snapshot()
+	m.mu.Unlock()
+	return snap, false
+}
+
 // Cancel 取消任务。运行中的任务会真正 cancel 底层 context，并等待其退出
 // （最多 StopTimeout）。重复取消安全。
 func (m *Manager) Cancel(ctx context.Context, id string) (Task, error) {
@@ -792,7 +826,11 @@ func (m *Manager) runTask(t *task) {
 	sink := m.completer
 	m.mu.Unlock()
 
-	if notify && status != StatusCanceled {
+	// 绑了钩子就不再单独回投：钩子那一轮本身就是对外输出，两条都发等于同一个
+	// 终态说两遍（还可能一次结论、一次“接着处理”自问自答）。只有回投器真的
+	// 接上了(sink != nil)才让位，否则宁可走回投也别把结果弄丢。
+	hooked := snap.Hook != nil && sink != nil
+	if notify && status != StatusCanceled && !hooked {
 		m.deliver(t)
 	}
 	// 钩子只记录终态事件；真正的模型轮次由 hooks 服务合并后执行。

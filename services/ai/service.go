@@ -73,6 +73,11 @@ type Service struct {
 	qqCleanupAt   time.Time
 	now           func() time.Time // 测试注入固定时刻；nil 使用 time.Now
 
+	// foregroundWait 覆盖 spawn_subagent(background=false) 的前台等待窗口，
+	// 0 表示用默认 90 秒。存在的理由只有一个：让"超时转后台"这条路径可测，
+	// 不用在测试里真等 90 秒。
+	foregroundWait time.Duration
+
 	// ai.system_prompt 收窄结果: 只在首次使用时计算一次并 WARN。
 	promptOnce sync.Once
 	promptBase string

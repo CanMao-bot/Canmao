@@ -10,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"gobot/services/hooks"
 )
 
 // subagentModelFailure 把“这一次模型调用为什么失败”分类带到结论里。
@@ -184,6 +186,26 @@ func retryBackoffCapped(base time.Duration, attempt int, max time.Duration) time
 		delay = 10 * time.Millisecond
 	}
 	return delay
+}
+
+// subagentErrorKind 把失败归到一个短类别，供钩子注入与回投展示。
+// 这里只产出类别标签，不复制错误正文：正文由上层清洗+封顶，绝不整段进注入。
+func subagentErrorKind(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, context.DeadlineExceeded):
+		return "超时（墙钟预算耗尽）"
+	case errors.Is(err, context.Canceled):
+		return "已取消（调用方中断）"
+	case errors.Is(err, hooks.ErrPermanent):
+		return "被拒绝（权限或策略）"
+	}
+	var failure *subagentModelFailure
+	if errors.As(err, &failure) {
+		return subagentFailureClassLabel(failure.Class)
+	}
+	return "执行错误"
 }
 
 func subagentFailureText(err error) string {

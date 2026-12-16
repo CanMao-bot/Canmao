@@ -146,6 +146,9 @@ type Service struct {
 	cfg       Config
 	stats     counters
 	now       func() time.Time
+	// sanitizer 是注入内容的清洗钩子（B22 凭据清洗 + B10 脱敏标签）。本包
+	// 不自己实现一份正则：清洗规则只有一处，由上层在接线时注入。
+	sanitizer func(string) string
 }
 
 // New builds a hook service. The caller wires stores and starts Run.
@@ -155,6 +158,28 @@ func New(store *hookstore.Store, runner Runner, validator Validator, cfg Config)
 
 // Name lets the service be mounted through bot.GoBackground.
 func (s *Service) Name() string { return "hooks" }
+
+// SetSanitizer 注入凭据清洗实现（B22）。注入内容会进父会话历史，和工具结果
+// 是同一条可复原边界，所以复用同一份清洗，而不是在本包里再写一套规则。
+func (s *Service) SetSanitizer(fn func(string) string) {
+	if s == nil {
+		return
+	}
+	s.sanitizer = fn
+}
+
+// clean 把待注入文本过一遍清洗。未注入清洗器时按"少说"处理：只保留首行、
+// 封顶长度，绝不把整段原文灌进父会话。
+func (s *Service) clean(text string, max int) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	if s.sanitizer != nil {
+		text = s.sanitizer(text)
+	}
+	return clamp(text, max)
+}
 
 // Run is the worker loop. It recovers once, then merges and fires on a ticker.
 func (s *Service) Run(ctx context.Context) {
@@ -201,13 +226,18 @@ func (s *Service) TaskCompleted(t subagent.Task) {
 	case subagent.StatusUndetermined:
 		event = "undetermined"
 	case subagent.StatusFailed, subagent.StatusTimeout:
+		// B24c：失败与超时必须唤醒父会话，否则"派出去就没了下文"。
 		event = "failed"
 	case subagent.StatusCanceled:
-		event = "cancelled"
+		// B24c 明确选择「不唤醒」：用户主动取消之后再跑一轮只会白烧额度。
+		// 但必须留一行日志，事后能区分"没唤醒"和"没收到事件"。
+		s.cfg.Logf("[hook] skipped task=%s event=cancelled parent=%d reason=user_cancelled",
+			t.ID, t.Hook.ParentSession)
+		return
 	default:
 		return
 	}
-	payload := hookPayload(t)
+	payload := s.hookPayload(t)
 	e := hookstore.Event{
 		ParentSession: t.Hook.ParentSession,
 		Scope:         t.Scope.Kind,
@@ -462,18 +492,72 @@ var ErrPermanent = errors.New("钩子触发被永久拒绝")
 // It is a successful terminal result, not a duplicate side effect.
 var ErrAlreadyHandled = errors.New("钩子轮次已处理")
 
-func hookPayload(t subagent.Task) string {
+// hookPayload 是注入父会话的事件正文。它只写事实：终态、错误类别、失败前
+// 已完成什么、摘要与已有产出。不写原始错误转储（B22 那条边界），也不写指令——
+// 事件的解释权属于父轮次。
+func (s *Service) hookPayload(t subagent.Task) string {
 	var b strings.Builder
-	if t.Summary != "" {
-		b.WriteString("摘要: " + t.Summary + "\n")
+	fmt.Fprintf(&b, "终态: %s（%s）\n", hookStatusLabel(t.Status), t.Status)
+	if task := oneLine(t.Task); task != "" {
+		b.WriteString("任务: " + s.clean(task, 200) + "\n")
 	}
-	if t.Error != "" {
-		b.WriteString("错误: " + t.Error + "\n")
+	kind := oneLine(t.ErrorKind)
+	switch {
+	case kind != "":
+		b.WriteString("错误类别: " + s.clean(kind, 80) + "\n")
+	case t.Status == subagent.StatusFailed || t.Status == subagent.StatusTimeout:
+		b.WriteString("错误类别: 未标注（执行器没有给出失败类别，不要据此猜原因）\n")
 	}
-	if t.Output != "" {
-		b.WriteString("输出:\n" + t.Output)
+	progress := strings.TrimSpace(t.Progress)
+	switch {
+	case progress != "":
+		b.WriteString("已完成: " + s.clean(progress, 800) + "\n")
+	case t.Status == subagent.StatusFailed || t.Status == subagent.StatusTimeout:
+		b.WriteString("已完成: 无可复用的进展（任务在产出结论前终止）\n")
 	}
-	return clamp(b.String(), 12000)
+	if summary := strings.TrimSpace(t.Summary); summary != "" {
+		b.WriteString("摘要: " + s.clean(summary, 400) + "\n")
+	}
+	if errLine := oneLine(t.Error); errLine != "" {
+		b.WriteString("错误: " + s.clean(errLine, 400) + "\n")
+	}
+	if out := strings.TrimSpace(t.Output); out != "" {
+		b.WriteString("已有产出:\n" + s.clean(out, 4000))
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// hookStatusLabel 是终态的中文标签。事件名之外再写一个人话标签，父轮次读到的
+// 是"失败/超时"，不是 failed/timeout 这种要它自己解释的枚举。
+func hookStatusLabel(st subagent.Status) string {
+	switch st {
+	case subagent.StatusSucceeded:
+		return "成功"
+	case subagent.StatusPartial:
+		return "部分完成"
+	case subagent.StatusUndetermined:
+		return "无法判定"
+	case subagent.StatusFailed:
+		return "失败"
+	case subagent.StatusTimeout:
+		return "超时"
+	case subagent.StatusCanceled:
+		return "已取消"
+	}
+	return string(st)
+}
+
+// oneLine 把多行文本压成一行：注入内容里一行一个事实，多行转储会把
+// "是什么"埋进"原始输出"里。
+func oneLine(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	if i := strings.IndexByte(text, '\n'); i >= 0 {
+		text = text[:i]
+	}
+	return strings.TrimSpace(text)
 }
 
 func clamp(s string, max int) string {

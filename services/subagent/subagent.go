@@ -389,6 +389,13 @@ type RunResult struct {
 	// goal 任务的程序侧判定。非 goal 任务保持空值。
 	Verdict       GoalVerdict
 	VerdictDetail string
+
+	// ErrorKind 是失败类别短标签（超时/模型调用失败/被拒绝…），由执行器在
+	// 失败处标注。钩子注入与回投只读这个标签，绝不解析错误文本猜原因。
+	ErrorKind string
+	// Progress 是失败前已完成的事实摘要（跑了几轮、调过什么工具、有哪些
+	// 降级）。终态失败时父会话靠它判断该重派、改方案，还是如实报告没做成。
+	Progress string
 }
 
 // Runner 执行一次子代理任务。生产实现复用 services/ai 的 agent 循环；
@@ -443,6 +450,11 @@ type Task struct {
 	Compact       int
 	Verdict       GoalVerdict
 	VerdictDetail string
+
+	// 失败摘要的两个事实来源（见 RunResult）。空值表示执行器没有标注，
+	// 展示层必须如实写“未标注”，不能猜。
+	ErrorKind string
+	Progress  string
 
 	// Hook 是完成事件的目标父会话；空表示本任务不触发钩子。
 	Hook          *HookTarget

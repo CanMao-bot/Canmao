@@ -23,6 +23,11 @@ func (s *Service) SetHookService(h *hooks.Service) {
 		return
 	}
 	s.hookSvc = h
+	if h != nil {
+		// 注入内容的清洗复用 B22 的同一份实现：钩子正文会进父会话历史，
+		// 与工具结果是同一条可复原边界。
+		h.SetSanitizer(redactSensitive)
+	}
 	if s.subagents == nil {
 		return
 	}

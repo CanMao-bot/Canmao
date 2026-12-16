@@ -118,7 +118,89 @@ func (r subagentRunner) Run(ctx context.Context, req subagent.RunRequest) (subag
 	if r.svc == nil {
 		return subagent.RunResult{}, fmt.Errorf("AI 服务未初始化")
 	}
-	return r.svc.runSubagentTask(ctx, req)
+	res, err := r.svc.runSubagentTask(ctx, req)
+	if err != nil && res.ErrorKind == "" {
+		// 失败类别在这里补齐：下面是所有失败路径的唯一收口，钩子注入与回投
+		// 只读这个标签，不再各自去猜错误文本。
+		res.ErrorKind = subagentErrorKind(err)
+	}
+	return res, err
+}
+
+// subagentHookForSpawn 决定派发时是否就绑钩子：只有后台任务绑。
+// 前台任务如果在前台窗口内完成，主 agent 本来就在跑，多跑一轮既是双份花费，
+// 也可能变成自问自答；它转后台时会补绑（见 EnableDeliveryWithHook）。
+func subagentHookForSpawn(background bool, hook *subagent.HookTarget) *subagent.HookTarget {
+	if !background {
+		return nil
+	}
+	return hook
+}
+
+// subagentForegroundWait 是 background=false 时主 agent 愿意等多久。
+func (s *Service) subagentForegroundWait() time.Duration {
+	if s != nil && s.foregroundWait > 0 {
+		return s.foregroundWait
+	}
+	return 90 * time.Second
+}
+
+// subagentHookTarget 给 spawn 出来的子代理绑完成钩子（B24c）。
+//
+// 父会话只能是"派活的那个对话"：校验与定时任务那条路一致（父会话存在、
+// 作用域与群标识匹配、只有顶层调用方能绑）。任一不满足就返回 nil，调用方
+// 退回 B13 的回投语义——宁可照旧推一条，也不把事件写进一个不确定的会话。
+func (s *Service) subagentHookTarget(ctx context.Context, depth int, scope, groupID, userID string, announce bool) *subagent.HookTarget {
+	if s == nil || s.session == nil {
+		return nil
+	}
+	// 子代理不能越代绑钩子：Spawn 会以 ErrHookScope 拒绝，这里提前不绑，
+	// 让嵌套调用保持原有行为（MaxDepth>1 时仍然可以嵌套，只是不绑钩子）。
+	if depth > 0 {
+		return nil
+	}
+	parent := s.currentSessionID(ctx, scope, groupID, userID)
+	if parent <= 0 {
+		log.Printf("[subagent] hook_skipped reason=no_parent_session scope=%s", scope)
+		return nil
+	}
+	se, err := s.session.Get(parent)
+	if err != nil || se == nil {
+		log.Printf("[subagent] hook_skipped reason=parent_unreadable parent=%d", parent)
+		return nil
+	}
+	if se.Scope != scope {
+		log.Printf("[subagent] hook_skipped reason=scope_mismatch parent=%d", parent)
+		return nil
+	}
+	if scope == "group" && se.GroupID != groupID {
+		log.Printf("[subagent] hook_skipped reason=group_mismatch parent=%d", parent)
+		return nil
+	}
+	h := &subagent.HookTarget{ParentSession: se.ID, Announce: announce}
+	if !h.Valid() {
+		return nil
+	}
+	return h
+}
+
+// currentSessionID 取"本回合所在会话行"的 id。优先用本轮 run 记下的会话
+// （最精确），其次是 usage 作用域，最后按作用域查找。只读不建：查不到就不绑
+// 钩子，绝不在派活时顺手创建一个新会话。
+func (s *Service) currentSessionID(ctx context.Context, scope, groupID, userID string) int64 {
+	if run, ok := ctx.Value(runContextKey{}).(*session.Run); ok && run != nil && run.SessionID > 0 {
+		return run.SessionID
+	}
+	if id := core.UsageSession(ctx); id > 0 {
+		return id
+	}
+	if s.session == nil || scope == "" {
+		return 0
+	}
+	if se, err := s.session.Lookup(scope, groupID, userID); err == nil && se != nil {
+		return se.ID
+	}
+	return 0
 }
 
 // runSubagentTask 是子代理的独立 agent 循环。
@@ -214,7 +296,9 @@ func (s *Service) runSubagentLoop(ctx context.Context, req subagent.RunRequest, 
 	threshold := s.subagentCompactThreshold(req.Compact)
 	for i := 0; i < maxIter; i++ {
 		if err := ctx.Err(); err != nil {
-			return subagent.RunResult{}, err
+			// 失败也要留下"做到哪里了"：钩子唤醒父会话时靠 Progress 判断
+			// 该重派、改方案，还是如实说没做成。
+			return subagent.RunResult{Progress: prog.describe()}, err
 		}
 		prepared, notes, err := s.prepareSubagentContext(ctx, messages, threshold)
 		prog.addNotes(notes)
@@ -229,7 +313,7 @@ func (s *Service) runSubagentLoop(ctx context.Context, req subagent.RunRequest, 
 		msg, err := s.completeSubagent(ctx, messages, tools)
 		if err != nil {
 			if ctx.Err() != nil {
-				return subagent.RunResult{}, ctx.Err()
+				return subagent.RunResult{Progress: prog.describe()}, ctx.Err()
 			}
 			// 单次模型调用失败不再作废任务：保留已有轮次，输出部分完成。
 			return partialSubagentResult(prog, subagentFailureText(err)), nil
@@ -263,7 +347,7 @@ func (s *Service) runSubagentLoop(ctx context.Context, req subagent.RunRequest, 
 	msg, err := s.completeSubagent(ctx, messages, nil)
 	if err != nil {
 		if ctx.Err() != nil {
-			return subagent.RunResult{}, ctx.Err()
+			return subagent.RunResult{Progress: prog.describe()}, ctx.Err()
 		}
 		return partialSubagentResult(prog, "轮数用尽后的收尾调用失败: "+subagentFailureText(err)), nil
 	}
@@ -330,7 +414,7 @@ func (s *Service) runSubagentGoal(ctx context.Context, req subagent.RunRequest, 
 		msg, err := s.completeSubagent(ctx, messages, tools)
 		if err != nil {
 			if ctx.Err() != nil {
-				return subagent.RunResult{}, ctx.Err()
+				return subagent.RunResult{Progress: prog.describe()}, ctx.Err()
 			}
 			return goalPartialResult(prog, subagentFailureText(err)), nil
 		}
@@ -1126,12 +1210,13 @@ func subagentUserPrompt(task, summary string, mode subagent.TaskMode, goal subag
 // registerSubagentTools 注册三个控制面工具。
 func (s *Service) registerSubagentTools() {
 	spawn := NewTool("spawn_subagent",
-		"把一个耗时任务（构建/测试/长分析/大量文件检索/写代码）交给独立上下文的内部子代理执行，主对话不等待。background=true 时立即返回 task_id：必须马上告诉用户“在办了”，不要等结果；完成后结果会主动推送，推送失败会写进当前会话的记忆层。子代理看不到主会话历史，只能拿到 task 与 summary。代码任务用 prompt=code，并把 task_mode 设为 normal 或 goal（goal 需要可执行的验收检查）。plan 只出计划，写文件/跑命令等副作用工具会被程序拒绝。要让子代理在真实仓库里干活，用 workdir 传该仓库的绝对路径（仅主人/管理员；空目录会被拒）。",
+		"把一个耗时任务（构建/测试/长分析/大量文件检索/写代码）交给独立上下文的内部子代理执行，主对话不等待。background=true 时立即返回 task_id：必须马上告诉用户“在办了”，不要等结果；子代理结束时（成功、部分完成、失败、超时都算）会唤醒本会话跑一轮，你会看到结果或失败摘要，据此继续、重派或如实报告。子代理看不到主会话历史，只能拿到 task 与 summary。代码任务用 prompt=code，并把 task_mode 设为 normal 或 goal（goal 需要可执行的验收检查）。plan 只出计划，写文件/跑命令等副作用工具会被程序拒绝。要让子代理在真实仓库里干活，用 workdir 传该仓库的绝对路径（仅主人/管理员；空目录会被拒）。",
 		map[string]*ToolParam{
 			"task":                   {Type: "string", Description: "要执行的任务描述，写清目标、范围与验收标准"},
 			"summary":                {Type: "string", Description: "可选，必要背景摘要。不要粘贴整段会话历史"},
 			"mode":                   {Type: "string", Description: "并发配额: general（默认）或 build；build 类全局串行，避免构建把机器打满", Enum: []string{"general", "build"}},
-			"background":             {Type: "boolean", Description: "true（默认）立即返回 task_id；false 最多等 90 秒，超时自动转后台"},
+			"background":             {Type: "boolean", Description: "true（默认）立即返回 task_id；false 最多等 90 秒，超时自动转后台（转后台后同样会唤醒本会话）"},
+			"announce":               {Type: "boolean", Description: "可选：允许子代理结束后的那一轮在本群发言。群聊默认 true（用户就在群里派的事）；内部任务不想刷屏就传 false——那时仍然会唤醒你，但一条群消息都不发。私聊不受影响"},
 			"timeout_sec":            {Type: "integer", Description: "可选，任务硬超时秒数，默认 900（15 分钟），上限 1800"},
 			"prompt":                 {Type: "string", Description: "提示词预设，从 prompts/ 读取：subagent（默认）/ work / code。code 预设用于代码任务", Enum: []string{"subagent", "work", "code"}},
 			"prompt_text":            {Type: "string", Description: "可选，内联提示词正文（仅主人/管理员）"},
@@ -1246,6 +1331,13 @@ func (s *Service) spawnSubagentCallback(ctx context.Context, args map[string]int
 	}
 
 	allowUnmarked, _ := args["workdir_allow_unmarked"].(bool)
+	// B24c：群里的派活默认"允许回报"（用户就在群里问了这件事），要静默任务
+	// 就显式传 announce=false；私聊不受 announce 影响，照常回复。
+	announce := scope == "group"
+	if v, ok := args["announce"].(bool); ok {
+		announce = v
+	}
+	hook := s.subagentHookTarget(ctx, depth, scope, gid, uid, announce)
 	spec := subagent.Spec{
 		Task:     taskText,
 		Mode:     mode,
@@ -1263,6 +1355,11 @@ func (s *Service) spawnSubagentCallback(ctx context.Context, args map[string]int
 		WorkDirAllowUnmarked: allowUnmarked,
 		TaskMode:             taskMode,
 		Goal:                 goal,
+		// 只有后台任务在派发时就绑钩子：终态（成功/部分/失败/超时）唤醒
+		// 本会话跑一轮。前台等待的任务先不绑——它在前台窗口内完成时主 agent
+		// 本来就在跑，再触发一轮就是一次任务花两份钱。前台超时转后台时，
+		// 由 EnableDeliveryWithHook 在那个转换点补绑。
+		Hook: subagentHookForSpawn(background, hook),
 	}
 	// 工作目录在派发前就要校验：这里拒绝比让子代理在空目录里空跑便宜得多。
 	if spec.WorkDir != "" || promptSpec.Kind() == "file" {
@@ -1306,20 +1403,26 @@ func (s *Service) spawnSubagentCallback(ctx context.Context, args map[string]int
 		if taskMode != subagent.TaskModeNormal {
 			extra = " task_mode=" + string(taskMode)
 		}
-		return fmt.Sprintf("已受理，正在后台执行。task_id=%s 当前状态=%s%s\n现在请立刻回复用户“在办了”，不要等待结果；完成后会单独推送，推送失败也会写进当前会话记忆层。%s", task.ID, task.Status, extra, autoNote), nil
+		wake := "完成后会唤醒本会话继续处理（失败/超时也会），不要反复用 check_subagent 轮询"
+		if hook == nil {
+			wake = "完成后会单独推送，推送失败也会写进当前会话记忆层"
+		}
+		return fmt.Sprintf("已受理，正在后台执行。task_id=%s 当前状态=%s%s\n现在请立刻回复用户“在办了”，不要等待结果；%s。%s", task.ID, task.Status, extra, wake, autoNote), nil
 	}
 
-	done, ok := s.subagents.Wait(ctx, task.ID, 90*time.Second)
+	wait := s.subagentForegroundWait()
+	done, ok := s.subagents.Wait(ctx, task.ID, wait)
 	if ok {
 		return formatSubagentTask(done, 4000) + autoNote, nil
 	}
-	// 90 秒没等到：转后台，并确保结果一定会回投。
-	done, finished := s.subagents.EnableDelivery(task.ID)
+	// 前台窗口内没等到：转后台，并在同一步补绑钩子。终态（含失败/超时）
+	// 交给钩子唤醒本会话，不再单独推送——同一个终态只说一遍。
+	done, finished := s.subagents.EnableDeliveryWithHook(task.ID, hook)
 	if finished {
 		return formatSubagentTask(done, 4000) + autoNote, nil
 	}
-	return fmt.Sprintf("已等待 90 秒仍未完成，已自动转为后台执行。task_id=%s 当前状态=%s。请先告诉用户在办了，结果稍后推送。%s",
-		done.ID, done.Status, autoNote), nil
+	return fmt.Sprintf("已等待 %.0f 秒仍未完成，已自动转为后台执行。task_id=%s 当前状态=%s。请先告诉用户在办了；结果出来会唤醒本会话继续处理（失败/超时也会）。%s",
+		wait.Seconds(), done.ID, done.Status, autoNote), nil
 }
 
 func (s *Service) checkSubagentCallback(ctx context.Context, args map[string]interface{}) (string, error) {
