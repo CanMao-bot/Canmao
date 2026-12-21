@@ -200,6 +200,7 @@ func (r *ModelRegistry) SetGroupModel(level userLevel, model string) error {
 	if r.group == nil {
 		return fmt.Errorf("用户组存储未初始化")
 	}
+	model, _ = r.ResolveModelID(model)
 	key := levelKey(level)
 	r.mu.Lock()
 	r.groupModels[key] = model
@@ -482,6 +483,7 @@ func (r *ModelRegistry) SetCurrentModel(id string) error {
 	if r.store == nil {
 		return fmt.Errorf("provider store 未初始化")
 	}
+	id, _ = r.ResolveModelID(id)
 	d, err := r.store.Load()
 	if err != nil {
 		return err
@@ -843,6 +845,35 @@ func (r *ModelRegistry) List() []ModelInfo {
 	r.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+// ResolveModelID 把用户输入的模型 ID 对齐到已拉取列表中的规范写法。
+// 精确匹配优先，其次大小写不敏感匹配；命中时返回 provider 上报的大小写
+// （如 deepseek-ai/DeepSeek-V4.1-Flash），未命中时返回去空白后的原输入。
+// 第二个返回值表示是否在已拉取列表中找到。
+func (r *ModelRegistry) ResolveModelID(id string) (string, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", false
+	}
+	p, err := r.CurrentProvider()
+	if err != nil {
+		return id, false
+	}
+	r.mu.RLock()
+	list := r.modelsCache[p.Name]
+	r.mu.RUnlock()
+	for _, m := range list {
+		if m.ID == id {
+			return m.ID, true
+		}
+	}
+	for _, m := range list {
+		if strings.EqualFold(m.ID, id) {
+			return m.ID, true
+		}
+	}
+	return id, false
 }
 
 // modelIDs 提取模型 ID 列表

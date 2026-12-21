@@ -434,22 +434,15 @@ func (s *Service) handleSwitchModel(ctx context.Context, bot *core.Bot, ev *core
 			"  /models refresh — 刷新 models.dev 元数据"+overrides)
 		return true
 	}
-	id := sub
-
 	// 确保已拉取列表(仅用于展示建议, 不强制校验通过)
 	if !s.models.HasFetched() {
 		if _, err := s.models.Fetch(ctx); err != nil {
 			log.Printf("[ai] 拉取模型列表失败: %v", err)
 		}
 	}
-	// 校验模型存在于列表; 若不在, 仍允许设置(列表可能过时/别名)
-	exists := false
-	for _, m := range s.models.List() {
-		if m.ID == id {
-			exists = true
-			break
-		}
-	}
+	// 对齐列表中的规范大小写(精确匹配优先, 其次大小写不敏感);
+	// 不在列表中仍允许设置(列表可能过时/别名)。
+	id, exists := s.models.ResolveModelID(sub)
 	if !exists {
 		// 列出可用模型作为提示, 但仍继续设置用户指定的模型
 		bot.Reply(ev, "⚠️ 模型 "+id+" 不在已拉取列表中, 仍将尝试设置。可用模型: "+strings.Join(modelIDs(s.models.List()), ", ")+"\n用 /model list 刷新")
@@ -528,20 +521,13 @@ func (s *Service) handleSetGroupModel(ctx context.Context, bot *core.Bot, ev *co
 		bot.Reply(ev, "组名只能是: master/admin/member")
 		return true
 	}
-	id := fields[1]
 	// 确保列表已拉取(仅提示, 不强制)
 	if !s.models.HasFetched() {
 		if _, err := s.models.Fetch(ctx); err != nil {
 			log.Printf("[ai] 拉取模型列表失败: %v", err)
 		}
 	}
-	exists := false
-	for _, m := range s.models.List() {
-		if m.ID == id {
-			exists = true
-			break
-		}
-	}
+	id, exists := s.models.ResolveModelID(fields[1])
 	if !exists {
 		bot.Reply(ev, "⚠️ 模型 "+id+" 不在已拉取列表中, 仍将尝试设置。")
 	}
