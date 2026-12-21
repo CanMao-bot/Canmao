@@ -344,7 +344,11 @@ type MCPServer struct {
 }
 
 type SkillsConfig struct {
-	Dir string `yaml:"dir"`
+	Dir            string `yaml:"dir"`             // 随程序提供的只读技能目录
+	LearnedDir     string `yaml:"learned_dir"`     // AI 自建与云仓库安装技能目录；空=data.dir/skills
+	RegistryURL    string `yaml:"registry_url"`    // 云技能仓库，默认 https://clawhub.ai
+	Proxy          string `yaml:"proxy"`           // 访问云仓库的代理，空=直连
+	TimeoutSeconds int    `yaml:"timeout_seconds"` // 云仓库请求超时秒数，默认 30
 }
 
 type PluginConfig struct {
@@ -380,6 +384,7 @@ func LoadConfig(path string) (*Config, error) {
 	if err == nil {
 		cfg.Data.Dir = absDir(filepath.Dir(abs), cfg.Data.Dir)
 		cfg.Skills.Dir = absDir(filepath.Dir(abs), cfg.Skills.Dir)
+		cfg.Skills.LearnedDir = absDir(filepath.Dir(abs), cfg.Skills.LearnedDir)
 		cfg.Plugin.Dir = absDir(filepath.Dir(abs), cfg.Plugin.Dir)
 		cfg.AI.PromptDir = absDir(filepath.Dir(abs), cfg.AI.PromptDir)
 		if cfg.AI.ModelsDev.Dir != "" {
@@ -529,6 +534,15 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Skills.Dir == "" {
 		c.Skills.Dir = "skills"
+	}
+	if c.Skills.LearnedDir == "" {
+		c.Skills.LearnedDir = filepath.Join(c.Data.Dir, "skills")
+	}
+	if c.Skills.RegistryURL == "" {
+		c.Skills.RegistryURL = "https://clawhub.ai"
+	}
+	if c.Skills.TimeoutSeconds <= 0 {
+		c.Skills.TimeoutSeconds = 30
 	}
 	if c.Plugin.Dir == "" {
 		c.Plugin.Dir = "plugins"

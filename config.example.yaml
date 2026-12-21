@@ -175,7 +175,11 @@ mcp:
       enabled: false
 
 skills:
-  dir: "./skills"
+  dir: "./skills"              # 随程序提供的只读技能
+  learned_dir: "./data/skills" # AI 自建/云仓库安装的技能；空=data.dir/skills
+  registry_url: "https://clawhub.ai" # 云技能仓库（ClawHub 公共 API）
+  proxy: ""                    # 访问云仓库的代理，空=直连
+  timeout_seconds: 30
 
 plugin:
   dir: "./plugins"

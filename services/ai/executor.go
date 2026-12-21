@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -95,6 +96,10 @@ func riskForTool(t Tool) RiskLevel {
 		if risk < RiskMedium {
 			risk = RiskMedium
 		}
+	case "skill_workshop", "skill_cloud":
+		if risk < RiskLow {
+			risk = RiskLow
+		}
 	}
 	return risk
 }
@@ -119,6 +124,34 @@ func riskForToolCall(t Tool, args map[string]interface{}) (RiskLevel, string) {
 				risk = RiskMedium
 			}
 			key += "/interact"
+		}
+	}
+	switch key {
+	case "skill_workshop":
+		action := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
+		if action == "" {
+			action = "list"
+		}
+		key += "/" + action
+		switch action {
+		case "list", "view", "history":
+		default:
+			if risk < RiskHigh {
+				risk = RiskHigh
+			}
+		}
+	case "skill_cloud":
+		action := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
+		if action == "" {
+			action = "search"
+		}
+		key += "/" + action
+		switch action {
+		case "search", "inspect":
+		default:
+			if risk < RiskHigh {
+				risk = RiskHigh
+			}
 		}
 	}
 	return risk, key

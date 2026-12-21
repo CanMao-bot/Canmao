@@ -18,6 +18,7 @@ import (
 	"gobot/services/autonote"
 	"gobot/services/hooks"
 	"gobot/services/memory"
+	"gobot/services/skill"
 	"gobot/services/subagent"
 	"gobot/store/allow"
 	"gobot/store/perm"
@@ -42,6 +43,7 @@ type Service struct {
 	backgroundJobs    chan backgroundJob
 	backgroundStarted bool
 	skillContext      string
+	skillMgr          *skill.Manager
 	approvals         *ApprovalManager
 	// secretPermits 是主人发放的一次性敏感文件读取许可（B22 ①）。它不能变成
 	// 永久授权：grant 只在命令入口调用，consume 命中即删除。
@@ -276,6 +278,12 @@ func (s *Service) toolsSnapshot() []Tool {
 
 func (s *Service) SetSkillContext(ctx string) { s.skillContext = ctx }
 
+// SetSkillManager 注入可动态读写的技能管理器；system prompt 每轮实时读取。
+func (s *Service) SetSkillManager(m *skill.Manager) { s.skillMgr = m }
+
+// SkillManager 返回当前技能管理器（供命令与测试访问）。
+func (s *Service) SkillManager() *skill.Manager { return s.skillMgr }
+
 // Tools 返回当前工具集快照
 func (s *Service) Tools() []Tool { return s.toolsSnapshot() }
 
@@ -284,6 +292,7 @@ func (s *Service) registerBuiltinTools() {
 	s.registerQQTools()
 	s.registerHistoryTool()
 	s.registerModeTool()
+	s.registerSkillTools()
 	s.tools = append(s.tools, NewTool("send_group_message", "向指定群发送消息",
 		map[string]*ToolParam{
 			"group_id": {Type: "string", Description: "目标群的标识"},
@@ -880,8 +889,12 @@ func (s *Service) systemPrompt(ses *session.Session) string {
 	}
 	// 5. 运行时信息与安全规则
 	b.WriteString(strings.TrimSpace(s.runtimeSystemPrompt(mode, ses)))
-	if s.skillContext != "" {
-		b.WriteString("\n\n=== 可用技能 (Skills) ===\n" + s.skillContext + "\n当用户请求与某个技能相关时, 优先使用对应技能。")
+	skillCtx := s.skillContext
+	if s.skillMgr != nil {
+		skillCtx = s.skillMgr.RenderAll()
+	}
+	if skillCtx != "" {
+		b.WriteString("\n\n=== 可用技能 (Skills) ===\n" + skillCtx + "\n当用户请求与某个技能相关时, 优先使用对应技能。")
 	}
 	return b.String()
 }

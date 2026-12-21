@@ -107,12 +107,18 @@ func main() {
 		}
 	}()
 
-	// 加载 Skills
-	skills, err := skill.LoadAll(cfg.Skills.Dir)
+	// 加载 Skills：bundled 只读 + learned/cloud 可写；技能内容每轮从管理器实时读取。
+	skillRegistry := skill.NewRegistry(skill.RegistryConfig{
+		BaseURL: cfg.Skills.RegistryURL,
+		Proxy:   cfg.Skills.Proxy,
+		Timeout: time.Duration(cfg.Skills.TimeoutSeconds) * time.Second,
+	})
+	skillMgr, err := skill.NewManager(cfg.Skills.Dir, cfg.Skills.LearnedDir, skillRegistry)
 	if err != nil {
 		log.Fatalf("加载 Skills 失败: %v", err)
 	}
-	log.Printf("[skill] 加载 %d 个 skills", len(skills))
+	log.Printf("[skill] 加载 %d 个 skills (bundled=%s, learned=%s, registry=%s)",
+		len(skillMgr.List()), cfg.Skills.Dir, cfg.Skills.LearnedDir, cfg.Skills.RegistryURL)
 
 	// AI 服务
 	aiSvc := ai.New(cfg, permStore, sessStore, allowStore, bot)
@@ -394,10 +400,8 @@ func main() {
 	if communitySvc != nil && schedStore != nil {
 		communitySvc.SetAgentTasks(community.NewAgentTasks(schedStore, sessStore, aiSvc.GroupAIEnabled, community.AgentTaskLimits{}))
 	}
-	// 注入 skill 系统提示
-	if len(skills) > 0 {
-		aiSvc.SetSkillContext(skill.RenderAllSkills(skills))
-	}
+	// 注入技能管理器：system prompt 每轮读取最新技能；skill_workshop/skill_cloud 可读写。
+	aiSvc.SetSkillManager(skillMgr)
 	// 图像生成/TTS
 	if cfg.Media.Enabled && cfg.Media.APIKey != "" {
 		mediaClient := dashscope.New(dashscope.Config{
