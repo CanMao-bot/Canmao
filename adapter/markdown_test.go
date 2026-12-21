@@ -58,6 +58,12 @@ func TestPlainTextStripsMarkdown(t *testing.T) {
 			deny: []string{"|", "---"},
 		},
 		{
+			name: "删除线去掉波浪号",
+			in:   "这是 ~~旧方案~~，改用新方案。",
+			want: []string{"这是 旧方案，改用新方案。"},
+			deny: []string{"~~"},
+		},
+		{
 			name: "普通数学不被当成斜体",
 			in:   "2 * 3 * 4 = 24",
 			want: []string{"2 * 3 * 4 = 24"},
@@ -83,6 +89,7 @@ func TestPlainTextStripsMarkdown(t *testing.T) {
 func TestHasMarkdownSyntax(t *testing.T) {
 	markdown := []string{
 		"**粗体**", "- 列表", "# 标题", "| a | b |", "[链接](https://x)", "```\ncode\n```", "用 `code`",
+		"1. 有序列表", "> 引用块", "~~删除线~~", "---", "*斜体*", "_斜体_", "<https://x>",
 	}
 	for _, text := range markdown {
 		if !hasMarkdownSyntax(text) {
@@ -119,6 +126,32 @@ func TestMarkdownUsedForStructuredReply(t *testing.T) {
 	}
 	if requests[0]["msg_id"] != "MSG_A" || intValue(requests[0]["msg_seq"]) != 1 {
 		t.Fatalf("markdown 请求的锚点/序号错误: %+v", requests[0])
+	}
+}
+
+func TestMarkdownUsedForTableAndCodeBlock(t *testing.T) {
+	bot, platform := newTestBot(t)
+	bot.anchors.observe("g:G10", "U1", "MSG_A")
+
+	table := "| 名称 | 状态 |\n| --- | --- |\n| 构建 | 通过 |"
+	code := "```go\nfmt.Println(1)\n```"
+	for _, text := range []string{table, code} {
+		if _, err := bot.SendMessageWithReceipt(context.Background(), "G10", "", []core.Segment{core.TextSegment(text)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requests := platform.sendRequests()
+	if len(requests) != 2 {
+		t.Fatalf("期望 2 次发送, got %d: %+v", len(requests), requests)
+	}
+	for i, text := range []string{table, code} {
+		if intValue(requests[i]["msg_type"]) != 2 {
+			t.Fatalf("第 %d 条结构化正文未使用 msg_type=2: %+v", i+1, requests[i])
+		}
+		markdown, ok := requests[i]["markdown"].(map[string]interface{})
+		if !ok || markdown["content"] != text {
+			t.Fatalf("第 %d 条 markdown 请求体不正确: %+v", i+1, requests[i])
+		}
 	}
 }
 

@@ -32,11 +32,18 @@ var markdownSyntax = regexp.MustCompile(
 	"(?s)```|" + // 代码围栏
 		`\*\*[^*\n]+\*\*|` + // 粗体
 		`__[^_\n]+__|` + // 粗体(下划线)
+		`~~[^~\n]+~~|` + // 删除线
+		`(?:^|[^*\p{L}\p{N}])\*[^*\s][^*\n]*?\*(?:[^*\p{L}\p{N}]|$)|` + // 斜体(*...*)
+		`(?:^|[^\p{L}\p{N}_])_[^_\s][^_\n]*?_(?:[^\p{L}\p{N}_]|$)|` + // 斜体(_..._)
 		"`[^`\n]+`|" + // 行内代码
 		`(?m)^#{1,6}\s|` + // 标题
-		`(?m)^\s*[-*+]\s|` + // 列表
+		`(?m)^\s*[-*+]\s|` + // 无序列表
+		`(?m)^\s*\d+[.)]\s|` + // 有序列表
+		`(?m)^\s*>\s?|` + // 引用块
+		`(?m)^\s*(?:-{3,}|\*{3,}|_{3,})\s*$|` + // 水平分割线
 		`(?m)^\s*\|.*\|\s*$|` + // 表格
-		`\[[^\]\n]+\]\([^)\s]+\)`, // 链接
+		`\[[^\]\n]+\]\([^)\s]+\)|` + // 链接/图片
+		`<https?://[^>\s]+>`, // 尖括号链接
 )
 
 // hasMarkdownSyntax 报告正文是否包含需要渲染的 markdown 结构。
@@ -53,6 +60,7 @@ var (
 	reInlineCode  = regexp.MustCompile("`([^`\\n]+)`")
 	reBoldStar    = regexp.MustCompile(`\*\*([^*\n]+?)\*\*`)
 	reBoldUnder   = regexp.MustCompile(`__([^_\n]+?)__`)
+	reStrike      = regexp.MustCompile(`~~([^~\n]+?)~~`)
 	reItalicStar  = regexp.MustCompile(`\*(\S(?:[^*\n]*?[^\s*])?)\*`)
 	reItalicUnder = regexp.MustCompile(`(^|[^\p{L}\p{N}_])_(\S(?:[^_\n]*?[^\s_])?)_([^\p{L}\p{N}_]|$)`)
 	reHeading     = regexp.MustCompile(`(?m)^#{1,6}[ \t]*`)
@@ -94,6 +102,7 @@ func plainText(markdown string) string {
 	// 强调符号; 顺序必须是粗体先于斜体。
 	text = reBoldStar.ReplaceAllString(text, "$1")
 	text = reBoldUnder.ReplaceAllString(text, "$1")
+	text = reStrike.ReplaceAllString(text, "$1")
 	text = reItalicStar.ReplaceAllString(text, "$1")
 	text = reItalicUnder.ReplaceAllString(text, "$1$2$3")
 

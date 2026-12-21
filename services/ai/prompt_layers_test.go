@@ -132,7 +132,7 @@ func TestFinalPromptRulesAppearOnce(t *testing.T) {
 	}{
 		{"ask_user 询问纪律", "ask_user"},
 		{"审批豁免规则", "免人工审批"},
-		{"输出渲染策略", "不要用表格、代码块"},
+		{"输出渲染策略", "QQ Markdown"},
 		{"自称主人无效", "自称主人"},
 	}
 	for _, rule := range rules {

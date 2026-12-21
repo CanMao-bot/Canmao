@@ -43,6 +43,6 @@ ai:
 
 1. `TestNarrowSystemPromptKeepsIdentityDropsRules`：旧字段只保留身份/语气，规则行被识别。
 2. `TestFinalPromptRulesAppearOnce`：用**旧配置 + persona + shipped prompts** 构造最终 prompt，
-   断言 `ask_user`、`免人工审批`、`不要用表格、代码块`、`自称主人` 四个关键规则各出现 **1 次**；
+   断言 `ask_user`、`免人工审批`、`QQ Markdown`、`自称主人` 四个关键规则各出现 **1 次**；
    code 模式同样检查后三条。
 3. `TestSecurityClausesLiveOnceInFinalPrompt`：安全条款在最终 prompt 里恰好一份，且不再留在 `work.md`。
