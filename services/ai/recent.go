@@ -20,7 +20,7 @@ func (s *Service) recordGroupMsg(groupID string, role string, sender string, con
 // recordGroupMsgFrom 额外记录发言人昵称, 供正常 @ 回复的群聊背景显示
 // "谁在说话"; 仍只存在内存里, 与 session 解耦。
 func (s *Service) recordGroupMsgFrom(groupID string, role string, sender string, name string, content string) bool {
-	if role == "assistant" && s.interjections != nil {
+	if role == "assistant" && s.interjections != nil && !s.isInterjectionSelfSend(groupID) {
 		s.interjections.botSpoke(groupID)
 	}
 	content = strings.TrimSpace(content)
@@ -92,6 +92,32 @@ func (s *Service) recentSnapshot(groupID string) []recentMsg {
 	s.recentMu.Lock()
 	defer s.recentMu.Unlock()
 	return append([]recentMsg(nil), s.recentMsgs[groupID]...)
+}
+
+// beginInterjectionTurn 标记当前后台线程正在替该群运行自动插话唤醒轮；返回的函数清除标记。
+func (s *Service) beginInterjectionTurn(groupID string) func() {
+	if s == nil {
+		return func() {}
+	}
+	s.interjectionSelfMu.Lock()
+	s.interjectionSelfGroup = groupID
+	s.interjectionSelfMu.Unlock()
+	return func() {
+		s.interjectionSelfMu.Lock()
+		if s.interjectionSelfGroup == groupID {
+			s.interjectionSelfGroup = ""
+		}
+		s.interjectionSelfMu.Unlock()
+	}
+}
+
+func (s *Service) isInterjectionSelfSend(groupID string) bool {
+	if s == nil {
+		return false
+	}
+	s.interjectionSelfMu.Lock()
+	defer s.interjectionSelfMu.Unlock()
+	return s.interjectionSelfGroup == groupID && groupID != ""
 }
 
 // markRecentSynced 标记某群截至 at 的最近消息已经进入主会话，避免自动插话重复追加。

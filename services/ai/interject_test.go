@@ -319,10 +319,14 @@ func TestInterjectionWakesMainAgentWithAllRecentMessages(t *testing.T) {
 	if len(gotMessages) == 0 || !strings.Contains(gotMessages[0].TextContent(), "你的身份") {
 		t.Fatalf("未使用主 agent system prompt: %+v", gotMessages)
 	}
-	blocked := map[string]bool{"qq_send_message": true, "send_multiple_messages": true, "send_group_message": true, "send_file": true, "qq_call_api": true, "progress_note": true, "ask_user": true}
+	// 核心理念：AI 主动权最大，主 agent 唤醒轮保留全部发言工具。
+	seenTools := map[string]bool{}
 	for _, tool := range gotTools {
-		if blocked[tool.Function.Name] {
-			t.Errorf("interjection turn exposed speech tool %s", tool.Function.Name)
+		seenTools[tool.Function.Name] = true
+	}
+	for _, want := range []string{"qq_send_message", "send_multiple_messages", "send_group_message", "qq_call_api"} {
+		if !seenTools[want] {
+			t.Errorf("interjection turn missing speech tool %s", want)
 		}
 	}
 	select {
@@ -394,6 +398,40 @@ func TestInterjectionSilentKeepsContextWithoutSending(t *testing.T) {
 	}
 	if len(userMsgs) != 2 || !strings.Contains(userMsgs[0], "种番茄") || !strings.Contains(userMsgs[1], "[自动插话唤醒]") {
 		t.Fatalf("silent wake context wrong: %+v", userMsgs)
+	}
+}
+
+func TestInterjectionMainAgentCanSpeakWithTools(t *testing.T) {
+	s, q := interjectionFixture(t, true)
+	s.cfg.AI.SessionMode = "merged"
+	s.cfg.AI.MaxHistory = 200
+	var calls atomic.Int32
+	installTestModel(t, s, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"choices": []interface{}{map[string]interface{}{"message": map[string]interface{}{
+				"role": "assistant", "tool_calls": []ToolCall{callFor("qq_send_message", `{"message":"工具直接发出的插话"}`, "send-1")},
+			}}}})
+			return
+		}
+		completeText(w, "[SILENT]")
+	})
+	s.recordGroupMsg("10", "user", "3", "最近在研究阳台上种番茄")
+	q.observe(securityEvent("3", "10", "最近在研究阳台上种番茄"), true)
+	q.run(readyInterjection(t, q))
+	if calls.Load() != 2 {
+		t.Fatalf("expected tool call + follow-up, got %d model calls", calls.Load())
+	}
+	select {
+	case msg := <-s.bot.Sender.(*securitySender).sent:
+		if !strings.Contains(msg, "工具直接发出的插话") {
+			t.Fatalf("unexpected tool message: %q", msg)
+		}
+	default:
+		t.Fatal("speech tool message not sent")
+	}
+	assertNoInterjectionSent(t, s)
+	if h := q.history["10"]; !h.NextChat.After(time.Now()) || len(h.Sent) != 1 {
+		t.Fatalf("speech via tool did not record wake cooldown: %+v", h)
 	}
 }
 

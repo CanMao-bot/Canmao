@@ -68,13 +68,16 @@ type Service struct {
 	groupMetas    map[string]cachedGroupMeta // 群 meta(身份/头衔/管理名单)缓存
 	// 最近群消息环形缓冲(供主动发言取上下文, 与 session 解耦:
 	// session 只存触发回复的对话, 不足以代表"最近话题")
-	recentMu      sync.Mutex
-	recentMsgs    map[string][]recentMsg // groupID -> 最近消息
-	recentSynced  map[string]time.Time   // groupID -> 已追加进主会话的最近消息时间
-	conversations conversationLocks
-	qqResultMu    sync.Mutex
-	qqCleanupAt   time.Time
-	now           func() time.Time // 测试注入固定时刻；nil 使用 time.Now
+	recentMu     sync.Mutex
+	recentMsgs   map[string][]recentMsg // groupID -> 最近消息
+	recentSynced map[string]time.Time   // groupID -> 已追加进主会话的最近消息时间
+	// 自动插话唤醒轮中，主 agent 自己发出的助手消息不应触发 botSpoke 取消本轮上下文。
+	interjectionSelfMu    sync.Mutex
+	interjectionSelfGroup string
+	conversations         conversationLocks
+	qqResultMu            sync.Mutex
+	qqCleanupAt           time.Time
+	now                   func() time.Time // 测试注入固定时刻；nil 使用 time.Now
 
 	// foregroundWait 覆盖 spawn_subagent(background=false) 的前台等待窗口，
 	// 0 表示用默认 90 秒。存在的理由只有一个：让"超时转后台"这条路径可测，
