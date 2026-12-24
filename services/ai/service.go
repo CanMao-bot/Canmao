@@ -70,6 +70,7 @@ type Service struct {
 	// session 只存触发回复的对话, 不足以代表"最近话题")
 	recentMu      sync.Mutex
 	recentMsgs    map[string][]recentMsg // groupID -> 最近消息
+	recentSynced  map[string]time.Time   // groupID -> 已追加进主会话的最近消息时间
 	conversations conversationLocks
 	qqResultMu    sync.Mutex
 	qqCleanupAt   time.Time
@@ -558,6 +559,10 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 	}
 	if ev.IsGroup() && s.groupAIEnabled(ev.GroupID) {
 		stored := s.recordGroupMsgFrom(ev.GroupID, "user", ev.UserID, ev.Nickname, ev.Text())
+		if respond {
+			// 已进入主会话的正常回复消息不再被自动插话重复追加。
+			s.markRecentSynced(ev.GroupID, s.currentTime())
+		}
 		// 入站日志在适配层已有一行(收没收到); 这一行回答"进没进上下文"。
 		// 空正文/命令/重复内容不会入库, 原因要能区分开。
 		reason := "recorded"

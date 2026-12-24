@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -276,8 +277,12 @@ func TestInterjectionCandidateAndDisabledGroup(t *testing.T) {
 	}
 }
 
-func TestInterjectionUsesOneToolFreeModelCall(t *testing.T) {
-	s, _ := interjectionFixture(t, true)
+func TestInterjectionWakesMainAgentWithAllRecentMessages(t *testing.T) {
+	s, q := interjectionFixture(t, true)
+	s.cfg.AI.SessionMode = "merged"
+	s.cfg.AI.MaxHistory = 200
+	var gotMessages []Message
+	var gotTools []Tool
 	var calls atomic.Int32
 	installTestModel(t, s, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -288,35 +293,161 @@ func TestInterjectionUsesOneToolFreeModelCall(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Error(err)
 		}
-		if len(req.Tools) != 0 {
-			t.Error("automatic chatter exposed tools")
-		}
-		if len(req.Messages) != 2 || !strings.Contains(req.Messages[1].TextContent(), "种番茄") {
-			t.Error("missing recent group context")
-		}
-		completeText(w, `{"mode":"chat","reply":"番茄喜欢充足的阳光。"}`)
+		gotMessages, gotTools = req.Messages, req.Tools
+		completeText(w, "番茄喜欢充足的阳光。")
 	})
-	s.recordGroupMsg("10", "user", "3", "最近在研究阳台上种番茄")
-	draft, err := s.draftInterjection(context.Background(), "10")
-	if err != nil || draft.Mode != "chat" || calls.Load() != 1 {
-		t.Fatalf("draft=%+v err=%v calls=%d", draft, err, calls.Load())
+	// 超过旧实现的 15 条上限，验证最近所有用户消息都追加进主 agent 上下文。
+	for i := 0; i < 20; i++ {
+		s.recordGroupMsg("10", "user", "3", fmt.Sprintf("群聊历史消息第%02d条，关于阳台植物养护", i))
+	}
+	s.recordGroupMsg("10", "user", "4", "最新一条：番茄叶子发黄怎么办")
+	q.observe(securityEvent("4", "10", "最新一条：番茄叶子发黄怎么办"), true)
+	q.run(readyInterjection(t, q))
+	if calls.Load() != 1 {
+		t.Fatalf("expected one main agent model call, got %d", calls.Load())
+	}
+	joined := joinedMessages(gotMessages)
+	for i := 0; i < 20; i++ {
+		want := fmt.Sprintf("群聊历史消息第%02d条", i)
+		if !strings.Contains(joined, want) {
+			t.Fatalf("main agent context missing %q", want)
+		}
+	}
+	if !strings.Contains(joined, "最新一条：番茄叶子发黄怎么办") || !strings.Contains(joined, "[自动插话唤醒]") {
+		t.Fatalf("main agent context missing latest/wake text: %s", joined)
+	}
+	if len(gotMessages) == 0 || !strings.Contains(gotMessages[0].TextContent(), "你的身份") {
+		t.Fatalf("未使用主 agent system prompt: %+v", gotMessages)
+	}
+	blocked := map[string]bool{"qq_send_message": true, "send_multiple_messages": true, "send_group_message": true, "send_file": true, "qq_call_api": true, "progress_note": true, "ask_user": true}
+	for _, tool := range gotTools {
+		if blocked[tool.Function.Name] {
+			t.Errorf("interjection turn exposed speech tool %s", tool.Function.Name)
+		}
+	}
+	select {
+	case msg := <-s.bot.Sender.(*securitySender).sent:
+		if !strings.Contains(msg, "番茄喜欢充足的阳光") {
+			t.Fatalf("unexpected interjection reply: %q", msg)
+		}
+	default:
+		t.Fatal("no interjection sent")
+	}
+	sessions, err := s.session.List("group", "10", "")
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("merged session missing: %+v %v", sessions, err)
+	}
+	stored, err := s.session.Get(sessions[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var userMsgs, assistantMsgs []string
+	for _, m := range stored.Messages {
+		if m.Role == "user" {
+			userMsgs = append(userMsgs, m.Content)
+		} else if strings.TrimSpace(m.Content) != "" {
+			assistantMsgs = append(assistantMsgs, m.Content)
+		}
+	}
+	if len(userMsgs) != 22 {
+		t.Fatalf("expected 21 recent messages + 1 wake message, got %d: %+v", len(userMsgs), userMsgs)
+	}
+	if !strings.Contains(userMsgs[0], "群聊历史消息第00条") || !strings.Contains(userMsgs[len(userMsgs)-1], "[自动插话唤醒]") {
+		t.Fatalf("recent messages/wake order wrong: first=%q last=%q", userMsgs[0], userMsgs[len(userMsgs)-1])
+	}
+	if len(assistantMsgs) == 0 || !strings.Contains(assistantMsgs[len(assistantMsgs)-1], "番茄喜欢充足的阳光") {
+		t.Fatalf("assistant reply not retained in session: %+v", assistantMsgs)
 	}
 }
 
-func TestParseInterjectionFailsClosed(t *testing.T) {
-	for _, text := range []string{
-		`not JSON`, `{"should":true}`, `{"mode":"chat","reply":""}`,
-		`{"mode":"care","reply":"@所有人"}`, `{"mode":"chat","reply":"[CQ:at,qq=1]"}`,
-		`{"mode":"chat","reply":"/run test"}`, `{"mode":"unknown","reply":"test"}`,
-		`{"mode":"chat","reply":"` + strings.Repeat("长", 161) + `"}`,
-	} {
-		if _, err := parseInterjectionDraft(text); err == nil {
-			t.Errorf("accepted invalid draft: %s", text)
+func TestInterjectionSilentKeepsContextWithoutSending(t *testing.T) {
+	s, q := interjectionFixture(t, true)
+	s.cfg.AI.SessionMode = "merged"
+	var calls atomic.Int32
+	installTestModel(t, s, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		completeText(w, "[SILENT]")
+	})
+	s.recordGroupMsg("10", "user", "3", "最近在研究阳台上种番茄")
+	q.observe(securityEvent("3", "10", "最近在研究阳台上种番茄"), true)
+	q.run(readyInterjection(t, q))
+	if calls.Load() != 1 {
+		t.Fatalf("expected one model call, got %d", calls.Load())
+	}
+	assertNoInterjectionSent(t, s)
+	sessions, err := s.session.List("group", "10", "")
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("merged session missing: %+v %v", sessions, err)
+	}
+	stored, err := s.session.Get(sessions[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var userMsgs []string
+	for _, m := range stored.Messages {
+		if m.Role == "user" {
+			userMsgs = append(userMsgs, m.Content)
+		}
+		if m.Role == "assistant" && strings.Contains(m.Content, "[SILENT]") {
+			t.Fatalf("silent marker leaked into session: %+v", stored.Messages)
 		}
 	}
-	for _, text := range []string{`{"mode":"silent","reply":"ignored"}`, "```json\n{\"mode\":\"care\",\"reply\":\"今天遇到什么让你难过的事了吗？\"}\n```"} {
-		if _, err := parseInterjectionDraft(text); err != nil {
-			t.Error(err)
+	if len(userMsgs) != 2 || !strings.Contains(userMsgs[0], "种番茄") || !strings.Contains(userMsgs[1], "[自动插话唤醒]") {
+		t.Fatalf("silent wake context wrong: %+v", userMsgs)
+	}
+}
+
+func TestInterjectionDoesNotAppendSameMessagesTwice(t *testing.T) {
+	s, q := interjectionFixture(t, true)
+	s.cfg.AI.SessionMode = "merged"
+	s.cfg.AI.MaxHistory = 200
+	installTestModel(t, s, func(w http.ResponseWriter, r *http.Request) {
+		completeText(w, "番茄需要充足的阳光。")
+	})
+	s.recordGroupMsg("10", "user", "3", "第一次讨论阳台番茄")
+	q.observe(securityEvent("3", "10", "第一次讨论阳台番茄"), true)
+	q.run(readyInterjection(t, q))
+	<-s.bot.Sender.(*securitySender).sent
+	// 清掉冷却/配额/暂停，模拟下一批新消息再次触发。
+	q.mu.Lock()
+	q.groups["10"].suppressUntil, q.groups["10"].nextEval = time.Time{}, time.Time{}
+	h := q.history["10"]
+	h.NextChat, h.NextCare = time.Time{}, time.Time{}
+	q.history["10"] = h
+	q.mu.Unlock()
+	s.recordGroupMsg("10", "user", "4", "第二次讨论番茄浇水")
+	q.observe(securityEvent("4", "10", "第二次讨论番茄浇水"), true)
+	q.run(readyInterjection(t, q))
+	sessions, err := s.session.List("group", "10", "")
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("merged session missing: %+v %v", sessions, err)
+	}
+	stored, err := s.session.Get(sessions[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var joined strings.Builder
+	for _, m := range stored.Messages {
+		joined.WriteString(m.Content)
+		joined.WriteString("\n")
+	}
+	if n := strings.Count(joined.String(), "第一次讨论阳台番茄"); n != 1 {
+		t.Fatalf("old recent message appended %d times: %s", n, joined.String())
+	}
+	if n := strings.Count(joined.String(), "第二次讨论番茄浇水"); n != 1 {
+		t.Fatalf("new recent message appended %d times: %s", n, joined.String())
+	}
+}
+
+func TestIsInterjectionSilent(t *testing.T) {
+	for _, text := range []string{"", "  ", "[SILENT]", "SILENT", "【SILENT】", "`[SILENT]`"} {
+		if !isInterjectionSilent(text) {
+			t.Errorf("should be silent: %q", text)
+		}
+	}
+	for _, text := range []string{"好的", "[SILENT] 但是我想说", "番茄"} {
+		if isInterjectionSilent(text) {
+			t.Errorf("should not be silent: %q", text)
 		}
 	}
 }
@@ -364,8 +495,11 @@ func TestInterjectionRespectsSessionMode(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if mode == "separate" && len(sessions) != 0 {
-				t.Fatal("automatic chatter invented a user=0 session")
+			if mode == "separate" {
+				if len(sessions) != 0 {
+					t.Fatal("automatic chatter invented a user=0 session")
+				}
+				assertNoInterjectionSent(t, s)
 			}
 			if mode == "merged" {
 				if len(sessions) != 1 {

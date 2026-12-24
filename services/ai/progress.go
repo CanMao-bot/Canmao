@@ -91,6 +91,10 @@ func (s *Service) startProgress(ctx context.Context, ev *core.Event) (context.Co
 	if active, _ := ctx.Value(hookTurnKey{}).(bool); active {
 		return ctx, nil
 	}
+	// 自动插话唤醒轮也不往群里发进度播报；最终是否发言由插话调度器统一裁决。
+	if active, _ := ctx.Value(interjectionTurnKey{}).(bool); active {
+		return ctx, nil
+	}
 	target, err := qqMessageTargetFor(ev, nil)
 	if err != nil {
 		return ctx, nil

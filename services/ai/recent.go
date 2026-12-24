@@ -94,6 +94,41 @@ func (s *Service) recentSnapshot(groupID string) []recentMsg {
 	return append([]recentMsg(nil), s.recentMsgs[groupID]...)
 }
 
+// markRecentSynced 标记某群截至 at 的最近消息已经进入主会话，避免自动插话重复追加。
+func (s *Service) markRecentSynced(groupID string, at time.Time) {
+	if s == nil || groupID == "" || at.IsZero() {
+		return
+	}
+	s.recentMu.Lock()
+	defer s.recentMu.Unlock()
+	if s.recentSynced == nil {
+		s.recentSynced = map[string]time.Time{}
+	}
+	if at.After(s.recentSynced[groupID]) {
+		s.recentSynced[groupID] = at
+	}
+}
+
+// recentUnsyncedUsers 返回尚未追加进主会话的用户消息（按时间顺序）及其中最新时间。
+// 助手机器人的发言已经由主会话 FinishRun/插话发送写入，不再从缓冲区重复追加。
+func (s *Service) recentUnsyncedUsers(groupID string) ([]recentMsg, time.Time) {
+	s.recentMu.Lock()
+	defer s.recentMu.Unlock()
+	synced := s.recentSynced[groupID]
+	var out []recentMsg
+	var latest time.Time
+	for _, m := range s.recentMsgs[groupID] {
+		if m.role != "user" || !m.at.After(synced) {
+			continue
+		}
+		out = append(out, m)
+		if m.at.After(latest) {
+			latest = m.at
+		}
+	}
+	return out, latest
+}
+
 // replyGroupContext 生成正常 @ 回复用的群聊背景注记。
 //
 // 这条注记只存在于本次请求的 messages 里, 由 buildReplyMessages 追加在**历史
