@@ -34,6 +34,17 @@ type Config struct {
 	Workspace WorkspaceConfig `yaml:"workspace"`
 	Progress  ProgressConfig  `yaml:"progress"`
 	Privilege PrivilegeConfig `yaml:"privilege"`
+	DSHBridge DSHBridgeConfig `yaml:"dsh_bridge"`
+}
+
+// DSHBridgeConfig 控制 Canmao 对 DSH（DeepSeek Harness）的单向控制桥接。
+// 开启后本机监听唤醒回调并提供 dsh_* 工具；只有主人/管理员能调用这些工具。
+type DSHBridgeConfig struct {
+	Enabled        *bool  `yaml:"enabled"`         // nil=开启；需要本机装有 dsh-canmao-bridge 插件
+	ListenAddr     string `yaml:"listen_addr"`     // 唤醒回调监听地址，默认 127.0.0.1:39872
+	DSHURL         string `yaml:"dsh_url"`         // DSH 桥接地址，默认 http://127.0.0.1:39871
+	TokenFile      string `yaml:"token_file"`      // 共享令牌文件，默认 data.dir/dsh-bridge/token
+	TimeoutSeconds int    `yaml:"timeout_seconds"` // 调用 DSH 的超时秒数，默认 20
 }
 
 // PrivilegeConfig 保留四项主人专属安全能力的显式开关。

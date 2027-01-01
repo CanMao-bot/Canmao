@@ -1,0 +1,29 @@
+{
+  "name": "dsh-canmao-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Loopback bridge that lets Canmao's master and admins control DSH sessions (model, reasoning effort, team mode, permission preset) and receive task-completion wake-ups.",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": "^0.2.3-alpha.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

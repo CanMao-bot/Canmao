@@ -17,6 +17,7 @@ import (
 	"gobot/services/autonote"
 	"gobot/services/community"
 	"gobot/services/dashscope"
+	"gobot/services/dshbridge"
 	"gobot/services/file"
 	"gobot/services/groupreq"
 	"gobot/services/hooks"
@@ -198,6 +199,36 @@ func main() {
 		log.Printf("[hook] 完成钩子已启用 (合并窗口 2s, 每会话每小时 6 轮, 队列 64)")
 	} else {
 		log.Printf("[hook] 完成钩子未启动")
+	}
+	// DSH 桥接：Canmao 单向控制 DSH 会话（模型/思考强度/团队协作/权限范围），
+	// DSH 任务轮次结束可回调唤醒 Canmao；工具仅主人/管理员可用。
+	if core.FeatureOn(cfg.DSHBridge.Enabled) {
+		bridge, berr := dshbridge.New(dshbridge.Options{
+			ListenAddr: cfg.DSHBridge.ListenAddr,
+			DSHURL:     cfg.DSHBridge.DSHURL,
+			TokenFile:  cfg.DSHBridge.TokenFile,
+			Timeout:    time.Duration(cfg.DSHBridge.TimeoutSeconds) * time.Second,
+			DataDir:    cfg.Data.Dir,
+			Bot:        bot,
+			Perm:       permStore,
+			Sessions:   sessStore,
+			Runner:     aiSvc,
+		})
+		if berr != nil {
+			log.Printf("[dshbridge] 初始化失败: %v", berr)
+		} else {
+			bridgeTools := bridge.Tools()
+			for _, t := range bridgeTools {
+				aiSvc.AddTool(t)
+			}
+			if serr := bridge.Start(); serr != nil {
+				log.Printf("[dshbridge] 唤醒回调监听失败: %v", serr)
+			} else {
+				log.Printf("[dshbridge] 已启用：控制 %s，唤醒回调 %s，工具 %d 个（仅主人/管理员可用）",
+					bridge.DSHURL(), bridge.Addr(), len(bridgeTools))
+			}
+			defer bridge.Close()
+		}
 	}
 	var workspaces *workspacestore.Store
 	if core.FeatureOn(cfg.Workspace.Enabled) {

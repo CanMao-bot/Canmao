@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Canmao bridge",
+    "description": "Loopback HTTP bridge for Canmao. With the shared token and a master/admin caller, Canmao can list DSH sessions, change a session's model and reasoning effort (default max), toggle Agent Teams, switch the permission preset, send or cancel prompts, and receive a callback when a task turn completes. Disabled when this plugin row is turned off; it opens no network listener outside the configured loopback host and sends callbacks only to the configured Canmao URL."
+  }
+}

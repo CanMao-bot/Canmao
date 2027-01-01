@@ -193,6 +193,13 @@ community:
   default_mode: "separate" # separate 分群 / global 全局共享；切换保留各套数据
   transfer_fee_bps: 0     # 转账手续费，100=1%，最高1000=10%
 
+dsh_bridge:               # 与 DSH（DeepSeek Harness）的单向控制桥接
+  enabled: true           # 本机需安装 dsh-canmao-bridge 插件；仅主人/管理员可用
+  listen_addr: "127.0.0.1:39872"   # 接收 DSH 任务完成唤醒的回调监听地址
+  dsh_url: "http://127.0.0.1:39871" # DSH 桥接地址；端口漂移时自动读 endpoint.json
+  token_file: ""          # 共享令牌文件；空=data.dir/dsh-bridge/token（DSH 侧填同一路径）
+  timeout_seconds: 20     # 调用 DSH 桥接的超时秒数
+
 features:                 # 细粒度功能开关, 缺省(不写)均为开启
   quote: true           # 引用消息注入 + view_message 工具
   at_parse: true        # 收到的 @ 解析为 [@昵称(标识)]
