@@ -105,15 +105,44 @@ func TestNudgeInputReachesExecutorGate(t *testing.T) {
 }
 
 // 多字输入不能被误判成催办，否则正常任务会被降级成只读。
+// 单字中文指令（查/看/修/跑…）同样必须保留完整工具；只有应答语气字才算催办。
 func TestOrdinaryInputKeepsFullToolSet(t *testing.T) {
-	for _, text := range []string{"帮我把构建跑一遍", "a b", "1+1?", "你好？"} {
+	for _, text := range []string{"帮我把构建跑一遍", "a b", "1+1?", "你好？", "查", "看", "修", "跑", "写", "开", "关", "停", "发", "删"} {
 		if isNudgeInput(text) {
 			t.Fatalf("普通输入被误判为催办: %q", text)
 		}
 	}
-	for _, text := range []string{"？", "🤔", "。", "a", "1", "👍"} {
+	for _, text := range []string{"？", "🤔", "。", "a", "1", "👍", "嗯", "哦", "好", "行"} {
 		if !isNudgeInput(text) {
 			t.Fatalf("催办输入没有被识别: %q", text)
 		}
+	}
+}
+
+// 真机回归：用户发「查」是要求去查，不是催办；不能把工具锁成只读。
+func TestSingleCharChineseInstructionKeepsFullTools(t *testing.T) {
+	s := securityFixture(t)
+	var effects atomic.Int32
+	s.AddTool(NewTool("write_file", "test", map[string]*ToolParam{"path": {Type: "string"}, "content": {Type: "string"}},
+		[]string{"path", "content"}, func(context.Context, map[string]interface{}) (string, error) {
+			effects.Add(1)
+			return "written", nil
+		}))
+	var calls atomic.Int32
+	installTestModel(t, s, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"choices": []interface{}{map[string]interface{}{
+				"message": Message{Role: "assistant", ToolCalls: []ToolCall{
+					callFor("write_file", `{"path":"check.ps1","content":"x"}`, "single-char-write"),
+				}}}}})
+			return
+		}
+		completeText(w, "查完了")
+	})
+	if !s.Handle(context.Background(), s.bot, securityEvent("1", "", "查")) {
+		t.Fatal("未处理该消息")
+	}
+	if effects.Load() != 1 {
+		t.Fatalf("单字指令「查」的写操作被误拦，effects=%d", effects.Load())
 	}
 }

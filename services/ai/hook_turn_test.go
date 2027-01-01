@@ -94,6 +94,38 @@ func TestHookTurnAnnounceSendsToGroup(t *testing.T) {
 	}
 }
 
+// 钩子/DSH 唤醒轮次模型常输出 [SILENT] 表示不用说话；它是静默标记，
+// 不能作为消息发到 QQ，也不能写进会话助手正文。
+func TestHookTurnSilentMarkerIsNotDeliveredOrStored(t *testing.T) {
+	s := securityFixture(t)
+	installTestModel(t, s, func(w http.ResponseWriter, r *http.Request) { completeText(w, "[SILENT]") })
+	se, err := s.session.GetCurrent("private", "", "1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := s.RunHookTurn(context.Background(), hooks.TurnRequest{
+		ParentSession: se.ID, Scope: "private", UserID: "1", ActorID: "1", BatchID: "batch-silent-marker",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply != "" {
+		t.Fatalf("静默标记不应作为回复返回: %q", reply)
+	}
+	if got := drainSent(s); len(got) != 0 {
+		t.Fatalf("静默标记被发送到 QQ: %v", got)
+	}
+	stored, err := s.session.Get(se.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range stored.Messages {
+		if strings.Contains(m.Content, "[SILENT]") {
+			t.Fatalf("静默标记落进了会话历史: %+v", stored.Messages)
+		}
+	}
+}
+
 func TestHookTurnCannotSpeakThroughQQToolWhenUnannounced(t *testing.T) {
 	s := securityFixture(t)
 	enableTestGroupAI(t, s, "G")

@@ -213,7 +213,8 @@ func (s *Service) deliverFinalReply(ctx context.Context, ev *core.Event, reply s
 // 取正文前三条结论行。
 func (s *Service) deliverReply(ctx context.Context, route replyRoute, reply string, summaryFn func(string) string) string {
 	reply = strings.TrimSpace(reply)
-	if reply == "" {
+	if isSilentReply(reply) {
+		// 发送边界的最后一道兜底：[SILENT] 是给程序看的静默标记，绝不外发。
 		return ""
 	}
 	// 发送边界兜底: 工具执行记录不是给用户看的正文。只删日志行;

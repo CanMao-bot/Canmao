@@ -793,12 +793,16 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 		}
 		return true
 	}
-	if autoTriggered && isInterjectionSilent(reply) {
+	if autoTriggered && isSilentReply(reply) {
 		// 主 agent 自己选择不接话：不发送、不落助手正文，避免 [SILENT] 或旁白污染会话。
 		if saveErr := s.session.FinishRun(run, "completed", "", trace); saveErr != nil {
 			log.Printf("[ai] 保存任务结果: %v", saveErr)
 		}
 		return true
+	}
+	if isSilentReply(reply) {
+		// 非自动触发轮模型也偶尔输出静默标记：清成空正文，不写入历史，后续发送边界也不会外发。
+		reply = ""
 	}
 	if err := s.session.FinishRun(run, "completed", reply, trace); err != nil {
 		log.Printf("[ai] 保存任务结果: %v", err)

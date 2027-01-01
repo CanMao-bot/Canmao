@@ -197,6 +197,14 @@ func (s *Service) RunHookTurn(ctx context.Context, req hooks.TurnRequest) (strin
 		_ = s.session.FinishRun(run, "failed", "钩子触发的一轮执行失败: "+runErr.Error(), trace)
 		return "", runErr
 	}
+	if isSilentReply(reply) {
+		// 钩子轮次由后台事件触发，模型常用 [SILENT] 表示不需要说话；
+		// 这是静默标记，不是给用户看的消息：不发送、也不写进助手正文。
+		if err := s.session.FinishRun(run, "completed", "", trace); err != nil {
+			return "", err
+		}
+		return "", nil
+	}
 	if err := s.session.FinishRun(run, "completed", reply, trace); err != nil {
 		return "", err
 	}

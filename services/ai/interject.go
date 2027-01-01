@@ -522,7 +522,9 @@ const interjectionSilentMarker = "[SILENT]"
 // interjectionTurnKey 标记自动插话唤醒轮：主 agent 正常运行，但关闭面向用户的进度播报。
 type interjectionTurnKey struct{}
 
-func isInterjectionSilent(reply string) bool {
+// isSilentReply 判断回复是否是模型约定的静默标记（或空白）：静默只表示
+// “这一轮没有要对用户说的话”，绝不能把 [SILENT] 字样当成消息发出去。
+func isSilentReply(reply string) bool {
 	reply = strings.TrimSpace(reply)
 	if reply == "" {
 		return true
@@ -530,6 +532,8 @@ func isInterjectionSilent(reply string) bool {
 	reply = strings.Trim(reply, "`*_ ")
 	return strings.EqualFold(reply, interjectionSilentMarker) || strings.EqualFold(reply, "SILENT") || reply == "【SILENT】"
 }
+
+func isInterjectionSilent(reply string) bool { return isSilentReply(reply) }
 
 func interjectionWakeText() string {
 	return "[自动插话唤醒]\n最近群聊消息已按时间顺序追加到上面的会话历史（最后一条最新）。请以你平时在群里的身份和判断，决定是否自然参与当前话题：\n" +

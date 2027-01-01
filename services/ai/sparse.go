@@ -28,12 +28,18 @@ func isSparseInput(text string) bool {
 	return true
 }
 
+// nudgeAckRunes 是单个汉字里属于「应答/催办」而不是新指令的常见语气字。
+// 单字指令（查/看/修/跑/写/开/关…）不在表内，必须保留完整工具。
+var nudgeAckRunes = map[rune]bool{
+	'嗯': true, '哦': true, '噢': true, '啊': true, '呃': true, '额': true,
+	'好': true, '行': true, '是': true, '对': true, '哈': true, '嘿': true,
+	'喂': true, '在': true, '草': true, '急': true, '靠': true, '淦': true,
+}
+
 // isNudgeInput 判断这一轮是不是"催办/确认"。
 //
-// 主人的原话是"一个字回复 + 表情（『a』『？』『。』、送你一朵花）是催办或选项确认"，
-// 所以 gate 的条件比"纯符号"更宽一点：纯符号表情，或整条消息只有一个字。
-// 注意它只用于执行器闸门，不用于给输入打标签——把一个 "a" 标成"标点或符号消息"
-// 是错的说法。
+// 条件：纯符号表情；或单字符选项应答（ASCII 字母/数字）；或常见应答单字。
+// 不能把所有单字都当催办——用户发「查」是要求去查，不是「？」式催办。
 func isNudgeInput(text string) bool {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
@@ -42,10 +48,19 @@ func isNudgeInput(text string) bool {
 	if isSparseInput(trimmed) {
 		return true
 	}
-	return len([]rune(trimmed)) == 1
+	runes := []rune(trimmed)
+	if len(runes) != 1 {
+		return false
+	}
+	r := runes[0]
+	if unicode.Is(unicode.Han, r) {
+		return nudgeAckRunes[r]
+	}
+	// 单字母/单数字：选项确认（a/b/1/2…）。
+	return r <= unicode.MaxASCII && (unicode.IsLetter(r) || unicode.IsNumber(r))
 }
 
-// sparseTurnKey 标记"本轮输入只是标点/表情"。
+// sparseTurnKey 标记"本轮输入只是标点/表情/催办确认"。
 type sparseTurnKey struct{}
 
 func withSparseTurn(ctx context.Context) context.Context {
