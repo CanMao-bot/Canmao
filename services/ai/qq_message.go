@@ -171,6 +171,8 @@ func (s *Service) sendQQMessage(ctx context.Context, target qqMessageTarget, tex
 	if target.groupID != "" {
 		s.recordGroupMsg(target.groupID, "assistant", "", text)
 	}
+	// 刚发出一条可见消息后客户端会收起“对方正在输入...”，若任务仍在继续，立刻续发。
+	pingTyping(ctx)
 	result, _ := json.Marshal(map[string]interface{}{"success": true, "message_id": id})
 	return string(result), nil
 }

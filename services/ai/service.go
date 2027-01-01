@@ -1019,6 +1019,11 @@ func (s *Service) runAgent(ctx context.Context, messages []Message, ev *core.Eve
 	if ctx.Value(qqOutputKey{}) == nil {
 		ctx = context.WithValue(ctx, qqOutputKey{}, &qqOutputState{sent: map[qqMessageTarget]map[string]bool{}})
 	}
+	// 私聊任务进行中展示“对方正在输入...”（单聊主动输入状态，不占被动回复额度）。
+	ctx, stopTyping := s.startTypingIndicator(ctx, ev)
+	if stopTyping != nil {
+		defer stopTyping()
+	}
 	// 本轮中间播报：复用同一个 msg_id 的递增 seq，后台计时器兜底。
 	ctx, progress := s.startProgress(ctx, ev)
 	if progress != nil {

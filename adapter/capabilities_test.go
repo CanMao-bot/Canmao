@@ -23,6 +23,7 @@ var (
 	_ core.SelfMemberGetter    = (*QQBot)(nil)
 	_ core.QQAPIClient         = (*QQBot)(nil)
 	_ core.BotRoleGetter       = (*QQBot)(nil)
+	_ core.TypingNotifier      = (*QQBot)(nil)
 )
 
 // productionShapeBot 组装生产形态: 真实适配器类型 + core.Bot.SetSender。
@@ -62,6 +63,7 @@ func TestQQBotSenderCapabilitiesUnderProductionShape(t *testing.T) {
 		{"core.SelfMemberGetter", func(s core.Sender) bool { _, ok := s.(core.SelfMemberGetter); return ok }},
 		{"core.QQAPIClient", func(s core.Sender) bool { _, ok := s.(core.QQAPIClient); return ok }},
 		{"core.BotRoleGetter", func(s core.Sender) bool { _, ok := s.(core.BotRoleGetter); return ok }},
+		{"core.TypingNotifier", func(s core.Sender) bool { _, ok := s.(core.TypingNotifier); return ok }},
 	}
 	for _, check := range checks {
 		if !check.ok(bot.Sender) {

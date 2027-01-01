@@ -849,6 +849,29 @@ func (c *QQBot) SendPrivateMsg(userID string, msg []core.Segment) error {
 	return err
 }
 
+// NotifyTyping 向单聊用户发送“对方正在输入...”状态，seconds 最长 60 秒。
+// 官方文档: POST /v2/users/{user_openid}/messages, msg_type=6 + input_notify。
+// 这里刻意不带 msg_id/msg_seq，按主动消息发送：单聊每条用户消息的被动回复
+// 额度只有 4 次，若“输入中”占用一次，会把最终回复和进度播报挤出额度。
+// 群聊接口不支持 msg_type=6（真机 40011021 请求参数msg_type无效）。
+func (c *QQBot) NotifyTyping(ctx context.Context, userID string, seconds int) error {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return errors.New("未指定输入状态接收用户")
+	}
+	if seconds <= 0 {
+		seconds = 60
+	}
+	if seconds > 60 {
+		seconds = 60
+	}
+	payload := map[string]interface{}{
+		"msg_type":     6,
+		"input_notify": map[string]interface{}{"input_type": 1, "input_second": seconds},
+	}
+	return c.call(ctx, http.MethodPost, sendTarget{userID: userID}.messagesPath(), "send_private_typing", nil, payload, nil)
+}
+
 // ---- 文件 ----
 
 func (c *QQBot) UploadGroupFile(groupID string, file, name string) error {

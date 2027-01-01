@@ -58,7 +58,7 @@
 - [ ] `40093002`（当日容量超限）与 `40034105`（群主动图片被拒）的真实触发条件
 - [ ] 主动消息（无 msg_id 场景）在群里的额度与权限表现
 - [ ] 撤回 `DELETE /v2/groups/{id}/messages/{message_id}`
-- [ ] 输入中 `input-notify`
+- [x] 输入中 `input-notify`（2027-01-01 已测：单聊 `msg_type=6` 可用，群聊 40011021，见 §9）
 - [ ] 群管理：禁言 `restrict_chat_setting`、成员/入群申请（可能需内邀，报 `11253`）
 - [ ] `INTERACTION_CREATE` → `PUT /interactions/{id}` 的 ack 时限与重复推送行为
 
@@ -117,7 +117,7 @@
 - `msg_type=7` 用 `file_info` 投递（上传成功但没往群里发，避免噪声）
 - 更大体积（20MB/100MB）与视频/语音的实际上限
 - `INTERACTION_CREATE` → `PUT /interactions/{id}` 的 ack 时限与重复推送
-- `input-notify` 的正确调用方式（`msg_type=1` 被判"无 markdown 模板权限"，说明该值不是打字提示）
+- ~~`input-notify` 的正确调用方式~~ → 2027-01-01 已测：单聊 `msg_type=6` + `input_notify` 可用，群聊接口不支持（见 §9）
 - 禁言 `restrict_chat_setting`、入群申请相关接口
 
 ---
@@ -263,3 +263,24 @@ qq_send_message [succeeded]: 消息已发送到当前会话。
 
 **而这条是错的** —— 它当时发的是纯文本通道，随后 `msg_type=2` 实测全部渲染成功。
 这正是 B10 第四节要拦的毛病（用通道差异/清单缺失推断平台能力），现在有完整实录。
+
+---
+
+## 9. 输入中状态 `input_notify` 实测（2027-01-01）
+
+官方文档（发送单聊消息 `POST /v2/users/{user_openid}/messages`）已列出：`msg_type=6` 为“输入中状态”，请求体用 `input_notify: {input_type: 1, input_second: 1..60}`；
+发送群聊消息的文档只列了 0/2/7/8，没有 `msg_type=6`。
+
+| 请求 | 结果 |
+|---|---|
+| 单聊 `POST /v2/users/{openid}/messages`：`{"msg_type":6,"input_notify":{"input_type":1,"input_second":10}}`（主动消息，无 `msg_id`） | **200** `{}` ✅ |
+| 群聊 `POST /v2/groups/{gid}/messages`：同一 payload（主动消息，无 `msg_id`） | **400** `{"code":40011021,"message":"请求参数msg_type无效"}` ❌ |
+
+结论：
+
+1. **只有单聊支持“对方正在输入...”状态**；群聊接口不支持，别指望在群里显示。
+2. 单聊可用**主动消息**发送（不带 `msg_id`/`msg_seq`）→ 不会消耗每条用户消息 4 次的被动回复额度
+   （额度本来就紧：进度播报最多 3 条 + 最终回复 1 条）。带 `msg_id` 是否会占额度未单测，实现里不冒这个险。
+3. `input_second` 最长 60 秒；任务超过 60 秒需重发续期。实现：`core.TypingNotifier` →
+   `adapter/qqbot.go:NotifyTyping`（单聊主动 `msg_type=6`）→ `services/ai/typing.go`（私聊普通回合启动，
+   45 秒续发，中途发消息后立即续发，结束/发送最终回复前停止）。

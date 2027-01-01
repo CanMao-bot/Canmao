@@ -88,6 +88,12 @@ type QQAPIClient interface {
 	CallQQAPI(ctx context.Context, action string, params map[string]interface{}) (json.RawMessage, error)
 }
 
+// TypingNotifier 在单聊中向用户展示“对方正在输入...”在线状态。
+// 平台只有单聊消息接口支持 msg_type=6 + input_notify；群聊接口不支持。
+type TypingNotifier interface {
+	NotifyTyping(ctx context.Context, userID string, seconds int) error
+}
+
 // FileUploader 向群或私聊发送文件(由 adapter 实现)
 type FileUploader interface {
 	UploadGroupFile(groupID string, file, name string) error
