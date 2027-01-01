@@ -62,6 +62,8 @@ func (s *Service) handleCommands(ctx context.Context, bot *core.Bot, ev *core.Ev
 			return true, s.handleSwitchModel(ctx, bot, ev, arg, level)
 		case "/provider", "/providers", "/提供商":
 			return true, s.handleProvider(ctx, bot, ev, arg, isMaster)
+		case "/use":
+			return true, s.handleProvider(ctx, bot, ev, "use "+strings.TrimSpace(arg), isMaster)
 		case "/sched", "/定时":
 			return true, s.handleSchedCmd(ctx, bot, ev, arg, isMaster)
 		case "/mode", "/模式":
@@ -115,7 +117,7 @@ func (s *Service) handleCommands(ctx context.Context, bot *core.Bot, ev *core.Ev
 		return true, s.handleDeleteSession(bot, ev, arg)
 	case "/clear", "/清除":
 		return true, s.handleClearSession(bot, ev)
-	case "/models", "/模型", "/model", "/provider", "/providers", "/提供商", "/grant", "/ban":
+	case "/models", "/模型", "/model", "/provider", "/providers", "/提供商", "/use", "/grant", "/ban":
 		switch cmd {
 		case "/models", "/模型":
 			if level < levelSuper {
@@ -132,6 +134,11 @@ func (s *Service) handleCommands(ctx context.Context, bot *core.Bot, ev *core.Ev
 				return true, denyUnlessSilent(bot, ev, silent, "仅主人可管理提供商")
 			}
 			return true, s.handleProvider(ctx, bot, ev, arg, isMaster)
+		case "/use":
+			if !isMaster && !(s.cfg.Privilege.OwnerProviderAdmin && level >= levelSuper) {
+				return true, denyUnlessSilent(bot, ev, silent, "仅主人可管理提供商")
+			}
+			return true, s.handleProvider(ctx, bot, ev, "use "+strings.TrimSpace(arg), isMaster)
 		case "/grant":
 			if !isMaster {
 				return true, denyUnlessSilent(bot, ev, silent, "仅主人可授权")
@@ -388,51 +395,98 @@ func (s *Service) handleListModels(ctx context.Context, bot *core.Bot, ev *core.
 	return true
 }
 
+func (s *Service) modelCommandHelp() string {
+	return "用法:\n" +
+		"  /model list — 列出可用模型\n" +
+		"  /model <ID> [tokens] — 切换全局默认模型，可同时手动指定上下文窗口\n" +
+		"  /model ctx <ID> <tokens> — 手动指定该模型的上下文窗口(持久化)\n" +
+		"  /model groups — 查看用户组模型配置\n" +
+		"  /model group <组> <ID> — 为用户组设置模型\n" +
+		"  /models refresh — 刷新 models.dev 元数据" + renderManualWindows(s.models.ManualWindows())
+}
+
+// unknownModelWarning 给出当前提供商视角的模型缺失提示：只列当前已拉取的
+// 模型（过多时截断），并明确提示切换提供商/刷新列表，避免把跨提供商的
+// 模型名误当成本提供商可用。
+func (s *Service) unknownModelWarning(id string) string {
+	providerName := ""
+	if p, err := s.models.CurrentProvider(); err == nil && p != nil {
+		providerName = p.Name
+	}
+	list := modelIDs(s.models.List())
+	shown := list
+	const maxShown = 20
+	suffix := ""
+	if len(shown) > maxShown {
+		shown = shown[:maxShown]
+		suffix = fmt.Sprintf(" …共 %d 个", len(list))
+	}
+	avail := strings.Join(shown, ", ")
+	if avail == "" {
+		avail = "（列表为空，请用 /model list 重新拉取）"
+	}
+	who := providerName
+	if who == "" {
+		who = "当前提供商"
+	}
+	return fmt.Sprintf("⚠️ 模型 %s 不在当前提供商 %s 的已拉取列表中，仍将尝试设置。\n可用模型: %s%s\n用 /model list 刷新列表，用 /provider use <名称> 切换提供商", id, who, avail, suffix)
+}
+
 func (s *Service) handleSwitchModel(ctx context.Context, bot *core.Bot, ev *core.Event, arg string, level userLevel) bool {
 	if level < levelSuper {
 		bot.Reply(ev, "仅群主/超管可切换模型")
 		return true
 	}
-	sub, subArg := cmdOf(arg)
-
-	// /model list — 列出可用模型
-	if sub == "list" || sub == "ls" {
-		return s.handleListModels(ctx, bot, ev, level, "")
-	}
-	// /model ctx <ID> <tokens> — 手动覆盖单个模型的上下文窗口(持久化)
-	if sub == "ctx" || sub == "context" {
-		return s.handleModelContext(ctx, bot, ev, subArg, level)
-	}
-	// /model group <组> <模型ID> — 为用户组设置默认模型
-	if sub == "group" || sub == "g" {
-		if subArg == "" {
-			bot.Reply(ev, s.models.GroupModelsRender())
-			return true
-		}
-		return s.handleSetGroupModel(ctx, bot, ev, subArg)
-	}
-	// /model groups — 查看各组模型配置
-	if sub == "groups" {
-		bot.Reply(ev, s.models.GroupModelsRender())
-		return true
-	}
-	// /model (无参数) — 查看当前配置
-	if sub == "" {
+	trimmed := strings.TrimSpace(arg)
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
 		p, _ := s.models.CurrentProvider()
 		win := "未知"
 		if p != nil {
 			win = s.models.DescribeWindow(p.Name, p.Model)
 		}
-		overrides := renderManualWindows(s.models.ManualWindows())
-		bot.Reply(ev, "当前模型: "+s.models.Current()+" — 上下文 "+win+"\n\n"+
-			"用法:\n"+
-			"  /model list — 列出可用模型\n"+
-			"  /model <ID> — 切换全局默认模型\n"+
-			"  /model ctx <ID> <tokens> — 手动指定该模型的上下文窗口(持久化)\n"+
-			"  /model groups — 查看用户组模型配置\n"+
-			"  /model group <组> <ID> — 为用户组设置模型\n"+
-			"  /models refresh — 刷新 models.dev 元数据"+overrides)
+		bot.Reply(ev, "当前模型: "+s.models.Current()+" — 上下文 "+win+"\n\n"+s.modelCommandHelp())
 		return true
+	}
+	sub := fields[0]
+	subArg := strings.TrimSpace(strings.TrimPrefix(trimmed, sub))
+
+	switch sub {
+	case "list", "ls":
+		return s.handleListModels(ctx, bot, ev, level, "")
+	case "refresh":
+		bot.Reply(ev, "刷新 models.dev 元数据请用 /models refresh；重新拉取当前提供商模型列表请用 /model list")
+		return true
+	case "ctx", "context", "cts", "window", "win":
+		return s.handleModelContext(ctx, bot, ev, subArg, level)
+	case "group", "g":
+		if subArg == "" {
+			bot.Reply(ev, s.models.GroupModelsRender())
+			return true
+		}
+		return s.handleSetGroupModel(ctx, bot, ev, subArg)
+	case "groups":
+		bot.Reply(ev, s.models.GroupModelsRender())
+		return true
+	case "help", "?", "用法":
+		bot.Reply(ev, s.modelCommandHelp())
+		return true
+	}
+
+	// 直接设置模型：/model <ID> 或 /model <ID> <tokens>（tokens 为手动窗口覆盖）。
+	modelID := sub
+	overrideTokens := 0
+	if len(fields) >= 2 {
+		if len(fields) > 2 {
+			bot.Reply(ev, "❌ 未知子命令或参数过多: "+trimmed+"\n"+s.modelCommandHelp())
+			return true
+		}
+		tokens, err := strconv.Atoi(fields[1])
+		if err != nil || tokens <= 0 {
+			bot.Reply(ev, "❌ tokens 必须是正整数\n"+s.modelCommandHelp())
+			return true
+		}
+		overrideTokens = tokens
 	}
 	// 确保已拉取列表(仅用于展示建议, 不强制校验通过)
 	if !s.models.HasFetched() {
@@ -442,20 +496,30 @@ func (s *Service) handleSwitchModel(ctx context.Context, bot *core.Bot, ev *core
 	}
 	// 对齐列表中的规范大小写(精确匹配优先, 其次大小写不敏感);
 	// 不在列表中仍允许设置(列表可能过时/别名)。
-	id, exists := s.models.ResolveModelID(sub)
+	id, exists := s.models.ResolveModelID(modelID)
 	if !exists {
-		// 列出可用模型作为提示, 但仍继续设置用户指定的模型
-		bot.Reply(ev, "⚠️ 模型 "+id+" 不在已拉取列表中, 仍将尝试设置。可用模型: "+strings.Join(modelIDs(s.models.List()), ", ")+"\n用 /model list 刷新")
+		bot.Reply(ev, s.unknownModelWarning(id))
 	}
 	if err := s.models.SetCurrentModel(id); err != nil {
 		bot.Reply(ev, "切换失败: "+err.Error())
 		return true
 	}
-	win := s.models.DescribeWindow("", id)
-	if p, err := s.models.CurrentProvider(); err == nil {
-		win = s.models.DescribeWindow(p.Name, id)
+	providerName := ""
+	if p, err := s.models.CurrentProvider(); err == nil && p != nil {
+		providerName = p.Name
 	}
-	bot.Reply(ev, fmt.Sprintf("✅ 已设置全局默认模型 %s（上下文 %s）", id, win))
+	if overrideTokens > 0 {
+		if err := s.models.SetManualWindow(id, overrideTokens); err != nil {
+			bot.Reply(ev, "模型已切换，但设置上下文失败: "+err.Error())
+			return true
+		}
+	}
+	win := s.models.DescribeWindow(providerName, id)
+	if providerName != "" {
+		bot.Reply(ev, fmt.Sprintf("✅ 已设置全局默认模型 %s（提供商 %s，上下文 %s）", id, providerName, win))
+	} else {
+		bot.Reply(ev, fmt.Sprintf("✅ 已设置全局默认模型 %s（上下文 %s）", id, win))
+	}
 	return true
 }
 
@@ -472,6 +536,9 @@ func (s *Service) handleModelContext(ctx context.Context, bot *core.Bot, ev *cor
 		return true
 	}
 	id, raw := fields[0], fields[1]
+	if resolved, ok := s.models.ResolveModelID(id); ok {
+		id = resolved
+	}
 	tokens, err := strconv.Atoi(raw)
 	if err != nil || tokens <= 0 {
 		bot.Reply(ev, "tokens 必须是正整数")
@@ -529,7 +596,7 @@ func (s *Service) handleSetGroupModel(ctx context.Context, bot *core.Bot, ev *co
 	}
 	id, exists := s.models.ResolveModelID(fields[1])
 	if !exists {
-		bot.Reply(ev, "⚠️ 模型 "+id+" 不在已拉取列表中, 仍将尝试设置。")
+		bot.Reply(ev, s.unknownModelWarning(id))
 	}
 	if err := s.models.SetGroupModel(lvl, id); err != nil {
 		bot.Reply(ev, "设置失败: "+err.Error())

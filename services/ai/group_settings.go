@@ -51,17 +51,46 @@ func (s *Service) groupTriggers(g perm.GroupAISettings) (bool, float64) {
 	}
 	return mention, p
 }
-func (s *Service) handleGroupAICommand(bot *core.Bot, ev *core.Event, arg string) bool {
-	if !ev.IsGroup() {
-		bot.Reply(ev, "群 AI 设置请由主人在目标群里操作；模型提供商请在私聊用 /provider 和 /model 配置")
-		return true
+
+// globalGroupAISettingsText 在私聊展示全局默认群 AI 设置；群内开关和触发器
+// 只能由群主/超管/主人在目标群操作，但查看全局默认设置不应在私聊报错。
+func (s *Service) globalGroupAISettingsText(usage string) string {
+	mention := s.cfg.AI.MentionOnly
+	p := 1.0
+	if s.cfg.AI.ReplyProbability != nil {
+		p = *s.cfg.AI.ReplyProbability
 	}
+	model := "未配置（主人在私聊用 /provider、/model 配置）"
+	if s.HasDefaultModel() {
+		if pv, err := s.models.CurrentProvider(); err == nil && pv != nil {
+			model = pv.Model + "（提供商 " + pv.Name + "）"
+		} else {
+			model = s.models.Current()
+		}
+	}
+	proactive := "关闭"
+	if s.cfg.Mood.Enabled && s.cfg.Mood.Proactive {
+		proactive = "开启"
+	}
+	return fmt.Sprintf("当前为私聊，不绑定任何群。\n全局群 AI 默认设置：\n仅@触发：%v\n普通消息回复概率：%g\n主动插话：%s\n默认模型：%s\n\n群内设置（需在目标群由群主/超管/主人操作）：\n%s",
+		mention, p, proactive, model, usage)
+}
+
+func (s *Service) handleGroupAICommand(bot *core.Bot, ev *core.Event, arg string) bool {
 	f := strings.Fields(arg)
 	cmd := "settings"
 	if len(f) > 0 {
 		cmd = f[0]
 	}
 	usage := "群 AI 独立设置（群主/超管/主人可修改）\n/ai on 开启本群 AI\n/ai off 关闭本群 AI\n/ai mention on|off 仅@触发\n/ai probability 0到1 普通消息回复概率\n/ai reset 恢复全局触发配置\n/ai settings 或 /ai status 查看设置"
+	if !ev.IsGroup() {
+		if cmd == "settings" || cmd == "status" || cmd == "" {
+			bot.Reply(ev, s.globalGroupAISettingsText(usage))
+			return true
+		}
+		bot.Reply(ev, "群 AI 的开关与触发设置只能在目标群内修改（需群主/超管/主人）。\n"+s.globalGroupAISettingsText(usage))
+		return true
+	}
 	if cmd == "settings" || cmd == "status" {
 		g, err := s.groupAISettings(ev.GroupID)
 		if err != nil {
