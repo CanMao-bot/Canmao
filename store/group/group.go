@@ -9,9 +9,9 @@ import (
 
 // Model 用户组的模型覆盖配置
 type Model struct {
-	Master  string `json:"master"`  // 主人默认模型
-	Admin   string `json:"admin"`   // 管理员默认模型
-	Member  string `json:"member"`  // 普通成员默认模型
+	Master string `json:"master"` // 主人默认模型
+	Admin  string `json:"admin"`  // 管理员默认模型
+	Member string `json:"member"` // 普通成员默认模型
 }
 
 type Store struct {

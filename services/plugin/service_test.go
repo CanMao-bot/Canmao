@@ -1,8 +1,6 @@
 package plugin
 
 import (
-	"context"
-	"strconv"
 	"testing"
 
 	"gobot/core"
@@ -10,49 +8,36 @@ import (
 	"gobot/store/perm"
 )
 
-func strconvFormat(i int64) string { return strconv.FormatInt(i, 10) }
-
 // 模拟群管理客户端
 type fakeGAC struct {
-	banned     map[string]int
-	wholeBan   bool
-	kicked     []int64
-	notices    []string
-	cards      map[int64]string
-	groupName  string
-	members    []map[string]interface{}
+	banned  map[string]int
+	kicked  []string
+	members []map[string]interface{}
 }
 
-func (f *fakeGAC) SetGroupBan(gid, uid int64, dur int) error {
+func (f *fakeGAC) SetGroupBan(gid, uid string, dur int) error {
 	if f.banned == nil {
 		f.banned = map[string]int{}
 	}
-	f.banned[coreID(gid, uid)] = dur
+	f.banned[gid+"_"+uid] = dur
 	return nil
 }
-func (f *fakeGAC) SetGroupWholeBan(gid int64, en bool) error { f.wholeBan = en; return nil }
-func (f *fakeGAC) SetGroupKick(gid, uid int64, r bool) error { f.kicked = append(f.kicked, uid); return nil }
-func (f *fakeGAC) SetGroupAdmin(gid, uid int64, en bool) error { return nil }
-func (f *fakeGAC) SetGroupCard(gid, uid int64, card string) error {
-	if f.cards == nil {
-		f.cards = map[int64]string{}
-	}
-	f.cards[uid] = card
+func (f *fakeGAC) SetGroupKick(gid, uid string) error {
+	f.kicked = append(f.kicked, uid)
 	return nil
 }
-func (f *fakeGAC) SetGroupName(gid int64, name string) error { f.groupName = name; return nil }
-func (f *fakeGAC) SetGroupLeave(gid int64, d bool) error       { return nil }
-func (f *fakeGAC) SendGroupNotice(gid int64, c string) error   { f.notices = append(f.notices, c); return nil }
-func (f *fakeGAC) GetGroupMemberList(gid int64) ([]map[string]interface{}, error) {
+func (f *fakeGAC) GetGroupMemberList(gid string) ([]map[string]interface{}, error) {
 	return f.members, nil
 }
-func (f *fakeGAC) GetGroupMemberInfo(gid, uid int64) (map[string]interface{}, error) {
+func (f *fakeGAC) GetGroupMemberInfo(gid, uid string) (map[string]interface{}, error) {
 	return nil, nil
 }
 
-func coreID(gid, uid int64) string {
-	return strconvFormat(gid) + "_" + strconvFormat(uid)
-}
+// 接口一致性: 桥接对象必须同时满足核心层与插件层的群管理接口。
+var (
+	_ core.GroupAdminClient = (*fakeGAC)(nil)
+	_ pluginapi.GroupAdmin  = (*fakeGAC)(nil)
+)
 
 func TestGroupAdminBridge(t *testing.T) {
 	dir := t.TempDir()
@@ -68,51 +53,39 @@ func TestGroupAdminBridge(t *testing.T) {
 
 	svc := &Service{bot: bot, gac: gac, permS: permS}
 
-	// 群管理员桥接
-	if err := svc.SetGroupBan(123, 456, 300); err != nil {
+	// 群管理员桥接: 平台标识原样传递
+	if err := svc.SetGroupBan("G123", "U456", 300); err != nil {
 		t.Fatal(err)
 	}
-	if gac.banned[coreID(123, 456)] != 300 {
+	if gac.banned["G123_U456"] != 300 {
 		t.Fatal("禁言未生效")
 	}
-	svc.SetGroupWholeBan(123, true)
-	if !gac.wholeBan {
-		t.Fatal("全体禁言未生效")
-	}
-	svc.SetGroupKick(123, 789, false)
-	if len(gac.kicked) != 1 || gac.kicked[0] != 789 {
-		t.Fatal("踢人未生效")
-	}
-	svc.SendGroupNotice(123, "测试公告")
-	if len(gac.notices) != 1 || gac.notices[0] != "测试公告" {
-		t.Fatal("公告未生效")
-	}
-	svc.SetGroupCard(123, 456, "昵称")
-	if gac.cards[456] != "昵称" {
-		t.Fatal("名片未生效")
+	svc.SetGroupKick("G123", "U789")
+	if len(gac.kicked) != 1 || gac.kicked[0] != "U789" {
+		t.Fatal("移出成员未生效")
 	}
 
 	// 权限判断
-	if !svc.IsMaster(1000001) {
+	if !svc.IsMaster("1000001") {
 		t.Fatal("主人判断失败")
 	}
-	if svc.IsMaster(999) {
+	if svc.IsMaster("999") {
 		t.Fatal("普通用户不应是主人")
 	}
 	// 群管理员权限
-	permS.SetGroupRole(123, 555, "admin")
-	if !svc.IsGroupAdmin(123, 555) {
+	permS.SetGroupRole("G123", "U555", "admin")
+	if !svc.IsGroupAdmin("G123", "U555") {
 		t.Fatal("群管理员判断失败")
 	}
-	if svc.IsGroupAdmin(123, 666) {
+	if svc.IsGroupAdmin("G123", "U666") {
 		t.Fatal("普通成员不应是群管理员")
 	}
 }
 
 type fakeSenderT struct{}
 
-func (f *fakeSenderT) SendGroupMsg(gid, uid int64, msg []core.Segment) error { return nil }
-func (f *fakeSenderT) SendPrivateMsg(uid int64, msg []core.Segment) error    { return nil }
+func (f *fakeSenderT) SendGroupMsg(gid, uid string, msg []core.Segment) error { return nil }
+func (f *fakeSenderT) SendPrivateMsg(uid string, msg []core.Segment) error    { return nil }
 
 func TestCapablePluginSetup(t *testing.T) {
 	// 验证 CapablePlugin 能力注入
@@ -129,10 +102,4 @@ func TestCapablePluginSetup(t *testing.T) {
 	if cp, ok := interface{}(p).(pluginapi.CapablePlugin); ok {
 		_ = cp.Setup(caps)
 	}
-	if p.gotCaps != nil {
-		// 需手动实现 SetUp 才能赋值, 这里仅验证类型断言
-	}
-	_ = context.Background()
 }
-
-var _ = context.Background

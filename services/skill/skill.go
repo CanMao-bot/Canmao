@@ -15,6 +15,13 @@ type Skill struct {
 	Content     string
 	Dir         string
 	Commands    map[string]string
+	// Origin 标记来源：bundled（随程序/仓库提供）、learned（AI 自建）、cloud（云仓库安装）。
+	Origin    string
+	Version   int
+	UpdatedAt string
+	Source    *SourceInfo
+	Audit     *AuditInfo
+	Findings  []Finding
 }
 
 type frontmatter struct {
@@ -59,8 +66,16 @@ func loadOne(path string) (*Skill, error) {
 	if err != nil {
 		return nil, err
 	}
-	content := string(data)
-	// 解析 frontmatter (--- ... ---)
+	sk, err := parseSkillContent(string(data), filepath.Base(filepath.Dir(path)), path)
+	if err != nil {
+		return nil, err
+	}
+	sk.Dir = filepath.Dir(path)
+	return sk, nil
+}
+
+// parseSkillContent 解析 SKILL.md 的 frontmatter 与正文；fallbackName 用于缺少 name 字段时。
+func parseSkillContent(content, fallbackName, path string) (*Skill, error) {
 	fm := &frontmatter{}
 	rest := content
 	if strings.HasPrefix(strings.TrimSpace(content), "---") {
@@ -74,13 +89,12 @@ func loadOne(path string) (*Skill, error) {
 	}
 	name := fm.Name
 	if name == "" {
-		name = filepath.Base(filepath.Dir(path))
+		name = fallbackName
 	}
 	return &Skill{
 		Name:        name,
 		Description: fm.Description,
 		Content:     strings.TrimSpace(rest),
-		Dir:         filepath.Dir(path),
 		Commands:    fm.Commands,
 	}, nil
 }

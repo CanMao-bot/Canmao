@@ -1,0 +1,13 @@
+# dsh-canmao-bridge bundle patch.
+# Defaults are portable: the shared token lives beside the Canmao data dir
+# (../../data/dsh-bridge/token relative to this package) unless tokenFile is set.
+- insert:
+    - id: canmao-bridge
+      name: dsh-canmao-bridge
+      config:
+        enabled: true
+        host: 127.0.0.1
+        port: 39871
+        defaultReasoningEffort: max
+        callbackUrl: http://127.0.0.1:39872/v1/dsh/wake
+        wakeAllSessions: false

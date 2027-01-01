@@ -18,6 +18,7 @@ import (
 	"gobot/core"
 	"gobot/services/ai"
 	"gobot/store/perm"
+	"gobot/store/workspace"
 )
 
 // FileItem 已保存的文件记录
@@ -32,25 +33,31 @@ type FileItem struct {
 type Manager struct {
 	dir            string
 	bot            *core.Bot
-	files          core.FileClient
+	files          core.FileUploader
 	perm           *perm.Store
 	retentionDays  int
 	mu             sync.Mutex
 	index          []FileItem
+	indexScans     int                  // loadIndex 执行次数(测试用来证明不是每次都全量扫)
+	indexScannedAt time.Time            // 最近一次全量扫描完成时间
+	missUntil      map[string]time.Time // 名字 => 该名字在此之前不必再触发重扫
+	refreshMu      sync.Mutex           // 串行化 miss 触发的重扫
 	http           *http.Client
 	cleanupTicker  *time.Ticker
 	stopCh         chan struct{}
+	workspaces     *workspace.Store
 }
 
-func New(dir string, bot *core.Bot, fc core.FileClient, permStore *perm.Store, retentionDays int) *Manager {
+func New(dir string, bot *core.Bot, fu core.FileUploader, permStore *perm.Store, retentionDays int) *Manager {
 	m := &Manager{
 		dir:           filepath.Join(dir, "files"),
 		bot:           bot,
-		files:         fc,
+		files:         fu,
 		perm:          permStore,
 		retentionDays: retentionDays,
 		http:          &http.Client{Timeout: 120 * time.Second},
 		stopCh:        make(chan struct{}),
+		missUntil:     make(map[string]time.Time),
 	}
 	os.MkdirAll(m.dir, 0o755)
 	m.loadIndex()
@@ -119,28 +126,16 @@ func (m *Manager) enabled(bot *core.Bot, ev *core.Event) bool {
 		return true
 	}
 	if m.perm != nil && !m.perm.BotEnabled(ev.GroupID) {
-		master := bot.Cfg.Bot.MasterID == fmt.Sprintf("%d", ev.UserID)
-		return master
+		return bot.Cfg.Bot.MasterID == ev.UserID
 	}
 	return true
 }
 
 func (m *Manager) Name() string { return "file-manager" }
 
-// Handle 检查消息中的图片/文件, 自动下载保存; 处理文件命令
+// Handle 自动下载保存消息中的图片和文件; 处理文件命令。
+// 平台把图片和文件都作为消息附件下发, 不再有单独的群文件上传通知。
 func (m *Manager) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) bool {
-	// 群文件通过 notice group_upload 上报(不走 message)
-	if ev.Type == "notice" && ev.NoticeType == "group_upload" {
-		if !core.FeatureOn(m.bot.Cfg.Features.GroupFileSave) {
-			return false
-		}
-		// notice 无 message_type, 补上以便 enabled/Reply 按群处理
-		ev.DetailType = "group"
-		if !m.enabled(bot, ev) {
-			return false
-		}
-		return m.handleGroupUpload(bot, ev)
-	}
 	if ev.Type != "message" {
 		return false
 	}
@@ -152,7 +147,7 @@ func (m *Manager) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 	cmd, arg := cmdOfFile(t)
 	switch cmd {
 	case "/files", "/文件列表":
-		bot.Reply(ev, m.renderList())
+		bot.Reply(ev, m.renderList(ev))
 		return true
 	case "/cleanfiles", "/清理文件":
 		m.Cleanup()
@@ -163,88 +158,29 @@ func (m *Manager) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 	}
 	// 自动保存收到的图片/文件(静默保存, 不回复提示)
 	for _, seg := range ev.Message {
-		switch seg.Type {
-		case "image":
-			url, _ := seg.Data["url"].(string)
-			if url != "" {
-				_, _ = m.saveFromURL(url, "", sourceOf(ev))
-				continue
-			}
-			// 无 url 时走 get_image 缓存兜底接收
-			if !core.FeatureOn(m.bot.Cfg.Features.FileFallback) {
-				continue
-			}
-			if fileID, _ := seg.Data["file"].(string); fileID != "" {
-				if _, err := m.SaveImageFromCache(fileID, sourceOf(ev)); err != nil {
-					fmt.Printf("[file] 保存图片失败: %v\n", err)
-				}
-			}
-		case "file":
-			url, _ := seg.Data["url"].(string)
-			name, _ := seg.Data["name"].(string)
-			var saved string
-			var err error
-			if url != "" {
-				saved, err = m.saveFromURL(url, name, sourceOf(ev))
-			} else {
-				// NapCat 私聊文件段常无 url, 用 file_id 走 get_file 兜底接收
-				if !core.FeatureOn(m.bot.Cfg.Features.FileFallback) {
-					continue
-				}
-				fileID := segString(seg.Data, "file", "file_id", "id")
-				if fileID == "" {
-					continue
-				}
-				saved, err = m.SaveFileFromCache(fileID, sourceOf(ev))
-			}
-			if err != nil {
-				fmt.Printf("[file] 保存文件 %s 失败: %v\n", name, err)
-				continue
-			}
-			// 追加提示到 RawMessage, 让后续 AI 服务知道文件已到(文件仍保存, 只是不提示)
-			if !core.FeatureOn(m.bot.Cfg.Features.FileRecvHint) {
-				continue
-			}
-			if name == "" {
-				name = saved
-			}
-			ev.RawMessage += fmt.Sprintf(" [收到文件: %s, 已保存为 %s]", name, saved)
+		if seg.Type != "image" && seg.Type != "file" {
+			continue
 		}
+		url, _ := seg.Data["url"].(string)
+		if url == "" {
+			continue
+		}
+		name, _ := seg.Data["name"].(string)
+		saved, err := m.saveFromURL(url, name, sourceOf(ev))
+		if err != nil {
+			fmt.Printf("[file] 保存附件 %s 失败: %v\n", name, err)
+			continue
+		}
+		if seg.Type != "file" || !core.FeatureOn(m.bot.Cfg.Features.FileRecvHint) {
+			continue
+		}
+		// 追加提示到 RawMessage, 让后续 AI 服务知道文件已到
+		if name == "" {
+			name = saved
+		}
+		ev.RawMessage += fmt.Sprintf(" [收到文件: %s, 已保存为 %s]", name, saved)
 	}
 	return false // 不消费消息, 让后续服务继续处理
-}
-
-// handleGroupUpload 静默保存群上传文件(不在群里提示)
-func (m *Manager) handleGroupUpload(bot *core.Bot, ev *core.Event) bool {
-	name, _ := ev.File["name"].(string)
-	size, _ := ev.File["size"].(float64)
-	urlStr, _ := ev.File["url"].(string)
-	id, _ := ev.File["id"].(string)
-	var saved string
-	var err error
-	if urlStr != "" {
-		saved, err = m.saveFromURL(urlStr, name, sourceOf(ev))
-	} else if id != "" {
-		saved, err = m.SaveFileFromCache(id, sourceOf(ev))
-	} else {
-		err = fmt.Errorf("群文件缺少 url/id")
-	}
-	if err != nil {
-		fmt.Printf("[file] 保存群文件 %s 失败: %v\n", name, err)
-		return true
-	}
-	fmt.Printf("[file] 已保存群文件: %s (%.1f KB)\n", saved, size/1024)
-	return true
-}
-
-// segString 依次取 data 中多个 key 的首个非空 string 值
-func segString(data map[string]interface{}, keys ...string) string {
-	for _, k := range keys {
-		if v, _ := data[k].(string); v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func (m *Manager) handleSendFile(bot *core.Bot, ev *core.Event, arg string) bool {
@@ -254,7 +190,7 @@ func (m *Manager) handleSendFile(bot *core.Bot, ev *core.Event, arg string) bool
 		bot.Reply(ev, "用法: /sendfile <已保存文件名>")
 		return true
 	}
-	path, err := m.ResolvePath(ref)
+	path, err := m.resolveFor(core.WithEvent(context.Background(), ev), ref)
 	if err != nil {
 		bot.Reply(ev, err.Error())
 		return true
@@ -276,8 +212,8 @@ func (m *Manager) handleSendFile(bot *core.Bot, ev *core.Event, arg string) bool
 	return true
 }
 
-func (m *Manager) renderList() string {
-	list := m.List()
+func (m *Manager) renderList(ev *core.Event) string {
+	list := m.listFor(ev)
 	var b strings.Builder
 	b.WriteString("📁 已保存文件")
 	if m.retentionDays > 0 {
@@ -296,11 +232,13 @@ func (m *Manager) renderList() string {
 	return b.String()
 }
 
+// sourceOf 返回事件所属会话的范围目录名, 与工作区的范围命名一致。
 func sourceOf(ev *core.Event) string {
-	if ev.IsGroup() {
-		return fmt.Sprintf("group_%d", ev.GroupID)
+	source, err := workspace.Scope(ev)
+	if err != nil {
+		return ""
 	}
-	return fmt.Sprintf("private_%d", ev.UserID)
+	return source
 }
 
 // cmdOfFile 提取命令首个 token 和参数
@@ -341,6 +279,11 @@ func (m *Manager) saveFromURL(rawURL, hintName, source string) (string, error) {
 	if name == "" {
 		name = filenameFromURL(rawURL)
 	}
+	return m.saveData(data, name, source)
+}
+
+// saveData 所有接收和生成的文件共用范围目录及排他创建逻辑。
+func (m *Manager) saveData(data []byte, name, source string) (string, error) {
 	if name == "" {
 		name = "file_" + time.Now().Format("20060102_150405")
 	}
@@ -348,9 +291,52 @@ func (m *Manager) saveFromURL(rawURL, hintName, source string) (string, error) {
 	name = strings.ReplaceAll(name, "/", "_")
 	name = strings.ReplaceAll(name, "\\", "_")
 
-	path := filepath.Join(m.dir, name)
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	if name == "." || name == ".." {
+		return "", fmt.Errorf("无效文件名")
+	}
+	baseRoot, err := os.OpenRoot(m.dir)
+	if err != nil {
 		return "", err
+	}
+	defer baseRoot.Close()
+	root := baseRoot
+	dir := m.dir
+	if validSource(source) {
+		if err = baseRoot.Mkdir(source, 0o755); err != nil && !os.IsExist(err) {
+			return "", err
+		}
+		info, err := baseRoot.Lstat(source)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("会话文件目录不能为符号链接")
+		}
+		root, err = baseRoot.OpenRoot(source)
+		if err != nil {
+			return "", err
+		}
+		defer root.Close()
+		dir = filepath.Join(m.dir, source)
+	}
+	path := filepath.Join(dir, name)
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if os.IsExist(err) {
+		ext := filepath.Ext(name)
+		name = strings.TrimSuffix(name, ext) + fmt.Sprintf("_%d", time.Now().UnixNano()) + ext
+		path = filepath.Join(dir, name)
+		f, err = root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	}
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return "", writeErr
+	}
+	if closeErr != nil {
+		return "", closeErr
 	}
 
 	m.mu.Lock()
@@ -360,53 +346,12 @@ func (m *Manager) saveFromURL(rawURL, hintName, source string) (string, error) {
 	})
 	m.mu.Unlock()
 	m.saveIndex()
+	if m.workspaces != nil && validSource(source) {
+		if _, err := m.workspaces.SaveAttachment(source, name, data); err != nil {
+			return name, fmt.Errorf("文件已存缓存，但工作区归档失败: %w", err)
+		}
+	}
 	return name, nil
-}
-
-// SaveImageFromCache 通过 get_image 获取缓存图片信息并保存
-func (m *Manager) SaveImageFromCache(fileID, source string) (string, error) {
-	info, err := m.files.GetImage(fileID)
-	if err != nil {
-		return "", err
-	}
-	urlStr, _ := info["url"].(string)
-	if urlStr == "" {
-		return "", fmt.Errorf("图片无 URL")
-	}
-	return m.saveFromURL(urlStr, "", source)
-}
-
-// SaveFileFromCache 通过 get_file 获取文件并保存
-func (m *Manager) SaveFileFromCache(fileID, source string) (string, error) {
-	info, err := m.files.GetFile(fileID)
-	if err != nil {
-		return "", err
-	}
-	// get_file 可能返回本地路径
-	path, _ := info["file"].(string)
-	if path != "" && fileExists(path) {
-		// 复制到本地目录
-		name := filepath.Base(path)
-		dest := filepath.Join(m.dir, name)
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return "", err
-		}
-		if err := os.WriteFile(dest, data, 0o644); err != nil {
-			return "", err
-		}
-		m.mu.Lock()
-		m.index = append(m.index, FileItem{Name: name, Path: dest, Size: int64(len(data)), Source: source, CreatedAt: time.Now().Unix()})
-		m.mu.Unlock()
-		m.saveIndex()
-		return name, nil
-	}
-	// 否则尝试 URL
-	urlStr, _ := info["url"].(string)
-	if urlStr == "" {
-		return "", fmt.Errorf("无法定位文件")
-	}
-	return m.saveFromURL(urlStr, "", source)
 }
 
 // SaveFromPath 将本地路径文件登记进索引(用于上传)
@@ -436,44 +381,139 @@ func (m *Manager) List() []FileItem {
 	return out
 }
 
-// ResolvePath 按名称或路径解析本地文件
+// ResolvePath 按名称或路径解析本地文件(主人视角: 可以访问整个文件根)。
 func (m *Manager) ResolvePath(ref string) (string, error) {
-	// 先尝试直接路径
-	if fileExists(ref) {
-		return ref, nil
+	return m.resolveOwner(ref, "")
+}
+
+// resolveOwner 解析主人给出的文件引用, 顺序:
+//  1. 原样尝试(保留历史行为: 相对 ref 按进程 cwd 解析);
+//  2. 相对且是本地路径时, 依次按文件根 m.dir、当前会话范围目录 join 再试
+//     (与 access.go 给非主人做的 filepath.Join(root, path) 对齐);
+//  3. 查索引; 索引是启动时快照, 本轮外部工具新写进 data/files 的文件不在里面,
+//     所以未命中时做一次 miss 触发的重扫再查。
+//
+// 索引刷新选"miss 触发"而不是 TTL / 目录 mtime: 命中路径零额外 IO; TTL 会有固定
+// 陈旧窗口(刚生成的文件仍取不到), 而 m.dir 的 mtime 不会因 private_<id>/ 里新增
+// 文件而变化, 按目录 mtime 判定还得逐个 stat 子目录。同一个名字连续 miss 用
+// 2 秒负缓存挡住重扫风暴, 避免"每次调用都全量 WalkDir"。
+func (m *Manager) resolveOwner(ref, scopeRoot string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", fmt.Errorf("文件名为空")
 	}
-	// 在索引中查找
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, it := range m.index {
-		if it.Name == ref {
-			return it.Path, nil
+	var tried []string
+	seen := make(map[string]bool)
+	try := func(candidate string) (string, bool) {
+		if candidate == "" || seen[candidate] {
+			return "", false
+		}
+		seen[candidate] = true
+		tried = append(tried, candidate)
+		if fileExists(candidate) {
+			return candidate, true
+		}
+		return "", false
+	}
+
+	if path, ok := try(ref); ok {
+		return path, nil
+	}
+	// 只对本地相对路径做 join; ref 含 ".." 时不拼进文件根, 避免绕出 data/files。
+	if !filepath.IsAbs(ref) && filepath.IsLocal(ref) {
+		if path, ok := try(filepath.Join(m.dir, ref)); ok {
+			return path, nil
+		}
+		if scopeRoot != "" {
+			if path, ok := try(filepath.Join(scopeRoot, ref)); ok {
+				return path, nil
+			}
 		}
 	}
-	return "", fmt.Errorf("未找到文件: %s", ref)
+	if path, ok := m.lookupIndex(ref); ok {
+		return path, nil
+	}
+	if m.shouldRefresh(ref) {
+		m.loadIndex()
+		if path, ok := m.lookupIndex(ref); ok {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("未找到文件: %s（已尝试路径: %s；文件索引里也没有该名字）",
+		ref, strings.Join(tried, ", "))
+}
+
+// lookupIndex 按文件名或相对文件根的路径在索引里查。
+func (m *Manager) lookupIndex(ref string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	wantPath := filepath.ToSlash(ref)
+	for _, it := range m.index {
+		if it.Name == ref {
+			return it.Path, true
+		}
+		if rel, err := filepath.Rel(m.dir, it.Path); err == nil && filepath.ToSlash(rel) == wantPath {
+			return it.Path, true
+		}
+	}
+	return "", false
+}
+
+// shouldRefresh 决定这次 miss 是否要重扫索引: 同名 miss 在 2 秒内只扫一次。
+func (m *Manager) shouldRefresh(ref string) bool {
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+	m.mu.Lock()
+	until, cached := m.missUntil[ref]
+	m.mu.Unlock()
+	if cached && time.Now().Before(until) {
+		return false
+	}
+	m.mu.Lock()
+	m.missUntil[ref] = time.Now().Add(2 * time.Second)
+	m.mu.Unlock()
+	return true
+}
+
+// indexScanCount 返回全量扫描次数(测试证据: 证明不是每次调用都 WalkDir)。
+func (m *Manager) indexScanCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.indexScans
 }
 
 func (m *Manager) loadIndex() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.indexScans++
 	m.index = nil
-	entries, err := os.ReadDir(m.dir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
+	_ = filepath.WalkDir(m.dir, func(path string, e os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if e.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
 		if e.IsDir() {
-			continue
+			return nil
 		}
 		info, err := e.Info()
 		if err != nil {
-			continue
+			return nil
 		}
-		m.index = append(m.index, FileItem{
-			Name: e.Name(), Path: filepath.Join(m.dir, e.Name()),
-			Size: info.Size(), CreatedAt: info.ModTime().Unix(),
-		})
-	}
+		rel, err := filepath.Rel(m.dir, path)
+		if err != nil {
+			return nil
+		}
+		source := ""
+		parts := strings.Split(rel, string(filepath.Separator))
+		if len(parts) > 1 && validSource(parts[0]) {
+			source = parts[0]
+		}
+		m.index = append(m.index, FileItem{Name: e.Name(), Path: path, Source: source, Size: info.Size(), CreatedAt: info.ModTime().Unix()})
+		return nil
+	})
+	m.indexScannedAt = time.Now()
 }
 
 func (m *Manager) saveIndex() {
@@ -492,7 +532,7 @@ func (m *Manager) Tools() []ai.Tool {
 			},
 			Risk: ai.RiskLow,
 			Callback: func(ctx context.Context, args map[string]interface{}) (string, error) {
-				list := m.List()
+				list := m.listFor(core.EventFrom(ctx))
 				if len(list) == 0 {
 					return "暂无已保存的文件", nil
 				}
@@ -509,22 +549,22 @@ func (m *Manager) Tools() []ai.Tool {
 				Name:        "upload_file_to_group",
 				Description: "将本地已保存的文件上传到指定群",
 				Parameters: ai.ToolParameters{Type: "object", Properties: map[string]*ai.ToolParam{
-					"group_id": {Type: "integer", Description: "目标群号"},
+					"group_id": {Type: "string", Description: "目标群的标识"},
 					"name":     {Type: "string", Description: "已保存的文件名(用 list_files 查看)"},
 				}, Required: []string{"group_id", "name"}},
 			},
 			Risk: ai.RiskHigh,
 			Callback: func(ctx context.Context, args map[string]interface{}) (string, error) {
-				gid := int64(args["group_id"].(float64))
-				name := args["name"].(string)
-				path, err := m.ResolvePath(name)
+				gid, _ := args["group_id"].(string)
+				name, _ := args["name"].(string)
+				path, err := m.resolveFor(ctx, name)
 				if err != nil {
 					return err.Error(), nil
 				}
 				if err := m.files.UploadGroupFile(gid, path, filepath.Base(path)); err != nil {
 					return "上传失败: " + err.Error(), nil
 				}
-				return "已上传到群 " + fmt.Sprintf("%d", gid), nil
+				return "已上传到群 " + gid, nil
 			},
 		},
 		{
@@ -543,7 +583,7 @@ func (m *Manager) Tools() []ai.Tool {
 					return "无法获取当前会话", nil
 				}
 				name := args["name"].(string)
-				path, err := m.ResolvePath(name)
+				path, err := m.resolveFor(ctx, name)
 				if err != nil {
 					return err.Error(), nil
 				}
@@ -560,36 +600,17 @@ func (m *Manager) Tools() []ai.Tool {
 				return "已发送文件: " + base, nil
 			},
 		},
-		{
-			Type: "function",
-			Function: ai.ToolFunction{
-				Name:        "get_group_files",
-				Description: "获取指定群根目录的文件列表",
-				Parameters: ai.ToolParameters{Type: "object", Properties: map[string]*ai.ToolParam{
-					"group_id": {Type: "integer", Description: "群号"},
-				}, Required: []string{"group_id"}},
-			},
-			Risk: ai.RiskLow,
-			Callback: func(ctx context.Context, args map[string]interface{}) (string, error) {
-				gid := int64(args["group_id"].(float64))
-				info, err := m.files.GetGroupRootFiles(gid)
-				if err != nil {
-					return "获取失败: " + err.Error(), nil
-				}
-				return fmt.Sprintf("%v", info), nil
-			},
-		},
-		readFileTool(),
-		writeFileTool(),
-		listDirTool(),
+		m.readFileTool(),
+		m.writeFileTool(),
+		m.listDirTool(),
 	}
 }
 
 // readFileTool 读取服务器本地文件
-func readFileTool() ai.Tool {
-	t := ai.NewTool("read_file", "读取服务器上的文本文件内容。可用于查看配置文件、日志、代码等。",
+func (m *Manager) readFileTool() ai.Tool {
+	t := ai.NewTool("read_file", "读取当前会话保存的文本文件。主人还可读取服务器文件。",
 		map[string]*ai.ToolParam{
-			"path":    {Type: "string", Description: "文件绝对路径"},
+			"path":    {Type: "string", Description: "文件名或路径；普通用户仅限当前会话文件目录"},
 			"max_len": {Type: "integer", Description: "最大读取字符数(可选, 默认4000)"},
 		},
 		[]string{"path"},
@@ -602,10 +623,12 @@ func readFileTool() ai.Tool {
 			if v, ok := args["max_len"].(float64); ok && v > 0 {
 				maxLen = int(v)
 			}
-			if !fileExists(path) {
-				return "文件不存在: " + path, nil
+			f, err := m.openFile(ctx, path)
+			if err != nil {
+				return "", err
 			}
-			data, err := os.ReadFile(path)
+			defer f.Close()
+			data, err := io.ReadAll(io.LimitReader(f, 4<<20))
 			if err != nil {
 				return "读取失败: " + err.Error(), nil
 			}
@@ -620,7 +643,7 @@ func readFileTool() ai.Tool {
 }
 
 // writeFileTool 写入/修改服务器文件
-func writeFileTool() ai.Tool {
+func (m *Manager) writeFileTool() ai.Tool {
 	t := ai.NewTool("write_file", "向服务器文件写入内容。若文件不存在则创建, 存在则覆盖。可用于修改配置、创建文件等。",
 		map[string]*ai.ToolParam{
 			"path":    {Type: "string", Description: "文件绝对路径"},
@@ -628,6 +651,9 @@ func writeFileTool() ai.Tool {
 		},
 		[]string{"path", "content"},
 		func(ctx context.Context, args map[string]interface{}) (string, error) {
+			if !m.fullAccess(core.EventFrom(ctx)) {
+				return "", fmt.Errorf("服务器文件写入仅限主人")
+			}
 			path, _ := args["path"].(string)
 			content, _ := args["content"].(string)
 			if path == "" {
@@ -646,22 +672,30 @@ func writeFileTool() ai.Tool {
 			return fmt.Sprintf("✅ 已写入 %s (%d 字符)", path, sz), nil
 		})
 	t.Risk = ai.RiskCritical
+	t.Authorize = func(ctx context.Context, _ map[string]interface{}) error {
+		if !m.fullAccess(core.EventFrom(ctx)) {
+			return fmt.Errorf("服务器文件写入仅限主人")
+		}
+		return nil
+	}
 	return t
 }
 
 // listDirTool 列出目录内容
-func listDirTool() ai.Tool {
-	t := ai.NewTool("list_directory", "列出服务器指定目录下的文件和子目录。",
+func (m *Manager) listDirTool() ai.Tool {
+	t := ai.NewTool("list_directory", "列出当前会话目录的文件和子目录，主人可指定服务器目录。",
 		map[string]*ai.ToolParam{
-			"path": {Type: "string", Description: "目录路径(可选, 默认 /root)"},
+			"path": {Type: "string", Description: "目录路径(可选, 默认当前会话文件目录，主人默认文件缓存目录)"},
 		},
 		nil,
 		func(ctx context.Context, args map[string]interface{}) (string, error) {
 			path, _ := args["path"].(string)
-			if path == "" {
-				path = "/root"
+			f, err := m.openFile(ctx, path)
+			if err != nil {
+				return "", err
 			}
-			entries, err := os.ReadDir(path)
+			defer f.Close()
+			entries, err := f.ReadDir(-1)
 			if err != nil {
 				return "读取目录失败: " + err.Error(), nil
 			}

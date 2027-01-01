@@ -10,19 +10,19 @@ import (
 
 // Persona 人设状态(可自我优化)
 type Persona struct {
-	Base      string         `json:"base"`       // 基础人设(静态)
-	Style     string         `json:"style"`      // 当前说话风格(可优化)
-	Traits    []string       `json:"traits"`     // 性格特质(可优化)
-	Rules     []string       `json:"rules"`      // 行为准则(可优化)
-	Learnings []Learning     `json:"learnings"`  // 自我优化学习记录
-	UpdatedAt int64          `json:"updated_at"`
+	Base      string     `json:"base"`      // 基础人设(静态)
+	Style     string     `json:"style"`     // 当前说话风格(可优化)
+	Traits    []string   `json:"traits"`    // 性格特质(可优化)
+	Rules     []string   `json:"rules"`     // 行为准则(可优化)
+	Learnings []Learning `json:"learnings"` // 自我优化学习记录
+	UpdatedAt int64      `json:"updated_at"`
 }
 
 // Learning 一条自我优化记录
 type Learning struct {
-	Content   string `json:"content"`   // 优化内容(如"用户更喜欢简短回复")
-	Kind      string `json:"kind"`      // style / trait / rule
-	Source    string `json:"source"`    // 来源(对话/用户反馈)
+	Content   string `json:"content"` // 优化内容(如"用户更喜欢简短回复")
+	Kind      string `json:"kind"`    // style / trait / rule
+	Source    string `json:"source"`  // 来源(对话/用户反馈)
 	CreatedAt int64  `json:"created_at"`
 }
 

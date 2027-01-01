@@ -1,0 +1,50 @@
+name: CI
+
+# 最小地基流水线: 只验证 go build / go vet / go test 三条命令全绿,
+# 不打包、不发布、不接触任何真实平台凭据。
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # 版本以 go.mod 的 go 指令为唯一来源, 避免两处版本漂移。
+          go-version-file: go.mod
+          cache: true
+
+      # 与 AGENTS.md 里记录的本机构建命令保持一致; GitHub runner 在境外也能正常走
+      # goproxy.cn(它同时是 sum.golang.org 校验和数据库的公共代理), 所以不省略。
+      - name: go build
+        run: go build ./...
+        env:
+          GOPROXY: https://goproxy.cn,direct
+
+      - name: go vet
+        run: go vet ./...
+        env:
+          GOPROXY: https://goproxy.cn,direct
+
+      - name: go test
+        run: go test ./...
+        env:
+          GOPROXY: https://goproxy.cn,direct
+
+  race:
+    name: Race detector (linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.5'
+      - name: Test with -race
+        run: go test -race ./adapter/... ./core/... ./services/... ./store/...

@@ -15,32 +15,23 @@ import (
 )
 
 type fakeFC struct {
-	getFile      map[string]interface{} // GetFile 返回数据
-	getImage     map[string]interface{} // GetImage 返回数据
-	privateFiles []string               // 记录 UploadPrivateFile 的文件名
+	groupFiles   []string // 记录 UploadGroupFile 的文件名
+	privateFiles []string // 记录 UploadPrivateFile 的文件名
 }
 
-func (f *fakeFC) GetImage(file string) (map[string]interface{}, error) { return f.getImage, nil }
-func (f *fakeFC) GetFile(file string) (map[string]interface{}, error)  { return f.getFile, nil }
-func (f *fakeFC) DownloadFile(url, threadCount string) (map[string]interface{}, error) {
-	return map[string]interface{}{"file": "/tmp/x"}, nil
-}
-func (f *fakeFC) UploadGroupFile(groupID int64, file, name string) error { return nil }
-func (f *fakeFC) UploadPrivateFile(userID int64, file, name string) error {
-	f.privateFiles = append(f.privateFiles, name)
+func (f *fakeFC) UploadGroupFile(groupID string, file, name string) error {
+	f.groupFiles = append(f.groupFiles, name)
 	return nil
 }
-func (f *fakeFC) GetGroupRootFiles(groupID int64) (map[string]interface{}, error) {
-	return map[string]interface{}{"files": []interface{}{}}, nil
-}
-func (f *fakeFC) GetGroupFilesByFolder(groupID, folderID int64) (map[string]interface{}, error) {
-	return nil, nil
+func (f *fakeFC) UploadPrivateFile(userID string, file, name string) error {
+	f.privateFiles = append(f.privateFiles, name)
+	return nil
 }
 
 type fakeSender struct{}
 
-func (f *fakeSender) SendGroupMsg(gid, uid int64, msg []core.Segment) error { return nil }
-func (f *fakeSender) SendPrivateMsg(uid int64, msg []core.Segment) error    { return nil }
+func (f *fakeSender) SendGroupMsg(gid, uid string, msg []core.Segment) error { return nil }
+func (f *fakeSender) SendPrivateMsg(uid string, msg []core.Segment) error    { return nil }
 
 func newTestManager(t *testing.T) (*Manager, *core.Bot, *perm.Store, *fakeFC) {
 	t.Helper()
@@ -53,6 +44,7 @@ func newTestManager(t *testing.T) (*Manager, *core.Bot, *perm.Store, *fakeFC) {
 	}
 	fc := &fakeFC{}
 	m := New(dir, bot, fc, pst, 0)
+	t.Cleanup(func() { m.Close(); pst.Close(); bot.Shutdown() })
 	return m, bot, pst, fc
 }
 
@@ -70,7 +62,7 @@ func TestSaveFromURL(t *testing.T) {
 	if name != "test.txt" {
 		t.Fatalf("name = %q, want test.txt", name)
 	}
-	if !fileExists(filepath.Join(m.dir, name)) {
+	if !fileExists(filepath.Join(m.dir, "private_100", name)) {
 		t.Fatal("文件未保存")
 	}
 	list := m.List()
@@ -88,9 +80,9 @@ func TestAutoSaveImageSegment(t *testing.T) {
 	m, bot, pst, _ := newTestManager(t)
 	_ = pst
 	// 群默认关闭, 需先启用才能触发自动保存
-	pst.SetGroupBot(123, true)
+	pst.SetGroupBot("123", true)
 	ev := &core.Event{
-		Type: "message", DetailType: "group", GroupID: 123, UserID: 456,
+		Type: "message", DetailType: "group", GroupID: "123", UserID: "456",
 		Message: []core.Segment{{Type: "image", Data: map[string]interface{}{"url": srv.URL + "/pic.png"}}},
 	}
 	m.Handle(context.Background(), bot, ev)
@@ -102,9 +94,9 @@ func TestAutoSaveImageSegment(t *testing.T) {
 func TestDisabledGroupSilence(t *testing.T) {
 	m, bot, pst, _ := newTestManager(t)
 	// 关闭群
-	pst.SetGroupBot(123, false)
+	pst.SetGroupBot("123", false)
 	ev := &core.Event{
-		Type: "message", DetailType: "group", GroupID: 123, UserID: 456,
+		Type: "message", DetailType: "group", GroupID: "123", UserID: "456",
 		Message: []core.Segment{{Type: "image", Data: map[string]interface{}{"url": "http://x/f.png"}}},
 	}
 	m.Handle(context.Background(), bot, ev)
@@ -113,7 +105,7 @@ func TestDisabledGroupSilence(t *testing.T) {
 	}
 	// 主人例外
 	ev2 := &core.Event{
-		Type: "message", DetailType: "group", GroupID: 123, UserID: 1000001,
+		Type: "message", DetailType: "group", GroupID: "123", UserID: "1000001",
 		Message: []core.Segment{{Type: "text", Data: map[string]interface{}{"text": "/files"}}},
 	}
 	m.Handle(context.Background(), bot, ev2)
@@ -181,48 +173,48 @@ func TestCleanupRetention(t *testing.T) {
 	}
 }
 
-// 私聊文件段无 url 时, 应走 get_file fallback 保存, 并追加提示到 RawMessage
-func TestPrivateFileSegmentFallback(t *testing.T) {
-	m, bot, _, fc := newTestManager(t)
-	// get_file 返回本地路径
-	src := filepath.Join(t.TempDir(), "report.pdf")
-	os.WriteFile(src, []byte("pdf-bytes"), 0o644)
-	fc.getFile = map[string]interface{}{"file": src}
+// 私聊文件附件应按下载地址保存, 并追加提示到 RawMessage
+func TestPrivateFileSegmentSaved(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("pdf-bytes"))
+	}))
+	defer srv.Close()
 
+	m, bot, _, _ := newTestManager(t)
 	ev := &core.Event{
-		Type: "message", DetailType: "private", UserID: 100,
+		Type: "message", DetailType: "private", UserID: "100",
 		Message: []core.Segment{{Type: "file", Data: map[string]interface{}{
-			"file_id": "abc123", "name": "report.pdf", "size": float64(9),
+			"url": srv.URL + "/report.pdf", "name": "report.pdf", "size": int64(9),
 		}}},
 	}
 	m.Handle(context.Background(), bot, ev)
 
 	list := m.List()
 	if len(list) != 1 || list[0].Name != "report.pdf" {
-		t.Fatalf("get_file fallback 保存失败, 列表 = %v", list)
+		t.Fatalf("文件附件保存失败, 列表 = %v", list)
 	}
 	if !strings.Contains(ev.RawMessage, "[收到文件: report.pdf, 已保存为 report.pdf]") {
 		t.Fatalf("RawMessage 未追加提示: %q", ev.RawMessage)
 	}
 }
 
-// 群文件 notice group_upload 应自动保存并回复提示
-func TestGroupUploadNotice(t *testing.T) {
+// 群消息里的文件附件应自动保存到群的目录
+func TestGroupFileAttachmentSaved(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("group-file-bytes"))
 	}))
 	defer srv.Close()
 
 	m, bot, pst, _ := newTestManager(t)
-	pst.SetGroupBot(123, true)
+	pst.SetGroupBot("123", true)
 	ev := &core.Event{
-		Type: "notice", NoticeType: "group_upload", GroupID: 123, UserID: 456,
-		File: map[string]interface{}{
-			"id": "fid1", "name": "data.zip", "size": float64(2048), "url": srv.URL + "/data.zip",
-		},
+		Type: "message", DetailType: "group", GroupID: "123", UserID: "456",
+		Message: []core.Segment{{Type: "file", Data: map[string]interface{}{
+			"url": srv.URL + "/data.zip", "name": "data.zip", "size": int64(2048),
+		}}},
 	}
-	if !m.Handle(context.Background(), bot, ev) {
-		t.Fatal("group_upload 应被消费")
+	if m.Handle(context.Background(), bot, ev) {
+		t.Fatal("文件保存不应消费消息")
 	}
 	list := m.List()
 	if len(list) != 1 || list[0].Name != "data.zip" {
@@ -236,7 +228,9 @@ func TestGroupUploadNotice(t *testing.T) {
 // send_file 工具私聊分支: 应调用 UploadPrivateFile
 func TestSendFileToolPrivate(t *testing.T) {
 	m, _, _, fc := newTestManager(t)
-	p := filepath.Join(m.dir, "x.txt")
+	dir := filepath.Join(m.dir, "private_100")
+	os.MkdirAll(dir, 0o755)
+	p := filepath.Join(dir, "x.txt")
 	os.WriteFile(p, []byte("x"), 0o644)
 	m.loadIndex()
 
@@ -250,7 +244,7 @@ func TestSendFileToolPrivate(t *testing.T) {
 		t.Fatal("未找到 send_file 工具")
 	}
 
-	ev := &core.Event{Type: "message", DetailType: "private", UserID: 100}
+	ev := &core.Event{Type: "message", DetailType: "private", UserID: "100"}
 	ctx := core.WithEvent(context.Background(), ev)
 	out, err := cb(ctx, map[string]interface{}{"name": "x.txt"})
 	if err != nil {

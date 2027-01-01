@@ -17,14 +17,16 @@ type PersonaManager struct {
 	store    *persona.Store
 	bot      *core.Bot
 	cfg      *core.Config
-	msgCount map[int64]int
+	msgCount map[string]int
 	mu       sync.Mutex
+	// 历史 persona.rules 不再注入, 只提示一次, 避免每条请求刷日志。
+	rulesWarn sync.Once
 	// 由 Service 注入的 LLM 调用函数
 	llm func(ctx context.Context, prompt string) (string, error)
 }
 
 func NewPersonaManager(st *persona.Store, bot *core.Bot, cfg *core.Config) *PersonaManager {
-	return &PersonaManager{store: st, bot: bot, cfg: cfg, msgCount: map[int64]int{}}
+	return &PersonaManager{store: st, bot: bot, cfg: cfg, msgCount: map[string]int{}}
 }
 
 // SetLLM 注入 LLM 调用函数
@@ -47,14 +49,24 @@ func (m *PersonaManager) SetBase(base string) error {
 	return m.store.Save(p)
 }
 
-// InjectPrompt 将人设注入 system prompt
-func (m *PersonaManager) InjectPrompt(base string) string {
+// Block 返回当前人设文本块；没有人设内容时返回空串。
+// 只输出身份、称呼、性格、语气。persona.rules(行为准则)属于纪律层, 不再注入;
+// 历史数据保留在 persona.json, 首次遇到时 WARN 提示迁移到 prompts/*.md。
+func (m *PersonaManager) Block() string {
 	p, err := m.store.Load()
 	if err != nil || p == nil {
-		return base
+		return ""
+	}
+	if len(p.Rules) > 0 {
+		m.rulesWarn.Do(func() {
+			preview := strings.Join(p.Rules, " | ")
+			if r := []rune(preview); len(r) > 160 {
+				preview = string(r[:160]) + "…"
+			}
+			log.Printf("[persona] WARN persona.rules 有 %d 条行为准则不再注入（纪律只在 prompts/work.md、prompts/code.md；数据仍保留在 persona.json）: %s", len(p.Rules), preview)
+		})
 	}
 	var b strings.Builder
-	b.WriteString("=== 你的设定(人设) ===\n")
 	if p.Base != "" {
 		b.WriteString(p.Base + "\n")
 	}
@@ -64,20 +76,26 @@ func (m *PersonaManager) InjectPrompt(base string) string {
 	if len(p.Traits) > 0 {
 		b.WriteString("性格特质: " + strings.Join(p.Traits, ", ") + "\n")
 	}
-	if len(p.Rules) > 0 {
-		b.WriteString("行为准则:\n")
-		for _, r := range p.Rules {
-			b.WriteString("- " + r + "\n")
-		}
-	}
 	if b.Len() == 0 {
+		return ""
+	}
+	return "=== 你的设定(人设) ===\n" + b.String()
+}
+
+// InjectPrompt 将人设注入 system prompt
+func (m *PersonaManager) InjectPrompt(base string) string {
+	block := m.Block()
+	if block == "" {
 		return base
 	}
-	return base + "\n\n" + b.String()
+	if base == "" {
+		return block
+	}
+	return base + "\n\n" + block
 }
 
 // MaybeSelfImprove 每隔N条消息反思一次对话, 自我优化人设
-func (m *PersonaManager) MaybeSelfImprove(ctx context.Context, groupID int64, recentConversation string) {
+func (m *PersonaManager) MaybeSelfImprove(ctx context.Context, groupID string, recentConversation string) {
 	if !m.cfg.Persona.SelfImprove {
 		return
 	}
@@ -115,6 +133,9 @@ func (m *PersonaManager) selfImprove(ctx context.Context, recentConversation str
 	msg, err := m.llm(ctx, prompt)
 	if err != nil {
 		log.Printf("[persona] 自我优化失败: %v", err)
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 

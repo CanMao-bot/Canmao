@@ -1,19 +1,35 @@
 bot:
-  name: "罐头喵"      # bot 显示名
-  master_id: "YOUR_QQ_ID"   # 主人QQ(最高权限)
-  admin_ids: []          # 额外管理员
+  name: "小炎"        # bot 显示名(示例)；按你的机器人实际昵称填写
+  # 主人与管理员的标识: 在 QQ 开放平台机器人中, 用户与群使用 openid(字符串), 不是 QQ 号。
+  # 让对应用户向机器人发一条消息, 通过 /whoami 查看其 openid 后填入。
+  master_id: "YOUR_MASTER_OPENID"   # 主人(最高权限)
+  admin_ids: []          # 额外管理员(openid)
   prefix: "/"
-  long_message_forward: true     # 长消息用合并转发发送
-  long_message_threshold: 200    # 超过此字符数(约200汉字即霸屏)使用合并转发
+  timezone_name: "Asia/Shanghai"  # 时间表述与计算使用的 IANA 时区；默认北京时间
 
-onebot:
-  ws_url: "ws://127.0.0.1:3001"
-  token: "YOUR_ONE_BOT_TOKEN"
-  self_id: "YOUR_BOT_QQ_ID"
+# 群主/超管与主人同权后的四项安全开关。全部默认 false 表示仍仅主人可用；
+# 只有明确改成 true 才会把这些能力交给群主与配置超管。
+privilege:
+  owner_provider_admin: false    # /provider 增删改 API 密钥/端点
+  owner_exempt_approval: false   # 工具免人工审批
+  owner_file_access: false       # 工作区外全盘文件访问
+  owner_critical_approval: false # RiskCritical(极危)操作批准权
+
+# QQ 官方机器人开放平台(q.qq.com)的接入凭据, 不再依赖 NapCat/OneBot。
+qqbot:
+  app_id: "YOUR_QQ_BOT_APP_ID"     # 机器人 AppID
+  secret: "YOUR_QQ_BOT_APP_SECRET"  # 机器人 AppSecret
+  sandbox: false                     # true 时使用平台沙箱环境
+  full_group_msg: false              # 实验开关：identify 额外声明 1<<31。实测未授权会被 4009 拒绝并陷入退避；全量群消息请用管理端「接收所有消息」+ 1<<25
 
 data:
   dir: "./data"
   file_retention_days: 7    # 缓存文件保留天数, 0=不自动清理
+
+workspace:
+  enabled: true       # 每个QQ群一个持久共享工作区；私聊按用户独立
+  dir: ""             # 空值使用data.dir/workspaces，附件自动归档到attachments/
+  rg_binary: "rg"      # ripgrep可执行文件，可配置绝对路径
 
 ai:
   # 以下三项作为"初始默认提供商"在首次启动时导入 data/providers.json,
@@ -21,40 +37,88 @@ ai:
   base_url: "https://api.deepseek.com/v1"   # OpenAI 兼容接口
   api_key: "YOUR_API_KEY"  # 你的 API Key
   model: "deepseek-chat"
+  reasoning_effort: ""    # 传给模型的思考强度，例如 max；空值省略，须由当前提供商支持
+  # thinking_enabled: true # 支持thinking.type的提供商可显式启用；省略时不发送thinking字段
+  command_review: manual # Non-owner: manual or ai; the authenticated owner bypasses reviews.
+  image_mode: native     # native=当前模型直接看原图；纯文本模型选 caption 并配置 memory.vision_model
+  # 身份与语气覆盖（可选）。这里只写“你是谁、说话什么风格”，两三行即可；
+  # 不要写工作方式、工具、审批、输出格式或安全规则——那些属于
+  # prompts/work.md、prompts/code.md 和程序生成的运行时安全段。
+  # 写在这里的规则行会被忽略并在启动时打 WARN；留空则完全使用 persona。
+  # 边界说明见 docs/prompt-layers.md。
   system_prompt: |
-    你是一个运行在 QQ 群里的智能助手, 名字叫 罐头喵。
-    回答要简洁、友好, 使用中文。
-    你可以使用提供的工具来帮助用户, 但不要滥用。
-
-    工作方式:
-    1. 当用户请求的信息不完整时, 使用 ask_user 工具一次性提出所有需要确认的问题, 等用户统一回答后再继续。
-    2. 调用工具执行具体操作。涉及发送消息、修改数据等操作会经过人工审核, 无需你额外询问。
-    3. 回答要直接给出结果, 不要长篇解释过程。
+    你是运行在 QQ 里的助手，中文回答，语气自然。
+  mode_default: work        # 默认会话模式: work(工作) / code(代码); 会话内可用 /mode 或 switch_mode 切换
+  mode_locked: []           # 这些群的群标识不允许切换模式, 例: ["GROUP_OPENID"]
+  prompt_dir: "./prompts"   # 提示词目录(相对配置文件); work.md/code.md 支持 fsnotify 热加载
   max_tokens: 2048
   temperature: 0.7
   timeout: 120
-  default_on: false
-  max_history: 200        # 每个会话保留的历史消息数
+  default_on: false       # 兼容旧配置；群AI始终需主人在目标群 /ai on 显式授权
+  max_history: 200        # 历史消息超过此数量时归纳旧消息，保留摘要与近期消息
   session_mode: merged    # 群会话模式: merged=全群合并 / separate=按用户独立
-  mention_only: false
-  reply_probability: 0
-  context_window: 65536   # 模型上下文窗口(token), 压缩阈值取此值的 95%
-  compact_token: 0        # 显式指定压缩阈值(优先级高于 context_window), 0=自动
-  max_iterations: 200     # Agent 工具调用最大轮数
+  mention_only: false     # 全局触发默认值；主人可用 /ai mention on|off 分群覆盖
+  reply_probability: 0   # 主人可用 /ai probability 0到1 分群覆盖
+  # 已废弃(B21)：不再参与上下文窗口解析。旧配置里的值会被忽略并在启动时提示；
+  # 未收录模型改用下面的 default_context_window。
+  # context_window: 65536
+  default_context_window: 1048576  # 未收录模型的上下文窗口(显示来源为“默认”)
+  # models.dev 模型元数据目录：补齐上下文窗口/输出上限/是否对话模型/公开牌价。
+  # 只做后台缓存与定时刷新，不阻塞启动；失败自动降级到内置表与默认值。
+  models_dev:
+    enabled: true                  # false=完全不联网
+    url: "https://models.dev/api.json"
+    proxy: ""                      # 显式代理，如 http://127.0.0.1:7890；空=先复用当前 provider 的代理，再不行直连(不读 HTTP_PROXY)
+    timeout_seconds: 20            # 单次拉取硬超时
+    refresh_hours: 24              # 定时刷新间隔；也可用 /models refresh 手动刷新
+    dir: ""                        # 空=data.dir/modelsdev
+    providers:                     # 本地 provider 名 → models.dev provider key
+      token-plan: alibaba-token-plan
+      qwen: alibaba
+      moonshot: moonshotai
+      zhipu: z-ai
+    group_context_limit: 15           # @ 回复时注入的群聊背景条数(0=默认15)
+    group_context_window_minutes: 30  # 群聊背景的时间窗(0=默认30分钟)
+  compact_token: 0        # 可降低自动压缩阈值；上限受实际请求预算约束，0=自动
+  max_iterations: 500     # Agent 工具调用最大轮数（子代理 API 请求轮次 500 起步）
   tool_result_max: 3000   # 工具结果最大字符数(超出截断)
+  tool_timeout: 120       # 单个工具调用的硬超时(秒)
+  tool_background_seconds: 20  # run_command 超过该秒数自动转后台并立刻返回 task_id；负数=关闭
+  tool_background_max: 4       # 同时运行的后台工具上限；槽位满时该次调用继续同步等待
+  subagent_retry_attempts: 2   # 子代理单次模型调用失败后的重试次数(429/5xx/网络/空正文)
+  subagent_retry_base_ms: 800  # 重试退避基数(毫秒)；429 用更长固定倍数，5xx 指数退避
+  report_file_threshold: 500  # 最终回复超过该字符数(或20行)写成工作区 reports/*.md 附件; 0=默认500
+  report_file_ext: md     # 报告扩展名 md|txt, 默认 md(历史偏好曾是 txt, B9 起改回 md)
+  usage_max_rows: 0       # 用量默认不清理；正数按时间保留最新 N 次调用，含失败样本
+  usage_queue_size: 256   # 有界后台写库队列；队满丢弃，/usage 显示本进程丢弃/失败计数
+
+progress:
+  enabled: true           # 长任务中间播报(复用同一条入站消息的递增 msg_seq)
+  after_seconds: 8        # 后台计时器兜底: 超过该秒数仍未播报就自动播一次
+  throttle_seconds: 8     # 两条普通播报的最小间隔
+  max_per_turn: 3         # 单 turn 播报硬上限
+  group_max_per_turn: 1   # 群聊普通播报更严; 失败/超时/审批拒绝仍会播报
 
 memory:
   enabled: true                       # 记忆机制开关
   embed_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"  # 向量化 API
   embed_api_key: "YOUR_DASHSCOPE_API_KEY"
   embed_model: "text-embedding-v4"    # 向量模型
-  recall_limit: 5
-  vision_model: "qwen3.6-flash"       # 识图转述模型
+  recall_limit: 5                    # 当前用户与会话，最多20条/1800字；无向量服务时本地检索
+  files_dir: ""                      # 文件型记忆根目录(MEMORY.md/daily/digest/index)；空=data.dir/memory
+  vision_model: ""                   # 仅 ai.image_mode=caption 时填写可用的识图转述模型
+  auto_enabled: true                 # 每 N 轮在后台把对话蒸馏成 daily 主题笔记(不占用主回复链路)
+  auto_interval: 5                   # 自动蒸馏间隔(用户发言轮次)；/笔记 可随时手动触发
+  auto_model: ""                     # 蒸馏专用小模型；空=当前默认模型(建议填便宜的小模型/低推理档)
 
 mood:
   enabled: true
-  proactive: true     # 主动回复开关(每N条群消息后按心情决定是否搭话)
-  every_n: 10
+  proactive: true     # 适度参与群聊，后台合并消息后一次判断并拟稿
+  every_n: 10         # 仅既有心情自主管理操作的检查间隔，插话不按条数触发
+  interject_quiet_seconds: 6    # 新话题安静6秒后评估，期间的新消息会合并
+  interject_max_wait_seconds: 20 # 持续聊天最多合并20秒再评估
+  interject_timeout_seconds: 45 # 判断和拟稿共用时限，不阻塞正常回复
+  interject_hourly_limit: 6     # 每群滚动一小时上限，关怀也计入
   remember_tool: true # 给 AI 主动记忆工具(remember)
   cooldown_min_minutes: 5    # 插话冷却最小分钟(普通搭话后)
   cooldown_max_minutes: 15   # 插话冷却最大分钟(实际取 min~max 随机区间, 防刷屏更自然)
@@ -66,16 +130,18 @@ mood:
 persona:
   enabled: true
   base: |
-    你是一个叫 罐头喵 的智能助手, 性格友善、幽默、有耐心。
-    你说话简洁自然, 偶尔带点轻松的语气, 但不会过度卖萌。
-    你乐于助人, 善于倾听, 尊重每位用户。
+    你是一只开朗、直爽、话短的小狐狸，名字叫小炎。
+    遇到问题先给结论，不绕弯子；偶尔俏皮，但不卖萌、不油腻。
+    你和用户相处得像熟人：轻松、坦诚，不端着，也不刻意讨好。
   self_improve: true  # 自我优化: 从对话中学习用户偏好调整人设
   improve_every: 20
 
 web:
   enabled: true                       # Web 搜索/爬取/浏览器能力
-  proxy: ""                           # 访问国外网站走代理, 例: http://127.0.0.1:7890
+  proxy: ""                           # 访问国外网站走代理, 例: http://YOUR_PROXY_HOST:YOUR_PROXY_PORT
   browser_path: "./scripts/browser.py" # Playwright 脚本路径
+  desktop_path: "./scripts/desktop.py" # 桌面截图脚本路径
+  python: ""                          # Python解释器路径；空值自动查找python3/python/py
 
 sched:
   enabled: true        # 定时任务服务
@@ -109,7 +175,11 @@ mcp:
       enabled: false
 
 skills:
-  dir: "./skills"
+  dir: "./skills"              # 随程序提供的只读技能
+  learned_dir: "./data/skills" # AI 自建/云仓库安装的技能；空=data.dir/skills
+  registry_url: "https://clawhub.ai" # 云技能仓库（ClawHub 公共 API）
+  proxy: ""                    # 访问云仓库的代理，空=直连
+  timeout_seconds: 30
 
 plugin:
   dir: "./plugins"
@@ -117,14 +187,25 @@ plugin:
 group_request:
   enabled: true   # 入群申请管理(bot 是群管理时生效)
 
+community:
+  enabled: true           # 菜单、娱乐、分群与群管；无需配置 AI 模型
+  timezone: "Asia/Shanghai"
+  default_mode: "separate" # separate 分群 / global 全局共享；切换保留各套数据
+  transfer_fee_bps: 0     # 转账手续费，100=1%，最高1000=10%
+
+dsh_bridge:               # 与 DSH（DeepSeek Harness）的单向控制桥接
+  enabled: true           # 本机需安装 dsh-canmao-bridge 插件；仅主人/管理员可用
+  listen_addr: "127.0.0.1:39872"   # 接收 DSH 任务完成唤醒的回调监听地址
+  dsh_url: "http://127.0.0.1:39871" # DSH 桥接地址；端口漂移时自动读 endpoint.json
+  token_file: ""          # 共享令牌文件；空=data.dir/dsh-bridge/token（DSH 侧填同一路径）
+  timeout_seconds: 20     # 调用 DSH 桥接的超时秒数
+
 features:                 # 细粒度功能开关, 缺省(不写)均为开启
   quote: true           # 引用消息注入 + view_message 工具
-  at_parse: true        # 收到的 @ 解析为 [@昵称(QQ)]
-  at_send: true         # 回复中 [@QQ号] 转为真实 at
-  file_fallback: true   # 私聊文件/图片无url时兜底接收
-  group_file_save: true # 群文件自动保存
+  at_parse: true        # 收到的 @ 解析为 [@昵称(标识)]
+  at_send: true         # 回复中 [@标识] 标记按昵称输出为 @昵称(平台不支持真正@成员)
   file_recv_hint: true  # 收到文件提示 AI
   silent_deny: true     # 群内无权限命令静默
   env_inject: true      # 群上下文注入[当前环境]
   group_meta: true      # 群 meta 信息 + get_member_info 工具
-  msg_timestamp: true   # 历史消息时间戳
+  msg_timestamp: true   # 独立的历史消息时间索引，不添加到助手回复正文

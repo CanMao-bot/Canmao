@@ -20,10 +20,10 @@ func TestEstimateTokens(t *testing.T) {
 		in   string
 		want int
 	}{
-		{"你好世界", 4},                                  // 4 个中文字 = 4
-		{"hello world", 2},                              // 11 字符 / 4 = 2
-		{"", 0},                                         // 空
-		{"你好 hello 世界 world", 4 + 13/4},               // 4 + 3
+		{"你好世界", 4},                     // 4 个中文字 = 4
+		{"hello world", 2},              // 11 字符 / 4 = 2
+		{"", 0},                         // 空
+		{"你好 hello 世界 world", 4 + 13/4}, // 4 + 3
 	}
 	for _, c := range cases {
 		got := estimateTokens(c.in)
@@ -42,7 +42,7 @@ func TestSessionStoreLifecycle(t *testing.T) {
 	defer st.Close()
 
 	// 首次获取自动创建
-	s1, err := st.GetCurrent("private", 0, 10001, "会话A")
+	s1, err := st.GetCurrent("private", "", "10001", "会话A")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +52,7 @@ func TestSessionStoreLifecycle(t *testing.T) {
 
 	// 追加
 	st.Append(s1.ID, []session.Message{{Role: "user", Content: "hi"}}, 10)
-	s2, _ := st.GetCurrent("private", 0, 10001, "")
+	s2, _ := st.GetCurrent("private", "", "10001", "")
 	if s2.ID != s1.ID {
 		t.Fatal("GetCurrent 应返回同一会话")
 	}
@@ -61,17 +61,17 @@ func TestSessionStoreLifecycle(t *testing.T) {
 	}
 
 	// 新建会话并切换
-	s3, err := st.Create("private", 0, 10001, "会话B")
+	s3, err := st.Create("private", "", "10001", "会话B")
 	if err != nil {
 		t.Fatal(err)
 	}
-	cur, _ := st.GetCurrent("private", 0, 10001, "")
+	cur, _ := st.GetCurrent("private", "", "10001", "")
 	if cur.ID != s3.ID {
 		t.Fatalf("当前会话应为新会话 %d, got %d", s3.ID, cur.ID)
 	}
 
 	// 列表
-	list, _ := st.List("private", 0, 10001)
+	list, _ := st.List("private", "", "10001")
 	if len(list) != 2 {
 		t.Fatalf("会话数 = %d, want 2", len(list))
 	}
@@ -97,27 +97,38 @@ func TestCompactThreshold(t *testing.T) {
 	if svc.compactThreshold() != 9999 {
 		t.Fatalf("compactThreshold = %d, want 9999", svc.compactThreshold())
 	}
-	// 未显式配置 CompactToken 时按上下文窗口的 95%
-	cfg2 := coreCfgDefault() // MaxTokens=2048, ContextWindow=0 -> 默认 64000
+	// B21 语义：未收录模型走 ai.default_context_window(默认 1048576)，
+	// 不再回退写死的 64000。预算 = min(窗口*70%, 窗口-output-窗口/20)，
+	// 压缩阈值 = 预算*80% = 734003*0.8 = 587202。
+	cfg2 := &core.Config{AI: core.AIConfig{MaxTokens: 2048, DefaultContextWindow: 1048576}}
 	svc2 := &Service{cfg: cfg2, models: NewModelRegistry(&cfg2.AI)}
-	if svc2.compactThreshold() != 60800 {
-		t.Fatalf("compactThreshold = %d, want 60800 (64000*95%%)", svc2.compactThreshold())
+	if svc2.compactThreshold() != 587202 {
+		t.Fatalf("compactThreshold = %d, want 587202", svc2.compactThreshold())
 	}
-	// 显式上下文窗口
-	cfg3 := &core.Config{AI: core.AIConfig{ContextWindow: 128000}}
+	// 显式设置默认窗口
+	cfg3 := &core.Config{AI: core.AIConfig{DefaultContextWindow: 128000}}
 	svc3 := &Service{cfg: cfg3, models: NewModelRegistry(&cfg3.AI)}
-	if svc3.compactThreshold() != 121600 {
-		t.Fatalf("compactThreshold = %d, want 121600 (128000*95%%)", svc3.compactThreshold())
+	if svc3.compactThreshold() != 71680 {
+		t.Fatalf("compactThreshold = %d, want 71680", svc3.compactThreshold())
 	}
-	// 切换到已知模型自动更新上下文窗口
-	cfg4 := &core.Config{AI: core.AIConfig{ContextWindow: 64000}}
-	svc4 := &Service{cfg: cfg4, models: NewModelRegistry(&cfg4.AI)}
-	// 用已知模型名直接验证上下文窗口推导
+	// 内置表命中不受默认值影响
 	_ = knownContextWindows["gpt-4o"]
 	if got := knownContextWindows["gpt-4o"]; got != 128000 {
 		t.Fatalf("gpt-4o 上下文窗口 = %d, want 128000", got)
 	}
-	if got := svc4.models.ContextWindow(); got != 64000 {
-		t.Fatalf("未设置模型时 ContextWindow = %d, want 64000", got)
+	// 旧字段 ai.context_window 已废弃：即使配了 64000 也不再影响未收录模型。
+	cfg4 := &core.Config{AI: core.AIConfig{ContextWindow: 64000}}
+	svc4 := &Service{cfg: cfg4, models: NewModelRegistry(&cfg4.AI)}
+	if got := svc4.models.ContextWindow(); got != 1048576 {
+		t.Fatalf("废弃 context_window 仍生效: ContextWindow = %d, want 1048576", got)
+	}
+	// 新字段就是未收录模型的默认值，显示来源应为“默认”。
+	cfg5 := &core.Config{AI: core.AIConfig{DefaultContextWindow: 65536}}
+	svc5 := &Service{cfg: cfg5, models: NewModelRegistry(&cfg5.AI)}
+	if got := svc5.models.ContextWindow(); got != 65536 {
+		t.Fatalf("ContextWindow = %d, want 65536", got)
+	}
+	if win, src := svc5.models.ResolveWindow("", "unlisted-model"); win != 65536 || src != WindowSourceDefault {
+		t.Fatalf("ResolveWindow = %d/%s, want 65536/default", win, src)
 	}
 }

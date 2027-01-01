@@ -19,8 +19,8 @@ func TestTruncateRunes(t *testing.T) {
 
 func TestEstimateMessageListTokens(t *testing.T) {
 	msgs := []Message{
-		{Role: "user", Content: "你好世界"},                    // 4 tokens
-		{Role: "assistant", Content: "你好!"},                  // 2
+		{Role: "user", Content: "你好世界"},     // 4 tokens
+		{Role: "assistant", Content: "你好!"}, // 2
 	}
 	got := estimateMessageListTokens(msgs)
 	if got <= 0 {
