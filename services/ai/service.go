@@ -554,6 +554,7 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 	// Observe before the conversation lock: passive traffic and automatic model
 	// decisions must never block explicit requests or hide newer group messages.
 	respond := s.shouldRespond(bot, ev, isMaster)
+	autoTriggered := respond && ev.IsGroup() && s.groupAutoTriggered(ev)
 	command, _ := cmdOf(ev.Text())
 	foreground := respond || strings.HasPrefix(command, "/") || !s.HasDefaultModel()
 	if foreground && s.interjections != nil {
@@ -721,6 +722,15 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 	// 只注入本次请求、排在历史之后、不写会话库; 未 @ 的群消息仍由
 	// shouldRespond 决定不触发回复, 这里只补上下文, 不放宽触发条件。
 	groupNote := s.replyGroupContext(ev.GroupID, ev.Text())
+	if autoTriggered {
+		if groupNote == nil {
+			note := NewTextMessage("system", autoTriggerNote())
+			groupNote = &note
+		} else {
+			note := NewTextMessage("system", groupNote.TextContent()+"\n\n"+autoTriggerNote())
+			groupNote = &note
+		}
+	}
 	tools := s.toolsSnapshot()
 	ctx = context.WithValue(ctx, toolSetKey{}, tools)
 	messages, err := s.fitContext(ctx, ses, func() []Message {
@@ -759,6 +769,13 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 	trace := s.runTrace(run.ID)
 	if err != nil {
 		log.Printf("[ai] Agent 错误: %v", err)
+		if autoTriggered {
+			// 自动旁听轮是系统按概率发起的，失败不应把错误说明刷进群里。
+			if saveErr := s.session.FinishRun(run, "failed", "", trace); saveErr != nil {
+				log.Printf("[ai] 保存失败任务: %v", saveErr)
+			}
+			return true
+		}
 		// 用户可见的中断说明必须是人话: 不拼接 runTrace。工具名、状态串和
 		// 工具返回原文只留在执行记录里, 否则就是把内部日志当正文发给用户。
 		failure := "处理已中断: " + err.Error()
@@ -773,6 +790,13 @@ func (s *Service) Handle(ctx context.Context, bot *core.Bot, ev *core.Event) boo
 			if ev.IsGroup() && sent != "" {
 				s.recordGroupMsg(ev.GroupID, "assistant", "", sent)
 			}
+		}
+		return true
+	}
+	if autoTriggered && isInterjectionSilent(reply) {
+		// 主 agent 自己选择不接话：不发送、不落助手正文，避免 [SILENT] 或旁白污染会话。
+		if saveErr := s.session.FinishRun(run, "completed", "", trace); saveErr != nil {
+			log.Printf("[ai] 保存任务结果: %v", saveErr)
 		}
 		return true
 	}

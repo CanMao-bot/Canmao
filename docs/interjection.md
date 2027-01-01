@@ -22,3 +22,7 @@ interject_hourly_limit: 6
 旧配置无需迁移，这些字段省略时使用上述默认值。`every_n` 仅保留为原有心情自主管理检查间隔，不再决定聊天插话。自动插话只唤醒 `session_mode: merged` 的群共享主会话，成功发送后会把回复追加到该会话；`separate` 模式不唤醒自动插话，也不会创建用户 0 的虚假会话。
 
 日志使用 `[interject] outcome=... elapsed_ms=...`，可以区分成功、静默、过时、模型失败、发送失败，不记录聊天正文。`state_load_failed`、`state_save_failed`、`session_save_failed` 表示对应的持久化问题。
+
+## 概率触发的旁听轮
+
+当群设置 `mention_only=false` 且非 @ 消息命中 `reply_probability` 时，正常主 agent 回合会带 `[群聊自动触发·非@]` 系统注记：主 agent 可正常回复或使用工具，也可以只输出 `[SILENT]` 表示不接话（不发送、不写助手正文）；模型失败也不向群里刷错误说明。`prompts/work.md` 与兜底提示词都要求群聊中先判断是否对自己说话、不硬接、不输出“（不插话）”之类旁白。

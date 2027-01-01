@@ -287,11 +287,18 @@ func (s *Service) runSubagentTask(ctx context.Context, req subagent.RunRequest) 
 	return s.runSubagentLoop(ctx, req, messages, tools, prog)
 }
 
-func (s *Service) runSubagentLoop(ctx context.Context, req subagent.RunRequest, messages []Message, tools []Tool, prog *subagentProgress) (subagent.RunResult, error) {
-	maxIter := s.cfg.AI.MaxIterations
-	if maxIter <= 0 {
-		maxIter = 8
+// subagentMinAPIRounds 是子代理模型 API 请求轮次的起步值：主人要求 500 起步。
+const subagentMinAPIRounds = 500
+
+func subagentMaxIterations(configured int) int {
+	if configured < subagentMinAPIRounds {
+		return subagentMinAPIRounds
 	}
+	return configured
+}
+
+func (s *Service) runSubagentLoop(ctx context.Context, req subagent.RunRequest, messages []Message, tools []Tool, prog *subagentProgress) (subagent.RunResult, error) {
+	maxIter := subagentMaxIterations(s.cfg.AI.MaxIterations)
 	totalCalls := 0
 	threshold := s.subagentCompactThreshold(req.Compact)
 	for i := 0; i < maxIter; i++ {

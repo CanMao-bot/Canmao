@@ -483,7 +483,7 @@ func (c *Config) applyDefaults() {
 		*c.AI.ReplyProbability = 1.0
 	}
 	if c.AI.MaxIterations <= 0 {
-		c.AI.MaxIterations = 200
+		c.AI.MaxIterations = 500
 	}
 	if c.AI.ToolResultMax <= 0 {
 		c.AI.ToolResultMax = 3000

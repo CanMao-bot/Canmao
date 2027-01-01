@@ -80,7 +80,7 @@ ai:
     group_context_limit: 15           # @ 回复时注入的群聊背景条数(0=默认15)
     group_context_window_minutes: 30  # 群聊背景的时间窗(0=默认30分钟)
   compact_token: 0        # 可降低自动压缩阈值；上限受实际请求预算约束，0=自动
-  max_iterations: 200     # Agent 工具调用最大轮数
+  max_iterations: 500     # Agent 工具调用最大轮数（子代理 API 请求轮次 500 起步）
   tool_result_max: 3000   # 工具结果最大字符数(超出截断)
   tool_timeout: 120       # 单个工具调用的硬超时(秒)
   tool_background_seconds: 20  # run_command 超过该秒数自动转后台并立刻返回 task_id；负数=关闭
